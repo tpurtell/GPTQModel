@@ -114,3 +114,30 @@ def test_failed_update_poison_is_explicit():
 def test_invalid_geometry_and_product_bounds(width, max_rows):
     with pytest.raises(ValueError):
         Accumulator(width, device="cpu", max_rows=max_rows)
+
+
+
+def test_fail_stop_matches_standard_and_reads_one_status(monkeypatch):
+    rows = torch.randn(301, 16, generator=torch.Generator().manual_seed(67))
+    reference = Accumulator(16, device="cpu")
+    reference.add(rows)
+    state = Accumulator(16, device="cpu", fail_stop=True)
+    with monkeypatch.context() as patch:
+        original = torch.Tensor.item
+        transfers = []
+        def item(tensor):
+            transfers.append(tensor.numel())
+            return original(tensor)
+        def extra(*args):
+            raise AssertionError("unexpected host observation inside fail-stop update")
+        patch.setattr(torch.Tensor, "item", item)
+        patch.setattr(torch.Tensor, "__bool__", extra)
+        patch.setattr(torch.Tensor, "tolist", extra)
+        state.add(rows)
+        assert transfers == [1]
+    assert torch.equal(state.snapshot().view(torch.int32), reference.snapshot().view(torch.int32))
+    rows[-1, -1] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite FP32"):
+        state.add(rows)
+    with pytest.raises(RuntimeError, match="failed partial"):
+        state.snapshot()

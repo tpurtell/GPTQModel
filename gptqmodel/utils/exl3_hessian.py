@@ -17,12 +17,14 @@ HESSIAN_ACCUMULATION_CONTRACT = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 
 
 class BoundedHessianAccumulator:
-    def __init__(self, width: int, *, device="cuda:0", max_rows: int = 128):
+    def __init__(self, width: int, *, device="cuda:0", max_rows: int = 128,
+                 fail_stop: bool = False):
         if type(width) is not int or width <= 0:
             raise ValueError("Hessian width must be a positive integer")
         if type(max_rows) is not int or not 1 <= max_rows <= 128:
             raise ValueError("Hessian products require 1..128 actual rows")
         self.width, self.max_rows = width, max_rows
+        self.fail_stop = fail_stop
         self._sum = torch.zeros((width, width), device=device, dtype=torch.float64)
         self.count = 0
         self._failed = False
@@ -40,7 +42,11 @@ class BoundedHessianAccumulator:
                 or inputs.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
             raise ValueError("Hessian inputs require native FP16/BF16/FP32 rows of the declared width")
         rows = inputs.reshape(-1, self.width)
-        if not len(rows) or not bool(torch.isfinite(rows).all()):
+        # Every input contributes its square to a diagonal product. In
+        # fail-stop mode a nonfinite observation therefore fails the product
+        # check below and poisons the update. Other callers can correct a
+        # bad observation and retry, so validate before touching their sum.
+        if not len(rows) or (not self.fail_stop and not bool(torch.isfinite(rows).all())):
             raise ValueError("Hessian observations must be nonempty and finite")
         if self.device.type == "cuda" and (torch.backends.cuda.matmul.allow_tf32
                 or os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"):
@@ -52,10 +58,13 @@ class BoundedHessianAccumulator:
                 product = torch.mm(value.T, value)
                 products_finite.logical_and_(torch.isfinite(product).all())
                 self._sum.add_(product)
-            product_ok, sum_ok = torch.stack((products_finite, torch.isfinite(self._sum).all())).tolist()
-            if not product_ok:
+            # Read a single scalar per activation chunk, regardless of its
+            # number of products. Give FP32 overflow precedence in diagnostics.
+            status = (products_finite.to(torch.uint8) +
+                      2 * torch.isfinite(self._sum).all().to(torch.uint8)).item()
+            if not status & 1:
                 raise ValueError("nonfinite FP32 covariance product")
-            if not sum_ok:
+            if not status & 2:
                 raise ValueError("nonfinite FP64 covariance sum")
         except BaseException:
             self._failed = True
