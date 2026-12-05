@@ -137,15 +137,22 @@ def test_exl3_allocator_and_concurrency_hardening_contracts():
     assert py_text.count("with _capture_H_lock(H_data):") == 2
     assert "_ensure_cuda_linalg_initialized(" in py_text
 
-    # 4. block_ldl OOM fallback avoids global free_mem()
+    # 4. block_ldl places cold linalg init inside the OOM fallback try-block and
+    #    avoids global free_mem() in its CPU OOM fallback.
     block_ldl_start = py_text.index("def block_ldl(")
     block_ldl_end = py_text.index("def ldlq(", block_ldl_start)
     block_ldl_code = "\n".join(
         line.split("#", 1)[0] for line in py_text[block_ldl_start:block_ldl_end].splitlines()
     )
+    assert block_ldl_code.index("try:") < block_ldl_code.index("_ensure_cuda_linalg_initialized(")
     assert "free_mem(" not in block_ldl_code
     assert "gc.collect(" not in block_ldl_code
     assert "empty_cache(" not in block_ldl_code
+
+    # 5. hadamard cache normalizes generic cuda device to current_device()
+    had_text = (repo_root / "gptqmodel" / "exllamav3" / "util" / "hadamard.py").read_text(encoding="utf-8")
+    assert 'dev.type == "cuda" and dev.index is None' in had_text
+    assert 'torch.device("cuda", torch.cuda.current_device())' in had_text
 
 
 def test_edge_row_bytes_compact_sizing():
@@ -768,6 +775,93 @@ def test_block_ldl_cpu_oom_fallback_avoids_free_mem(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("fail_op", ["cholesky_ex", "inv_ex"])
+def test_block_ldl_cold_linalg_init_oom_fallback(monkeypatch, fail_op: str):
+    """Injecting OOM inside cold _ensure_cuda_linalg_initialized must fall back to CPU
+    cleanly and leave _cuda_linalg_initialized False until a subsequent init succeeds."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    gen = torch.Generator(device="cuda").manual_seed(779)
+    n, b = 512, 16
+    A = torch.randn((n, n), device="cuda", generator=gen, dtype=torch.float32)
+    H = (A @ A.T) / n + 0.05 * torch.eye(n, device="cuda", dtype=torch.float32)
+    H = (H + H.T) * 0.5
+
+    L_gpu, H_gpu_cpu = exl3_q.block_ldl(H.clone(), b, verbose=False)
+    torch.cuda.synchronize()
+
+    # Simulate a cold process where _ensure_cuda_linalg_initialized OOMs on fail_op
+    monkeypatch.setattr(exl3_q, "_cuda_linalg_initialized", False)
+    real_fail_op = getattr(torch.linalg, fail_op)
+    real_cholesky = torch.linalg.cholesky
+    real_inv = torch.linalg.inv
+    should_oom = [True]
+    probe_oom_calls = []
+    cuda_linalg_calls = []
+
+    def fail_probe_once(tensor, *args, **kwargs):
+        if should_oom[0] and tensor.is_cuda:
+            probe_oom_calls.append(fail_op)
+            raise torch.cuda.OutOfMemoryError(f"CUDA out of memory (simulated in {fail_op})")
+        return real_fail_op(tensor, *args, **kwargs)
+
+    def guarded_cholesky(tensor, *args, **kwargs):
+        if should_oom[0] and tensor.is_cuda:
+            cuda_linalg_calls.append("cholesky")
+        return real_cholesky(tensor, *args, **kwargs)
+
+    def guarded_inv(tensor, *args, **kwargs):
+        if should_oom[0] and tensor.is_cuda:
+            cuda_linalg_calls.append("inv")
+        return real_inv(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, fail_op, fail_probe_once)
+    monkeypatch.setattr(torch.linalg, "cholesky", guarded_cholesky)
+    monkeypatch.setattr(torch.linalg, "inv", guarded_inv)
+
+    L_fb, H_fb_cpu = exl3_q.block_ldl(H.clone(), b, verbose=False)
+    torch.cuda.synchronize()
+
+    assert probe_oom_calls == [fail_op], f"expected OOM inside cold {fail_op} probe, got {probe_oom_calls}"
+    assert not cuda_linalg_calls, f"CPU fallback must not invoke CUDA linalg after probe OOM: {cuda_linalg_calls}"
+    assert exl3_q._cuda_linalg_initialized is False, (
+        f"_cuda_linalg_initialized must remain False when {fail_op} OOMs"
+    )
+    assert H_fb_cpu.device.type == "cpu"
+    assert torch.equal(H_fb_cpu, H_gpu_cpu)
+    rel_err = (L_fb - L_gpu).norm().item() / L_gpu.norm().item()
+    max_abs = (L_fb - L_gpu).abs().max().item()
+    assert rel_err < 1e-6, f"cold probe-OOM fallback block_ldl rel_err={rel_err}"
+    assert max_abs < 1e-6, f"cold probe-OOM fallback block_ldl max_abs={max_abs}"
+
+    # Once VRAM pressure clears, the next call retries init and marks it initialized
+    should_oom[0] = False
+    L_recovered, H_rec_cpu = exl3_q.block_ldl(H.clone(), b, verbose=False)
+    torch.cuda.synchronize()
+    assert exl3_q._cuda_linalg_initialized is True
+    assert torch.equal(H_rec_cpu, H_gpu_cpu)
+    assert torch.equal(L_recovered, L_gpu)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_hadamard_dt_cache_normalizes_generic_cuda_device():
+    """Generic torch.device('cuda') must normalize to current_device() so 'cuda'
+    and 'cuda:<cur>' share one cache entry without duplicate allocations."""
+    from gptqmodel.exllamav3.util import hadamard as exl3_had
+
+    cur = torch.cuda.current_device()
+    scale = 0.25
+    h_str = exl3_had.get_hadamard_dt(16, "cuda", torch.float32, scale)
+    h_dev = exl3_had.get_hadamard_dt(16, torch.device("cuda"), torch.float32, scale)
+    h_idx_str = exl3_had.get_hadamard_dt(16, f"cuda:{cur}", torch.float32, scale)
+    h_idx_dev = exl3_had.get_hadamard_dt(16, torch.device("cuda", cur), torch.float32, scale)
+
+    assert h_str is h_dev is h_idx_str is h_idx_dev
+    assert h_str.device == torch.device("cuda", cur)
+    assert (16, torch.device("cuda"), torch.float32, float(scale)) not in exl3_had._hadamard_dt_cache
+    assert (16, torch.device("cuda", cur), torch.float32, float(scale)) in exl3_had._hadamard_dt_cache
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
 def test_finalize_capture_H_single_use_concurrent_and_shared_serialization():
     """Verify 4-thread concurrent prepare/finalize_capture_H(single_use=True) on cold
     Hadamard cache matches sequential bit-for-bit, while shared H_data (single_use=False)
@@ -796,7 +890,9 @@ for i in range(num_threads):
     signs = (torch.randn((n, 1), device="cuda:0", generator=g).sign() + 1e-5).sign()
     mags = 0.5 + torch.rand((n, 1), device="cuda:0", generator=g)
     su_scales.append((signs * mags).to(torch.float32))
-torch.cuda.synchronize()
+init_event = torch.cuda.Event()
+init_event.record(torch.cuda.current_stream(0))
+torch.cuda.current_stream(0).synchronize()
 
 # 1. Cold-cache 4-thread concurrent single_use=True (do NOT prewarm hadamard cache)
 streams = [torch.cuda.Stream(device=0) for _ in range(num_threads)]
@@ -807,18 +903,25 @@ errors = []
 def worker_single_use(tid):
     try:
         torch.cuda.set_device(0)
-        h_data = {"H": raw_H[tid].clone(), "count": 32, "finalized": False, "single_use": True}
         q_args = {"sigma_reg": 0.025}
         gen = torch.Generator(device="cuda:0").manual_seed(9900 + tid)
         s = streams[tid]
+        s.wait_event(init_event)
+        with torch.cuda.stream(s):
+            # Clone per-worker inputs on the consuming stream to preserve stream ordering.
+            h_data = {"H": raw_H[tid].clone(), "count": 32, "finalized": False, "single_use": True}
+            su_scale_local = su_scales[tid].clone()
         barrier.wait()
         with torch.cuda.stream(s):
             exl3_q.prepare_capture_H(h_data, q_args, verbose=False, generator=gen)
             qf, H_cpu, L, su, diag = exl3_q.finalize_capture_H(
-                h_data, q_args, verbose=False, generator=gen, su_scale=su_scales[tid]
+                h_data, q_args, verbose=False, generator=gen, su_scale=su_scale_local
             )
+            L_cpu = L.cpu()
+            su_cpu = su.cpu()
+            diag_cpu = diag.cpu()
         s.synchronize()
-        par_results[tid] = (qf, H_cpu.clone(), L.cpu(), su.cpu(), diag.cpu())
+        par_results[tid] = (qf, H_cpu.clone(), L_cpu, su_cpu, diag_cpu)
     except BaseException as exc:
         errors.append(("single_use", tid, repr(exc)))
         barrier.abort()
@@ -836,7 +939,7 @@ for tid in range(num_threads):
     rqf, rH, rL, rsu, rdiag = exl3_q.finalize_capture_H(
         h_data, q_args, verbose=False, generator=gen, su_scale=su_scales[tid]
     )
-    torch.cuda.synchronize()
+    torch.cuda.current_stream(0).synchronize()
     qf, H_cpu, L_cpu, su_cpu, diag_cpu = par_results[tid]
     assert qf == rqf
     assert torch.equal(H_cpu, rH), f"single_use H mismatch tid={tid}"
@@ -846,6 +949,9 @@ for tid in range(num_threads):
 
 # 2. Shared H_data (single_use=False) across 4 concurrent threads stays serialized & consistent
 shared_H = {"H": raw_H[0].clone(), "count": 32, "finalized": False}
+shared_init_event = torch.cuda.Event()
+shared_init_event.record(torch.cuda.current_stream(0))
+torch.cuda.current_stream(0).synchronize()
 shared_barrier = threading.Barrier(num_threads)
 shared_results = [None] * num_threads
 
@@ -855,14 +961,20 @@ def worker_shared(tid):
         q_args = {"sigma_reg": 0.025}
         gen = torch.Generator(device="cuda:0").manual_seed(9950)
         s = streams[tid]
+        s.wait_event(shared_init_event)
+        with torch.cuda.stream(s):
+            su_scale_local = su_scales[0].clone()
         shared_barrier.wait()
         with torch.cuda.stream(s):
             exl3_q.prepare_capture_H(shared_H, q_args, verbose=False, generator=gen)
             qf, H_cpu, L, su, diag = exl3_q.finalize_capture_H(
-                shared_H, q_args, verbose=False, generator=gen, su_scale=su_scales[0]
+                shared_H, q_args, verbose=False, generator=gen, su_scale=su_scale_local
             )
+            L_cpu = L.cpu()
+            su_cpu = su.cpu()
+            diag_cpu = diag.cpu()
         s.synchronize()
-        shared_results[tid] = (qf, H_cpu.clone(), L.cpu(), su.cpu(), diag.cpu())
+        shared_results[tid] = (qf, H_cpu.clone(), L_cpu, su_cpu, diag_cpu)
     except BaseException as exc:
         errors.append(("shared", tid, repr(exc)))
         shared_barrier.abort()
@@ -931,20 +1043,21 @@ torch.cuda.synchronize()
 # Sub-test 1: Same-stream cached small-pool reuse (proves flag_tensor is tracked by
 # PyTorch's caching allocator with 0 new reserved driver memory).
 del s2_cached
-alloc_before = torch.cuda.memory_allocated(0)
-res_before = torch.cuda.memory_reserved(0)
+s2_alloc_before = torch.cuda.memory_allocated(0)
+s2_res_before = torch.cuda.memory_reserved(0)
 with torch.cuda.stream(s2):
     exllamav3_ext.quantize_tiles(src, out2, idx2, costs2, hist2, K, False, True)
 s2.synchronize()
-alloc_after = torch.cuda.memory_allocated(0)
-res_after = torch.cuda.memory_reserved(0)
-assert alloc_after > alloc_before, (
+s2_alloc_after = torch.cuda.memory_allocated(0)
+s2_res_after = torch.cuda.memory_reserved(0)
+s2_flag_alloc_delta = s2_alloc_after - s2_alloc_before
+assert s2_flag_alloc_delta > 0, (
     f"Expected StreamStatusCache::Entry::flag_tensor in PyTorch memory_allocated "
-    f"(before={alloc_before}, after={alloc_after})"
+    f"(before={s2_alloc_before}, after={s2_alloc_after})"
 )
-assert res_after == res_before, (
+assert s2_res_after == s2_res_before, (
     f"Expected zero driver reservation growth when stream pool has cached block "
-    f"(before={res_before}, after={res_after})"
+    f"(before={s2_res_before}, after={s2_res_after})"
 )
 assert torch.equal(out2, ref_out)
 assert torch.equal(idx2, ref_idx)
@@ -981,17 +1094,45 @@ del reclaimable
 free_before_s3, total_b = torch.cuda.mem_get_info(0)
 cached_free_b = torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)
 assert cached_free_b >= 64 * 1024 * 1024, f"expected >= 64 MiB cached in PyTorch, got {cached_free_b}"
+if free_before_s3 != 0:
+    print(
+        f"ZERO_VRAM_SKIP free_before_s3={free_before_s3} total={total_b} "
+        f"cached_free_mib={cached_free_b / (1024**2):.1f}"
+    )
+    raise SystemExit(77)
 
+assert free_before_s3 == 0, f"expected free_before_s3 == 0, got {free_before_s3}"
+s3_alloc_before = torch.cuda.memory_allocated(0)
+s3_res_before = torch.cuda.memory_reserved(0)
+# Cap PyTorch's caching allocator at its current reservation so drivers with
+# host-memory oversubscription (e.g., WSL2/WDDM) cannot mask allocator reclaim
+# by spilling a fresh 2 MiB segment past dedicated VRAM.
+if 0 < s3_res_before < total_b:
+    torch.cuda.set_per_process_memory_fraction(s3_res_before / total_b, 0)
 s3 = torch.cuda.Stream(device=0)
 with torch.cuda.stream(s3):
     exllamav3_ext.quantize_tiles(src, out3, idx3, costs3, hist3, K, False, True)
 s3.synchronize()
+s3_alloc_after = torch.cuda.memory_allocated(0)
+s3_res_after = torch.cuda.memory_reserved(0)
+s3_alloc_delta = s3_alloc_after - s3_alloc_before
+s3_reserved_delta = s3_res_after - s3_res_before
+assert s3_alloc_delta > 0, (
+    f"Expected s3 StreamStatusCache::Entry::flag_tensor in PyTorch memory_allocated "
+    f"(before={s3_alloc_before}, after={s3_alloc_after})"
+)
+assert s3_reserved_delta <= 0, (
+    f"Expected s3 at cuda_free == 0 to reuse/reclaim cached PyTorch blocks without growing "
+    f"driver reservation (before={s3_res_before}, after={s3_res_after})"
+)
 assert torch.equal(out3, ref_out)
 assert torch.equal(idx3, ref_idx)
 print(
     f"ZERO_VRAM_OK free_before_s3={free_before_s3} total={total_b} "
     f"cached_free_mib={cached_free_b / (1024**2):.1f} "
-    f"flag_alloc_delta={alloc_after - alloc_before}"
+    f"s2_flag_alloc_delta={s2_flag_alloc_delta} "
+    f"s3_alloc_delta={s3_alloc_delta} "
+    f"s3_reserved_delta={s3_reserved_delta}"
 )
 """
     env = os.environ.copy()
@@ -1006,8 +1147,15 @@ print(
         text=True,
         timeout=180,
     )
+    if proc.returncode == 77 and "ZERO_VRAM_SKIP" in proc.stdout:
+        skip_line = next(
+            (line for line in proc.stdout.splitlines() if "ZERO_VRAM_SKIP" in line),
+            "unable to exhaust CUDA driver free VRAM to exact 0 bytes",
+        )
+        pytest.skip(f"[{alloc_conf}] {skip_line}")
     assert proc.returncode == 0, f"zero-free-VRAM test ({alloc_conf}) failed:\n{proc.stdout}\n{proc.stderr}"
     assert "ZERO_VRAM_OK" in proc.stdout, f"missing ZERO_VRAM_OK ({alloc_conf}):\n{proc.stdout}\n{proc.stderr}"
+    assert "free_before_s3=0 " in proc.stdout, f"expected free_before_s3=0 ({alloc_conf}):\n{proc.stdout}\n{proc.stderr}"
     for line in proc.stdout.splitlines():
         if "ZERO_VRAM_OK" in line:
             print(f"[{alloc_conf}] {line}")

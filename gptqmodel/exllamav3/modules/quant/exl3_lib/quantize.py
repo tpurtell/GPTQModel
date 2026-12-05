@@ -422,6 +422,10 @@ def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
     ``RuntimeError: lazy wrapper should be called at most once``. Running a
     tiny 1x1 probe once under a process-wide lock avoids the cold-start race
     with zero steady-state contention.
+
+    ``_cuda_linalg_initialized`` is only set to ``True`` after both
+    ``cholesky_ex`` and ``inv_ex`` probes succeed and synchronize; if either
+    fails (e.g., ``OutOfMemoryError`` under low VRAM), it stays ``False``.
     """
     global _cuda_linalg_initialized
     if _cuda_linalg_initialized:
@@ -429,10 +433,11 @@ def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
     with _cuda_linalg_init_lock:
         if _cuda_linalg_initialized:
             return
-        eye = torch.eye(1, device=device, dtype=torch.float32)
-        _ = torch.linalg.cholesky_ex(eye)
-        _ = torch.linalg.inv_ex(eye.unsqueeze(0))
-        torch.cuda.current_stream(device).synchronize()
+        with torch.cuda.device(device):
+            eye = torch.eye(1, device=device, dtype=torch.float32)
+            _ = torch.linalg.cholesky_ex(eye)
+            _ = torch.linalg.inv_ex(eye.unsqueeze(0))
+            torch.cuda.current_stream(device).synchronize()
         _cuda_linalg_initialized = True
 
 
@@ -442,13 +447,12 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
     assert (n % b == 0)
     m = n // b
 
-    if H.is_cuda:
-        _ensure_cuda_linalg_initialized(H.device)
-
     # Cholesky factorization: H = L @ L.T
     # Try on GPU first
     try:
         retry_cpu = False
+        if H.is_cuda:
+            _ensure_cuda_linalg_initialized(H.device)
         L = torch.linalg.cholesky(H)
         # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
         # free up that VRAM as the tensor is referenced by the parent frame
@@ -473,20 +477,26 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
         # and H.copy_(L_cpu) reuses H's existing GPU buffer in place.
         H_cpu = H.cpu()
         L_cpu = torch.linalg.cholesky(H_cpu)
+        # Also invert diagonal blocks on CPU so the OOM fallback never invokes
+        # CUDA linalg (which may still be uninitialized if the cold probe OOMed,
+        # or OOM again in cuSOLVER/hipSOLVER workspace allocation).
+        DL_cpu = torch.diagonal(L_cpu.reshape(m, b, m, b), dim1 = 0, dim2 = 2).permute(2, 0, 1).contiguous()
+        DL = torch.linalg.inv(DL_cpu).to(H.device)
+        del DL_cpu
         # Overwrite H in VRAM to avoid allocating a new tensor, then replace reference with CPU copy
         H.copy_(L_cpu)
         del L_cpu
         L = H
         H = H_cpu
+    else:
+        # Get blocks along diagonal of L: DL.shape = (m, b, b)
+        DL = torch.diagonal(L.reshape(m, b, m, b), dim1 = 0, dim2 = 2).permute(2, 0, 1)
 
-    # Get blocks along diagonal of L: DL.shape = (m, b, b)
-    DL = torch.diagonal(L.reshape(m, b, m, b), dim1 = 0, dim2 = 2).permute(2, 0, 1)
+        # Compute D as D[i] = DL[i] @ DL[i].T for each diagonal block i (don't actually end up needing this)
+        # D = DL @ DL.transpose(1, 2)
 
-    # Compute D as D[i] = DL[i] @ DL[i].T for each diagonal block i (don't actually end up needing this)
-    # D = DL @ DL.transpose(1, 2)
-
-    # Invert each diagonal block
-    DL = torch.linalg.inv(DL)
+        # Invert each diagonal block
+        DL = torch.linalg.inv(DL)
 
     # Multiply each block's column with its inverse using bounded batched GEMM
     # chunks (caps combined src + prod temporaries at <= 64 MiB, excluding

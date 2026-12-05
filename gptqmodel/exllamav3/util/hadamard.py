@@ -12,6 +12,13 @@ from ..ext import exllamav3_ext as ext
 
 
 _hadamard_lock = threading.RLock()
+# Process-lifetime read-only cache keyed by (n, normalized_device, dtype, scale).
+# Bounded in practice by the fixed set of model/tile Hadamard dimensions per
+# active device, dtype, and scale. Intentionally does not use LRU eviction:
+# cached CUDA tensors are shared across concurrent worker streams after one-time
+# creating-stream synchronization, so evicting a tensor while a peer CUDA stream
+# still holds an unsynchronized view/in-flight kernel would violate
+# stream-lifetime safety.
 _hadamard_dt_cache: dict[tuple[int, torch.device, torch.dtype, float], torch.Tensor] = {}
 had_dict: dict[int, torch.Tensor] = {}
 primes: set[int] = set()
@@ -163,8 +170,16 @@ def get_hadamard(n: int):
         return _get_hadamard_unlocked(n)
 
 
+def _normalize_cache_device(device: torch.device | str) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
 def get_hadamard_dt(n: int, device: torch.device | str, dtype: torch.dtype, scale = 1.0):
-    key = (int(n), torch.device(device), dtype, float(scale))
+    dev = _normalize_cache_device(device)
+    key = (int(n), dev, dtype, float(scale))
     cached = _hadamard_dt_cache.get(key)
     if cached is not None:
         return cached
@@ -172,11 +187,15 @@ def get_hadamard_dt(n: int, device: torch.device | str, dtype: torch.dtype, scal
         cached = _hadamard_dt_cache.get(key)
         if cached is not None:
             return cached
-        had = _get_hadamard_unlocked(key[0]).to(device = key[1], dtype = key[2], copy = True)
-        had *= key[3]
-        if had.is_cuda:
-            # Ensure H2D copy + scale finish on the creating stream before
-            # publishing this shared read-only tensor to concurrent streams.
-            torch.cuda.current_stream(had.device).synchronize()
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                had = _get_hadamard_unlocked(key[0]).to(device = dev, dtype = key[2], copy = True)
+                had *= key[3]
+                # Ensure H2D copy + scale finish on the creating stream before
+                # publishing this shared read-only tensor to concurrent streams.
+                torch.cuda.current_stream(had.device).synchronize()
+        else:
+            had = _get_hadamard_unlocked(key[0]).to(device = dev, dtype = key[2], copy = True)
+            had *= key[3]
         _hadamard_dt_cache[key] = had
         return had
