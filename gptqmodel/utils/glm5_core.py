@@ -38,7 +38,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     """
     if codebook not in ("mcg", "mul1"):
         raise ValueError("unsupported EXL3 codebook")
-    if apply_out_scales not in (None, True, False):
+    if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
     if (isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 8
             or isinstance(seed, bool) or not isinstance(seed, int)
@@ -71,7 +71,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     working = torch.zeros((inputs, stored_outputs), device=weight.device, dtype=torch.float32)
     working[:, :outputs].copy_(weight.T)
     target = torch.device(device)
-    raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False}
+    raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], codebook: True, "apply_out_scales": apply_out_scales}
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})
@@ -80,6 +80,8 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
         "hessian_storage_dtype": "torch.float32", "hessian_sample_count": raw_hessian["count"]}
     if any(metrics.get(key) != value for key, value in required.items()):
         raise ValueError("projection did not use calibrated FP64-congruence LDLQ")
+    if metrics.get("hessian_domain") not in (None, "dequantized_weight_space"):
+        raise ValueError("projection did not produce undamped dequantized weight-space metrics")
     for key in ("reported_metric_value", "hessian_weighted_error_numerator",
                 "hessian_weighted_reference_denominator", "hessian_weighted_relative_error"):
         value = metrics.get(key)

@@ -18,7 +18,12 @@ import torch
 from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as exl3_quantize
 from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import (
     EXL3_OUT_SCALE_MIN,
+    EXL3_UNDAMPED_CANCEL_REL_TOL,
+    _chunked_frobenius_sq,
+    _resolve_hessian_proxy_metrics,
+    finalize_capture_H,
     get_pinned,
+    prepare_capture_H,
     regularize,
     regularize_and_transform_hessian_,
 )
@@ -324,6 +329,8 @@ def test_regularize_and_transform_hessian_with_du_scales_matches_fp64_oracle_and
 
 
 def test_get_pinned_is_thread_local_without_cross_thread_aliasing():
+    if not torch.cuda.is_available():
+        pytest.skip("Pinned host buffers require a CUDA/HIP runtime.")
     barrier = threading.Barrier(4)
 
     def worker(idx: int):
@@ -340,14 +347,110 @@ def test_get_pinned_is_thread_local_without_cross_thread_aliasing():
     assert [r[3] for r in results] == [16, 20, 24, 28]
 
 
+@pytest.mark.parametrize("rows", [0, 17, 1024, 2305])
+def test_chunked_frobenius_sq_matches_fp64_reference_across_block_boundaries(rows: int):
+    torch.manual_seed(13 + rows)
+    tensor = torch.randn((rows, 64), dtype=torch.float32) * 0.25
+    actual = _chunked_frobenius_sq(tensor, block_rows=1024)
+    expected = tensor.to(dtype=torch.float64).square().sum()
+    assert actual.dtype == torch.float64
+    assert actual.item() == pytest.approx(expected.item(), rel=1e-7, abs=1e-12)
+
+
+def test_resolve_hessian_proxy_metrics_fails_closed_on_cancellation_and_negative_numerator():
+    # 1. Healthy undamped trace -> ok + dequantized_weight_space
+    status, domain, h_num, h_den, h_ratio, proxy = _resolve_hessian_proxy_metrics(
+        num_reg_val=10.5,
+        den_reg_val=1000.0,
+        reg_addend=0.025,
+        hessian_uses_su_scale=True,
+        su_rms=2.0,
+        e_sq_val=20.0,
+        w_sq_val=1000.0,
+    )
+    assert status == "ok"
+    assert domain == "dequantized_weight_space"
+    assert h_num == pytest.approx((10.5 - 0.5) * 4.0)
+    assert h_den == pytest.approx((1000.0 - 25.0) * 4.0)
+    assert h_ratio == pytest.approx(10.0 / 975.0)
+    assert proxy == pytest.approx(h_ratio)
+
+    # 2. Exact zero quantization error with healthy denominator -> ok + 0.0
+    status, domain, h_num, h_den, h_ratio, proxy = _resolve_hessian_proxy_metrics(
+        num_reg_val=0.0,
+        den_reg_val=100.0,
+        reg_addend=0.025,
+        hessian_uses_su_scale=True,
+        su_rms=1.0,
+        e_sq_val=0.0,
+        w_sq_val=100.0,
+    )
+    assert status == "ok"
+    assert domain == "dequantized_weight_space"
+    assert h_num == 0.0 and h_den == pytest.approx(97.5) and h_ratio == 0.0 and proxy == 0.0
+
+    # 3. Denominator cancellation (exact zero, negative, or <= rel tol noise) -> regularized_fallback
+    for den_unreg_target in (0.0, -1e-4, 0.5 * EXL3_UNDAMPED_CANCEL_REL_TOL * 100.0):
+        w_sq = (100.0 - den_unreg_target) / 0.025
+        status, domain, h_num, h_den, h_ratio, proxy = _resolve_hessian_proxy_metrics(
+            num_reg_val=2.0,
+            den_reg_val=100.0,
+            reg_addend=0.025,
+            hessian_uses_su_scale=True,
+            su_rms=3.0,
+            e_sq_val=10.0,
+            w_sq_val=w_sq,
+        )
+        assert status == "regularized_fallback"
+        assert domain == "regularized_dequantized_weight_space"
+        assert h_num == pytest.approx(2.0 * 9.0)
+        assert h_den == pytest.approx(100.0 * 9.0)
+        assert h_ratio == pytest.approx(0.02)
+        assert proxy == pytest.approx(0.02)
+
+    # 4. Negative undamped numerator (tiny or material) must NEVER clamp to 0 under ok
+    for e_sq in ((1.0 + 1e-8) / 0.025, 2.0 / 0.025):
+        status, domain, h_num, h_den, h_ratio, proxy = _resolve_hessian_proxy_metrics(
+            num_reg_val=1.0,
+            den_reg_val=100.0,
+            reg_addend=0.025,
+            hessian_uses_su_scale=True,
+            su_rms=1.0,
+            e_sq_val=e_sq,
+            w_sq_val=100.0,
+        )
+        assert status == "regularized_fallback"
+        assert domain == "regularized_dequantized_weight_space"
+        assert h_ratio == pytest.approx(0.01)
+
+    # 5. Zero/negative/nonfinite regularized trace -> unreliable_trace fail-closed
+    for num_r, den_r in ((0.0, 0.0), (-0.1, 10.0), (1.0, float("nan")), (float("inf"), 10.0)):
+        status, domain, h_num, h_den, h_ratio, proxy = _resolve_hessian_proxy_metrics(
+            num_reg_val=num_r,
+            den_reg_val=den_r,
+            reg_addend=0.025,
+            hessian_uses_su_scale=True,
+            su_rms=1.0,
+            e_sq_val=1.0,
+            w_sq_val=1.0,
+        )
+        assert status == "unreliable_trace"
+        assert domain == "regularized_dequantized_weight_space"
+        assert h_num is None and h_den is None and h_ratio is None and proxy == -1.0
+
+
 def test_glm5_core_quantize_projection_forwards_apply_out_scales(monkeypatch):
     seen = []
+    seen_single_use = []
+    override_metrics = {}
 
     def fake_quantize(weight, raw, args, *, return_weight_q):
         seen.append(args["apply_out_scales"])
+        seen_single_use.append(raw.get("single_use"))
         args["error_metrics"] = {
             "quantizer_path": "hessian_ldlq",
             "hessian_metric_status": "ok",
+            "hessian_domain": "dequantized_weight_space",
             "hessian_numerical_contract": glm5_core._HESSIAN_CONTRACT,
             "hessian_transform_compute_dtype": "torch.float64",
             "hessian_storage_dtype": "torch.float32",
@@ -356,6 +459,7 @@ def test_glm5_core_quantize_projection_forwards_apply_out_scales(monkeypatch):
             "hessian_weighted_error_numerator": 1.0,
             "hessian_weighted_reference_denominator": 1000.0,
             "hessian_weighted_relative_error": 1e-3,
+            **override_metrics,
         }
         packed = {
             "trellis": torch.zeros(128 // 16, 128 // 16, 4 * 16, dtype=torch.int16),
@@ -372,9 +476,23 @@ def test_glm5_core_quantize_projection_forwards_apply_out_scales(monkeypatch):
     for setting in (None, False, True):
         glm5_core.quantize_projection(w, raw, bits=4, device="cpu", codebook="mul1", apply_out_scales=setting)
     assert seen == [None, False, True]
+    assert seen_single_use == [True, True, True]
 
-    with pytest.raises(ValueError, match="apply_out_scales"):
-        glm5_core.quantize_projection(w, raw, bits=4, device="cpu", codebook="mul1", apply_out_scales="auto")
+    # Strict optional-bool validation must reject numeric 0/1/0.0/1.0 as well as strings
+    for bad in ("auto", 0, 1, 0.0, 1.0):
+        with pytest.raises(ValueError, match="apply_out_scales"):
+            glm5_core.quantize_projection(w, raw, bits=4, device="cpu", codebook="mul1", apply_out_scales=bad)
+
+    # Calibrated verifier must refuse regularized_fallback / unreliable_trace / regularized domain
+    for bad_override in (
+        {"hessian_metric_status": "regularized_fallback", "hessian_domain": "regularized_dequantized_weight_space"},
+        {"hessian_metric_status": "unreliable_trace", "hessian_domain": "regularized_dequantized_weight_space"},
+        {"hessian_domain": "regularized_dequantized_weight_space"},
+    ):
+        override_metrics.clear()
+        override_metrics.update(bad_override)
+        with pytest.raises(ValueError):
+            glm5_core.quantize_projection(w, raw, bits=4, device="cpu", codebook="mul1")
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +566,7 @@ def test_quantize_exl3_dead_relu2_and_massive_spike_matches_fp64_direct_gemm_ora
     metrics = quant_args["error_metrics"]
     assert metrics["hessian_metric_status"] == "ok"
     assert metrics["hessian_domain"] == "dequantized_weight_space"
+    assert metrics["hessian_proxy_precision"] == "fp32_pre_fp16_cast"
 
     if apply_out_scales_arg is None:
         assert quant_args["apply_out_scales"] is False
@@ -524,6 +643,183 @@ def test_quantize_exl3_dead_input_rows_and_reused_h_data_match_fp64_oracle():
             f"Reused H_data projection {idx} proxy mismatch: "
             f"proxy={proxy_err:.6e}, direct={direct_nmse:.6e}, ratio={ratio:.4f}x"
         )
+
+
+def test_quantize_exl3_nullspace_cancellation_never_reports_ok_and_glm5_rejects():
+    """When W lies strictly in null(H_mean) (X @ W == 0), undamped trace
+    subtraction suffers total cancellation and must NEVER report status='ok'
+    or domain='dequantized_weight_space'; glm5_core must reject it fail-closed."""
+    quantize_exl3 = _require_cuda_quantizer()
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(313)
+
+    k, n = 256, 128
+    # Active covariance strictly on rows [0, k//2), zero on [k//2, k)
+    h_raw = torch.zeros((k, k), dtype=torch.float32)
+    h_raw[: k // 2, : k // 2] = torch.eye(k // 2, dtype=torch.float32) * float(k)
+
+    # Weight strictly in nullspace of H_mean: zero on [0, k//2), nonzero on [k//2, k)
+    w_cpu = torch.zeros((k, n), dtype=torch.float32)
+    w_cpu[k // 2 :, :] = torch.randn((k // 2, n), generator=gen, dtype=torch.float32) * 0.05
+
+    quant_args = {
+        "K": 4,
+        "devices": [device],
+        "apply_out_scales": False,
+        "sigma_reg": 0.025,
+        "seed": 787,
+        "mul1": True,
+    }
+    _, proxy_err, _ = quantize_exl3(
+        weight=w_cpu.to(device),
+        H_data={"H": h_raw.to(device), "count": k, "finalized": False, "single_use": True},
+        quant_args=quant_args,
+        return_weight_q=False,
+    )
+    metrics = quant_args["error_metrics"]
+    assert quant_args["q_fallback"] is False
+    assert metrics["hessian_metric_status"] == "regularized_fallback"
+    assert metrics["hessian_domain"] == "regularized_dequantized_weight_space"
+    assert metrics["reported_metric_kind"] == "regularized_hessian_weighted_relative_error"
+    assert metrics["hessian_proxy_precision"] == "fp32_pre_fp16_cast"
+    assert math.isfinite(proxy_err) and proxy_err >= 0.0
+
+    # End-to-end calibrated wrapper must fail closed on the regularized fallback
+    with pytest.raises(ValueError):
+        glm5_core.quantize_projection(
+            w_cpu.T.contiguous().to(dtype=torch.bfloat16),
+            {"H": h_raw.clone(), "count": k, "finalized": False},
+            bits=4,
+            device=str(device),
+            codebook="mul1",
+            apply_out_scales=False,
+        )
+
+
+def test_quantize_exl3_low_effective_energy_first_projection_does_not_poison_shared_h_data():
+    """A first projection whose D_u zeroes active rows (triggering per-projection
+    eff_diag_mean < 1e-20 fallback) must NOT mutate raw_q_fallback or poison a
+    subsequent valid projection sharing the same H_data."""
+    quantize_exl3 = _require_cuda_quantizer()
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(419)
+
+    k, n = 256, 128
+    n_samples = 512
+    # Flat nonzero activations on first half of input channels, zero on second half
+    x = torch.zeros((n_samples, k), dtype=torch.float32)
+    x[:, : k // 2] = torch.randn((n_samples, k // 2), generator=gen, dtype=torch.float32)
+    h_raw_cpu = (x.double().T @ x.double()).float()
+    h_data = {
+        "H": h_raw_cpu.to(device),
+        "count": n_samples,
+        "finalized": False,
+        "single_use": False,
+    }
+
+    # Projection 1: tiny weights on active rows [0, k//2) and large weights on
+    # dead rows [k//2, k) so su_norm[:k//2] ~ 1e-12 even with regularize's +1e-10
+    # bias, driving eff_diag_mean ~ 1e-24 < 1e-20 while raw diag_mean ~ 0.5.
+    w1 = torch.randn((k, n), generator=gen, dtype=torch.float32)
+    w1[: k // 2, :] *= 1e-12
+    w1[k // 2 :, :] *= 100.0
+    args1 = {
+        "K": 4,
+        "devices": [device],
+        "apply_out_scales": None,
+        "sigma_reg": 0.025,
+        "seed": 787,
+        "mul1": True,
+    }
+    quantize_exl3(
+        weight=w1.to(device),
+        H_data=h_data,
+        quant_args=args1,
+        return_weight_q=False,
+    )
+    assert args1["q_fallback"] is True
+    assert args1["error_metrics"]["quantizer_path"] == "fallback"
+    assert args1["error_metrics"]["hessian_metric_status"] == "not_applicable_fallback"
+    assert h_data["raw_q_fallback"] is False
+    assert h_data["q_fallback"] is False
+
+    # Projection 2: healthy weights sharing the SAME h_data must get full LDLQ,
+    # unpoisoned out_scales auto-enable, exact FP64 oracle parity, and bit-exact
+    # equivalence to a fresh unshared H_data.
+    w2 = torch.randn((k, n), generator=gen, dtype=torch.float32) * 0.05
+    args2_shared = {
+        "K": 4,
+        "devices": [device],
+        "apply_out_scales": None,
+        "sigma_reg": 0.025,
+        "seed": 787,
+        "mul1": True,
+    }
+    _, proxy_shared, tensors_shared = quantize_exl3(
+        weight=w2.to(device),
+        H_data=h_data,
+        quant_args=args2_shared,
+        return_weight_q=False,
+    )
+    assert args2_shared["q_fallback"] is False
+    assert args2_shared["apply_out_scales"] is True
+    assert args2_shared["error_metrics"]["quantizer_path"] == "hessian_ldlq"
+    assert args2_shared["error_metrics"]["hessian_metric_status"] == "ok"
+    assert args2_shared["error_metrics"]["hessian_domain"] == "dequantized_weight_space"
+    assert args2_shared["error_metrics"]["hessian_proxy_precision"] == "fp32_pre_fp16_cast"
+
+    w2_q_fp64 = _independent_dequant_fp64(tensors_shared, "mul1")
+    x_d = x.double()
+    direct_nmse = float(
+        (x_d @ (w2.double() - w2_q_fp64)).square().sum().item()
+        / (x_d @ w2.double()).square().sum().item()
+    )
+    ratio = proxy_shared / direct_nmse
+    assert 0.95 <= ratio <= 1.05, (
+        f"Shared H_data after low-eff projection mismatch: "
+        f"proxy={proxy_shared:.6e}, direct={direct_nmse:.6e}, ratio={ratio:.4f}x"
+    )
+
+    # Bit-exact match against a clean pre-prepared control H_data (same su_signs
+    # and generator phase as a second projection, without any prior fallback).
+    h_data_ctrl = {
+        "H": h_raw_cpu.to(device),
+        "count": n_samples,
+        "finalized": False,
+        "single_use": False,
+    }
+    prepare_capture_H(
+        h_data_ctrl,
+        {"sigma_reg": 0.025, "seed": 787},
+        verbose=False,
+        generator=torch.Generator(device=device).manual_seed(787),
+    )
+    args2_ctrl = {
+        "K": 4,
+        "devices": [device],
+        "apply_out_scales": None,
+        "sigma_reg": 0.025,
+        "seed": 787,
+        "mul1": True,
+    }
+    _, _, tensors_ctrl = quantize_exl3(
+        weight=w2.to(device),
+        H_data=h_data_ctrl,
+        quant_args=args2_ctrl,
+        return_weight_q=False,
+    )
+    for key in ("trellis", "suh", "svh"):
+        assert torch.equal(tensors_shared[key].cpu(), tensors_ctrl[key].cpu())
+
+    # Sign-only finalize_capture_H(su_scale=None) on the shared H_data must also stay unpoisoned
+    q_fb_sign_only, _, L_sign_only, _, _ = finalize_capture_H(
+        h_data,
+        {"sigma_reg": 0.025, "seed": 787},
+        verbose=False,
+        su_scale=None,
+    )
+    assert q_fb_sign_only is False
+    assert L_sign_only is not None
 
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])

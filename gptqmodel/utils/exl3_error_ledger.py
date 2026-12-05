@@ -744,8 +744,13 @@ def _family_record(records: list[dict[str, Any]]) -> dict[str, Any]:
         record["quantizer_metrics"].get("hessian_weighted_reference_denominator")
         for record in records
     ]
-    hessian_complete = all(
-        value is not None for value in hessian_numerators + hessian_denominators
+    hessian_statuses = [
+        record["quantizer_metrics"].get("hessian_metric_status")
+        for record in records
+    ]
+    hessian_complete = (
+        all(status == "ok" for status in hessian_statuses)
+        and all(value is not None for value in hessian_numerators + hessian_denominators)
     )
     hessian_numerator = sum(hessian_numerators) if hessian_complete else None
     hessian_denominator = sum(hessian_denominators) if hessian_complete else None

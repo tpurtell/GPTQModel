@@ -920,3 +920,32 @@ def test_evidence_validators_reject_non_mapping_input():
         )
     with pytest.raises(ValueError, match="must be a mapping"):
         validate_zero_route_recovery_authorization([], family_join={})
+
+
+def test_derive_family_records_marks_regularized_fallback_as_incomplete():
+    gate_metrics = _metrics(1.0)
+    gate_metrics["hessian_metric_status"] = "regularized_fallback"
+    gate_metrics["hessian_domain"] = "regularized_dequantized_weight_space"
+    records = [
+        build_projection_record(
+            module_full_name="model.layers.7.mlp.experts.31.gate_proj",
+            layer_index=7,
+            bits=2,
+            codebook="mcg",
+            sample_count=1024,
+            duration_seconds=1.25,
+            encoded_bytes=128,
+            device_names=["cuda:0"],
+            quantizer_metrics=gate_metrics,
+            provenance={"source_revision": "abc", "hessian_sha256": "def"},
+        ),
+        _record("up_proj", 1.0),
+        _record("down_proj", 1.0),
+    ]
+    families = derive_family_records(records)
+    assert len(families) == 1
+    agg = families[0]["aggregate_metrics"]
+    assert agg["hessian_metric_status"] == "incomplete"
+    assert agg["hessian_weighted_error_numerator"] is None
+    assert agg["hessian_weighted_reference_denominator"] is None
+    assert agg["hessian_weighted_relative_error"] is None

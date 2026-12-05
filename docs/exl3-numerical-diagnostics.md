@@ -2,7 +2,7 @@
 
 GPT-QModel's EXL3 quantizer couples weight regularization (`regularize`), FP64 Hessian congruence (`regularize_and_transform_hessian_` + `restore_hessian_symmetry_`), block-16 LDLQ (`block_ldl` + `ldlq`), and post-quantization error telemetry (`block_trace` + `reconstruction_error_metrics`).
 
-`quantize_exl3` prepares the normalized covariance `H_mean` first, runs `regularize` to determine bounded output scales `sv` and input scales `su`, and then builds `H_t` and `L` conjugated by unit-RMS signed input scales `su_norm`. This ordering ensures both LDLQ optimization and the reported `hessian_weighted_relative_error` operate on true post-dequant output error rather than unscaled search-space residuals, while preserving the serialized EXL3 checkpoint format (`trellis`, `suh`, `svh`, `mcg`/`mul1`) unchanged.
+`quantize_exl3` prepares the normalized covariance `H_mean` first, runs `regularize` to determine bounded output scales `sv` and input scales `su`, and then builds `H_t` and `L` conjugated by unit-RMS signed input scales `su_norm`. This ordering ensures both LDLQ optimization and the reported `hessian_weighted_relative_error` operate in pre-FP16-cast dequantized weight space (`hessian_proxy_precision="fp32_pre_fp16_cast"`, using FP32 `su`/`sv` prior to FP16 `suh`/`svh` serialization) rather than unscaled search-space residuals, while preserving the serialized EXL3 checkpoint format (`trellis`, `suh`, `svh`, `mcg`/`mul1`) unchanged.
 
 ## 1. Previous flow (sign-only Hessian and unfloored output scales)
 
@@ -23,28 +23,33 @@ flowchart TD
 ```mermaid
 flowchart TD
     Entry["quantize_exl3<br/>quant_stream.wait_stream(outer_stream)<br/>record_stream(weight, H)"] --> Body["_quantize_exl3_body"]
-    Body --> P1["prepare_capture_H<br/>_prepare_capture_H_locked:<br/>H_mean = H / count, raw_diag, su_signs<br/>stash H_mean on CPU if not single_use"]
+    Body --> P1["prepare_capture_H<br/>_prepare_capture_H_locked:<br/>H_mean = H / count, raw_diag, su_signs, raw_q_fallback<br/>stash H_mean on CPU if not single_use"]
     P1 --> P2["regularize(weight_r, su_signs, sv_signs, raw_diag)"]
-    P2 --> Skew{"apply_out_scales is None<br/>and not q_fallback?"}
+    P2 --> Skew{"apply_out_scales is None<br/>and not raw_q_fallback?"}
     Skew -- "Yes" --> Energy["Top-2% energy share of H_diag<br/>(no sqrt) < 0.15"]
-    Skew -- "No" --> Explicit["Use explicit bool<br/>(False on q_fallback when None)"]
+    Skew -- "No" --> Explicit["Use explicit bool<br/>(False on raw_q_fallback when None)"]
     Energy --> OutScale["Live-column mean via<br/>ref = sum(r^2) / sum(r)<br/>live >= 0.10 * ref, clamp >= 0.10<br/>exact zero cols -> sv = 0"]
     Explicit --> OutScale
     OutScale --> NormSu["_normalize_su_for_hessian(su, su_signs)<br/>su_norm = su / rms(su)"]
     NormSu --> P3["finalize_capture_H(..., su_scale=su_norm)<br/>regularize_and_transform_hessian_ (FP64):<br/>H_eff = D_u S_u H_mean S_u D_u<br/>H_t = Q_k (H_eff + sigma_reg * mean(diag(H_eff)) I) Q_k<br/>restore_hessian_symmetry_"]
-    P3 --> CheckFB{"q_fallback<br/>(count==0 or eff_diag_mean < 1e-20)?"}
+    P3 --> CheckFB{"per-projection q_fallback<br/>(raw_q_fallback or eff_diag_mean < 1e-20)?<br/>never mutates shared raw_q_fallback"}
     CheckFB -- "No" --> LDL["block_ldl(H_t, 16)<br/>L.diagonal().zero_()"]
     CheckFB -- "Yes" --> FB["fallback_quant(weight_r)"]
     LDL --> RunLDLQ["ldlq(weight_r, L)<br/>L.record_stream(quant_stream)<br/>del L"]
-    RunLDLQ --> Proxy["True-space proxy (dequantized_weight_space):<br/>E_out = E Q_n diag(sv), W_out = W_r Q_n diag(sv)<br/>subtract reg_addend * ||.||_F^2, scale by su_rms^2"]
+    RunLDLQ --> Proxy["Pre-FP16-cast proxy (_resolve_hessian_proxy_metrics):<br/>E_out = E Q_n diag(sv), W_out = W_r Q_n diag(sv)<br/>subtract reg_addend * _chunked_frobenius_sq(.), scale by su_rms^2"]
+    Proxy --> Cancel{"den_unreg > 1e-4 * den_reg<br/>and num_unreg >= 0?"}
+    Cancel -- "Yes" --> OkMetric["hessian_metric_status = ok<br/>hessian_domain = dequantized_weight_space<br/>hessian_proxy_precision = fp32_pre_fp16_cast"]
+    Cancel -- "No" --> RegFB["hessian_metric_status = regularized_fallback<br/>or unreliable_trace (fail-closed in calibrated verifiers)<br/>hessian_domain = regularized_dequantized_weight_space"]
     FB --> FBMetric["Unweighted reconstruction MSE<br/>hessian_metric_status = not_applicable_fallback"]
-    Proxy --> Pack["pack_trellis + suh/svh (FP16)<br/>outer_stream.wait_stream(quant_stream)"]
+    OkMetric --> Pack["pack_trellis + suh/svh (FP16)<br/>outer_stream.wait_stream(quant_stream)"]
+    RegFB --> Pack
     FBMetric --> Pack
 
     P3 -. "invalid tensor / sigma / symmetry" .-> Err["Raise ValueError / RuntimeError"]
     Proxy -. "CUDA OOM" .-> OOM["hessian_metric_status = out_of_memory<br/>proxy_err = -1.0"]
     style Err fill:#fee,stroke:#b22
     style OOM fill:#fee,stroke:#b22
+    style RegFB fill:#fee,stroke:#b22
     style FB fill:#fff4e5,stroke:#c77700
 ```
 
@@ -52,21 +57,23 @@ flowchart TD
 
 | Mechanism | Prior (`f7d0ca407`) | Shipped replacement |
 |---|---|---|
-| Input skew heuristic for `apply_out_scales=None` | `quantize.py:1185-1196`: top-2% sum of `H_diag.sqrt()` `< 0.15` (compressed single-channel variance spikes by `1/sqrt(k)`). | `quantize.py:1350-1369`: top-2% share of true activation energy `H_diag` (FP64, clamped `>= 0`) `< EXL3_OUT_SCALE_SKEW_CUTOFF` (`0.15`). |
-| Output channel scale normalization and floor | `quantize.py:1205-1228`: divided by all-column `mean(out_rms)`, guarded only `< 1e-30` (amplified dead ReLU² columns up to `1.6e5x`, emitted FP16 subnormals in `svh`). | `quantize.py:1375-1399`: live-column normalization using `ref_scale = sum(r^2)/sum(r)` and `live_mask = r >= 0.10 * ref_scale`, floored at `EXL3_OUT_SCALE_MIN` (`0.10`); exact-zero columns keep `sv = 0.0`. |
-| Hessian scaling and regularization placement | `quantize.py:729-748, 807-836`: `finalize_capture_H` ran before `regularize`, using sign-only `su` and adding `reg * I` before signs. | `quantize.py:749-775, 792-1009, 1574-1645`: `prepare_capture_H` -> `regularize` -> `_normalize_su_for_hessian` -> `finalize_capture_H(..., su_scale=su_norm)`. `D_u S_u H_mean S_u D_u` runs before adding `sigma_reg * mean(diag(H_eff)) * I` and FP64 Hadamard congruence, keeping `cond(H_t) <= k/sigma_reg + 1` even on `700,000x` dead-input-row `down_proj`. |
-| Reusable `H_data` across projections | `quantize.py:780-781`: returned first projection's cached `H_t` and `L` verbatim. | `quantize.py:849-852, 921-962`: when `not single_use`, retains CPU `H_mean` and re-conjugates per projection's `su_norm` when `su_scale` differs; `single_use=True` skips CPU `H_mean` and `L` copies. |
-| Hessian-weighted proxy error | `quantize.py:1480-1498`: `block_trace(E, H_t) / block_trace(W_r, H_t)` in unscaled search space. | `quantize.py:1686-1755`: transforms `E` and `W_r` by `Q_n diag(sv)` (skipped when orthogonal), subtracts `reg_addend * ||.||_F^2`, scales by `su_rms^2`, reporting true `tr(Delta_W^T H_mean Delta_W) / tr(W^T H_mean W)` under `hessian_domain="dequantized_weight_space"`. |
-| Cross-stream lifetime and GIL=0 staging | `quantize.py:205-215, 1463`: global unsynchronized `pinned_*` buffers; `del L` without `record_stream(quant_stream)`. | `quantize.py:208-227, 484-491, 610-615, 1128-1133, 1513-1519, 1667-1669`: thread-local `_pinned_tls`, explicit `torch.cuda.device(device)` in multi-GPU loop, `record_stream` on `weight`, `H`, and `L` before freeing. |
+| Input skew heuristic for `apply_out_scales=None` | `quantize.py:1185-1196`: top-2% sum of `H_diag.sqrt()` `< 0.15` (compressed single-channel variance spikes by `1/sqrt(k)`). | `quantize.py:1512-1531`: top-2% share of true activation energy `H_diag` (FP64, clamped `>= 0`) `< EXL3_OUT_SCALE_SKEW_CUTOFF` (`0.15`). |
+| Output channel scale normalization and floor | `quantize.py:1205-1228`: divided by all-column `mean(out_rms)`, guarded only `< 1e-30` (amplified dead ReLU² columns up to `1.6e5x`, emitted FP16 subnormals in `svh`). | `quantize.py:1539-1561`: live-column normalization using `ref_scale = sum(r^2)/sum(r)` and `live_mask = r >= 0.10 * ref_scale`, floored at `EXL3_OUT_SCALE_MIN` (`0.10`); exact-zero columns keep `sv = 0.0`. |
+| Hessian scaling and regularization placement | `quantize.py:729-748, 807-836`: `finalize_capture_H` ran before `regularize`, using sign-only `su` and adding `reg * I` before signs. | `quantize.py:750-777, 793-1039, 1736-1812`: `prepare_capture_H` -> `regularize` -> `_normalize_su_for_hessian` -> `finalize_capture_H(..., su_scale=su_norm)`. `D_u S_u H_mean S_u D_u` runs before adding `sigma_reg * mean(diag(H_eff)) * I` and FP64 Hadamard congruence, keeping `cond(H_t) <= k/sigma_reg + 1` even on `700,000x` dead-input-row `down_proj`. |
+| Reusable `H_data` across projections & fallback isolation | `quantize.py:780-781`: returned first projection's cached `H_t` and `L` verbatim. | `quantize.py:849-872, 914-1039`: when `not single_use`, retains CPU `H_mean` and re-conjugates per projection's `su_norm` (or sign-only `su`). Keeps raw-capture `H_data["raw_q_fallback"]` isolated from per-projection `eff_diag_mean < 1e-20` fallback (`_cached_q_fallback`) so a low-effective first projection never poisons shared `H_data` for subsequent projections. `single_use=True` (also set in `glm5_core.py:74`) skips CPU `H_mean` and `L` copies. |
+| Hessian-weighted proxy error & fail-closed cancellation | `quantize.py:1480-1498`: `block_trace(E, H_t) / block_trace(W_r, H_t)` in unscaled search space. | `quantize.py:1368-1496, 1850-1950`: transforms `E` and `W_r` by `Q_n diag(sv)` (skipped when orthogonal), subtracts `reg_addend * _chunked_frobenius_sq(.)` (1024-row blocks), scales by `su_rms^2`, and resolves via `_resolve_hessian_proxy_metrics` under `hessian_domain="dequantized_weight_space"` and `hessian_proxy_precision="fp32_pre_fp16_cast"`. Undamped cancellation or negative numerator fails closed as `hessian_metric_status="regularized_fallback"` / `"unreliable_trace"` under `"regularized_dequantized_weight_space"`. |
+| Cross-stream lifetime and GIL=0 staging | `quantize.py:205-215, 1463`: global unsynchronized `pinned_*` buffers; `del L` without `record_stream(quant_stream)`. | `quantize.py:209-228, 485-492, 611-616, 1161-1166, 1675-1681, 1834-1836`: thread-local `_pinned_tls`, explicit `torch.cuda.device(device)` in multi-GPU loop, `record_stream` on `weight`, `H`, and `L` before freeing. |
 | Pass-1 Viterbi anchor and `reconstruct` loader | `quantize.cu:192` read `temp_costs_inc[e]` (step `i=254`); `reconstruct.cu:34` indexed `[t]`. | `quantize.cu:192-198` reads `temp_costs[e]` (final step `i=255`) with `if constexpr (compact) __syncthreads();`; `reconstruct.cu:34` indexes `[s]`. |
 
 ## 4. Failure and fallback contracts
 
 | Condition | Contract |
 |---|---|
-| `count == 0`, `diag_mean < 1e-20`, or `eff_diag_mean < 1e-20` | Enters `fallback_quant`, records `quantizer_path="fallback"`, `hessian_metric_status="not_applicable_fallback"`, `reported_metric_kind="unweighted_reconstruction_mse"`. |
+| Raw capture `count == 0` or `diag_mean < 1e-20` | Sets `H_data["raw_q_fallback"] = True`; every projection sharing `H_data` enters `fallback_quant` with `quantizer_path="fallback"`, `hessian_metric_status="not_applicable_fallback"`, `hessian_proxy_precision=None`, `reported_metric_kind="unweighted_reconstruction_mse"`. |
+| Per-projection `eff_diag_mean < 1e-20` on shared `H_data` | Only that projection enters `fallback_quant` (`_cached_q_fallback` tracks the cached tuple). `H_data["raw_q_fallback"]` and `H_data["q_fallback"]` stay `False`, so subsequent projections sharing `H_data` still receive unpoisoned `apply_out_scales` skew selection and full LDLQ from `H_data["H_mean"]`. |
 | Non-square / wrong-dtype `H`, invalid `sigma_reg`, or missing symmetry contract | `regularize_and_transform_hessian_` / `restore_hessian_symmetry_` raise `ValueError` or `RuntimeError` fail-closed. |
-| Degenerate `X @ W == 0` nullspace in proxy unregularization | Falls back to positive regularized `num_reg / den_reg` when `den_unreg <= 1e-12 * den_reg`. |
+| Undamped proxy cancellation (`den_unreg <= 1e-4 * den_reg`) or negative numerator (`num_unreg < 0`) | Never clamps into `status="ok"` + `dequantized_weight_space`. When regularized trace is positive and finite, emits `hessian_metric_status="regularized_fallback"`, `hessian_domain="regularized_dequantized_weight_space"`, `reported_metric_kind="regularized_hessian_weighted_relative_error"`; when even regularized trace is nonpositive/negative/nonfinite, emits `hessian_metric_status="unreliable_trace"` with `None` metrics and `proxy_err=-1.0`. Calibrated verifiers (`glm5_core`, `step5_core`, `kimi_k3_core_format`, `exl3_remote`) reject non-`"ok"` status fail-closed, and `exl3_error_ledger.derive_family_records` marks any family containing a non-`"ok"` projection `"incomplete"`. |
+| Pre-FP16-cast proxy vs packed FP16 scale replay | `hessian_proxy_precision="fp32_pre_fp16_cast"` explicitly marks that the proxy evaluates FP32 `su`/`sv` before FP16 `suh`/`svh` serialization. At `K=8` (`~2e-6` trellis NMSE), FP16 `suh`/`svh` rounding (`~2.4e-4` step) adds a `~9e-7` replay floor outside the pre-cast proxy (explaining the measured `0.705x` K8 `proxy/cal` ratio below). |
 | CUDA OOM during proxy `block_trace` | Records `hessian_metric_status="out_of_memory"` and returns `proxy_err = -1.0` without aborting packing. |
 
 ## 5. Measured GPU validation (`NVIDIA RTX PRO 6000 Blackwell`, SM120, `MUL1`, `sigma_reg=0.025`, `seed=787`)

@@ -27,6 +27,7 @@ EXL3_HESSIAN_SYMMETRY_CONTRACT = "mean-with-transpose-fp64"
 EXL3_OUT_SCALE_SKEW_CUTOFF = 0.15
 EXL3_OUT_SCALE_LIVE_RATIO = 0.10
 EXL3_OUT_SCALE_MIN = 0.10
+EXL3_UNDAMPED_CANCEL_REL_TOL = 1e-4
 codebook_scale = 1.24371088
 
 codebook_mcg_mult = 0xCBAC1FED
@@ -817,12 +818,12 @@ def _prepare_capture_H_locked(
     # Switch to uncalibrated fallback if no input activations or diagonal is too small (few activations)
     count = H_data["count"]
     if count == 0:
-        q_fallback = True
+        raw_q_fallback = True
         diag_mean = torch.diag(H).mean()
     else:
         H /= count
         diag_mean = torch.diag(H).mean()
-        q_fallback = diag_mean.item() < 1e-20
+        raw_q_fallback = diag_mean.item() < 1e-20
 
     # Preserve both the raw unregularized diagonal (for energy-based input skew)
     # and the regularized original-channel diagonal (retained for callers of
@@ -854,7 +855,8 @@ def _prepare_capture_H_locked(
     H_data["raw_diag"] = raw_diag
     H_data["diag"] = diag
     H_data["diag_mean"] = diag_mean
-    H_data["q_fallback"] = q_fallback
+    H_data["raw_q_fallback"] = raw_q_fallback
+    H_data["q_fallback"] = raw_q_fallback
     H_data["_prepared"] = True
 
 
@@ -868,7 +870,8 @@ def prepare_capture_H(
     with finalize_capture_H_mutex:
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
         raw_diag = H_data.get("raw_diag", H_data["diag"])
-        return H_data["q_fallback"], H_data["su"], raw_diag, H_data["diag"]
+        raw_q_fallback = bool(H_data.get("raw_q_fallback", H_data["q_fallback"]))
+        return raw_q_fallback, H_data["su"], raw_diag, H_data["diag"]
 
 
 _HESSIAN_META_KEYS = (
@@ -917,17 +920,42 @@ def finalize_capture_H(
 ):
     with finalize_capture_H_mutex:
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
+        raw_q_fallback = bool(H_data.get("raw_q_fallback", H_data["q_fallback"]))
 
         if H_data["finalized"]:
-            if su_scale is None:
-                _restore_hessian_meta(H_data, quant_args)
-                return H_data["q_fallback"], H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
-
+            cached_q_fallback = bool(H_data.get("_cached_q_fallback", H_data["q_fallback"]))
             cached_scale = H_data.get("su_scale")
+
+            if su_scale is None:
+                if cached_scale is None or "H_mean" not in H_data:
+                    _restore_hessian_meta(H_data, quant_args)
+                    return cached_q_fallback, H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
+
+                su_for_H = H_data["su"]
+                H_work = H_data["H_mean"].to(
+                    device=su_for_H.device,
+                    dtype=torch.float32,
+                    copy=True,
+                )
+                diag_mean = H_data["diag_mean"].to(device=H_work.device)
+                regularize_and_transform_hessian_(
+                    H_work,
+                    su=su_for_H,
+                    diag_mean=diag_mean,
+                    quant_args=quant_args,
+                )
+                if raw_q_fallback:
+                    L = None
+                else:
+                    L, H_work = block_ldl(H_work, 16, verbose)
+                    L.diagonal().zero_()
+                H_work = H_work.cpu()
+                return raw_q_fallback, H_work, L, H_data["su"], H_data["diag"]
+
             su_scale_cpu = su_scale.detach().cpu()
             if cached_scale is not None and torch.equal(cached_scale, su_scale_cpu):
                 _restore_hessian_meta(H_data, quant_args)
-                return H_data["q_fallback"], H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
+                return cached_q_fallback, H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
 
             if "H_mean" in H_data:
                 H_work = H_data["H_mean"].to(
@@ -940,7 +968,7 @@ def finalize_capture_H(
                     H_work.diagonal().to(dtype=torch.float64)
                     * su_for_H.squeeze(1).to(dtype=torch.float64).square()
                 ).mean()
-                q_fallback = bool(H_data["q_fallback"]) or eff_diag_mean.item() < 1e-20
+                q_fallback = raw_q_fallback or eff_diag_mean.item() < 1e-20
                 regularize_and_transform_hessian_(
                     H_work,
                     su=su_for_H,
@@ -956,12 +984,12 @@ def finalize_capture_H(
                 return q_fallback, H_work, L, H_data["su"], H_data["diag"]
 
             _restore_hessian_meta(H_data, quant_args)
-            return H_data["q_fallback"], H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
+            return cached_q_fallback, H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
 
         H = H_data["H"]
         su = H_data["su"]
         diag = H_data["diag"]
-        q_fallback = bool(H_data["q_fallback"])
+        q_fallback = raw_q_fallback
 
         if su_scale is not None:
             su_for_H = su_scale.to(device=H.device, dtype=torch.float32)
@@ -969,8 +997,7 @@ def finalize_capture_H(
                 H.diagonal().to(dtype=torch.float64)
                 * su_for_H.squeeze(1).to(dtype=torch.float64).square()
             ).mean()
-            if not q_fallback and diag_mean_for_H.item() < 1e-20:
-                q_fallback = True
+            q_fallback = raw_q_fallback or diag_mean_for_H.item() < 1e-20
         else:
             su_for_H = su
             diag_mean_for_H = H_data["diag_mean"]
@@ -1004,7 +1031,11 @@ def finalize_capture_H(
             H_data["_hessian_meta"] = _snapshot_hessian_meta(quant_args)
 
         H_data["finalized"] = True
-        H_data["q_fallback"] = q_fallback
+        H_data["raw_q_fallback"] = raw_q_fallback
+        H_data["_cached_q_fallback"] = q_fallback
+        # Keep raw capture fallback isolated from projection-specific effective-energy
+        # fallbacks so a degenerate first projection cannot poison shared H_data.
+        H_data["q_fallback"] = q_fallback if (single_use or su_scale is None) else raw_q_fallback
         return q_fallback, H, L, su, diag
 
 
@@ -1334,6 +1365,137 @@ def block_trace(A: torch.Tensor, B: torch.Tensor, block_size: int = 1024):
     return total
 
 
+def _chunked_frobenius_sq(tensor: torch.Tensor, block_rows: int = 1024) -> torch.Tensor:
+    """Accumulate sum(tensor**2) in FP64 across bounded row blocks.
+
+    Bounds peak temporary storage to ``min(block_rows, k) * n`` elements while
+    keeping accumulation on-device with a single scalar readback by the caller.
+    """
+    total = None
+    rows = tensor.shape[0]
+    for start in range(0, rows, block_rows):
+        chunk = tensor[start : min(start + block_rows, rows)]
+        partial = chunk.square().sum(dtype=torch.float64)
+        total = partial if total is None else total + partial
+    if total is None:
+        return torch.zeros((), dtype=torch.float64, device=tensor.device)
+    return total
+
+
+def _resolve_hessian_proxy_metrics(
+    *,
+    num_reg_val: float,
+    den_reg_val: float,
+    reg_addend: float,
+    hessian_uses_su_scale: bool,
+    su_rms: float,
+    e_sq_val: float | None = None,
+    w_sq_val: float | None = None,
+) -> tuple[str, str, float | None, float | None, float | None, float]:
+    """Resolve pre-FP16-cast weight-space proxy metrics fail-closed.
+
+    Returns ``(hessian_status, hessian_domain, hessian_num, hessian_den,
+    hessian_ratio, proxy_err)``. When undamped subtraction suffers cancellation
+    (``den_unreg <= EXL3_UNDAMPED_CANCEL_REL_TOL * den_reg``) or produces a
+    negative numerator (``num_unreg < 0``), this never silently substitutes the
+    regularized trace under ``status="ok"`` and ``domain="dequantized_weight_space"``;
+    instead it reports a distinct non-``"ok"`` status (``"regularized_fallback"``
+    or ``"unreliable_trace"``) and regularized domain so calibrated verifiers
+    fail closed.
+    """
+    su_rms_sq = (su_rms * su_rms) if hessian_uses_su_scale else 1.0
+    reg_valid = (
+        math.isfinite(num_reg_val)
+        and math.isfinite(den_reg_val)
+        and math.isfinite(su_rms_sq)
+        and num_reg_val >= 0.0
+        and den_reg_val > 0.0
+    )
+    if reg_addend > 0.0 and hessian_uses_su_scale:
+        if (
+            e_sq_val is not None
+            and w_sq_val is not None
+            and math.isfinite(e_sq_val)
+            and math.isfinite(w_sq_val)
+            and math.isfinite(reg_addend)
+        ):
+            num_unreg_val = num_reg_val - reg_addend * e_sq_val
+            den_unreg_val = den_reg_val - reg_addend * w_sq_val
+        else:
+            num_unreg_val = float("nan")
+            den_unreg_val = float("nan")
+
+        undamped_den_ok = (
+            math.isfinite(den_reg_val)
+            and math.isfinite(den_unreg_val)
+            and den_reg_val > 0.0
+            and den_unreg_val > EXL3_UNDAMPED_CANCEL_REL_TOL * den_reg_val
+        )
+        undamped_num_ok = (
+            math.isfinite(num_reg_val)
+            and math.isfinite(num_unreg_val)
+            and num_unreg_val >= 0.0
+        )
+        if undamped_den_ok and undamped_num_ok and math.isfinite(su_rms_sq):
+            hessian_num = num_unreg_val * su_rms_sq
+            hessian_den = den_unreg_val * su_rms_sq
+            hessian_ratio = num_unreg_val / den_unreg_val
+            return (
+                "ok",
+                "dequantized_weight_space",
+                hessian_num,
+                hessian_den,
+                hessian_ratio,
+                hessian_ratio,
+            )
+        if reg_valid:
+            hessian_num = num_reg_val * su_rms_sq
+            hessian_den = den_reg_val * su_rms_sq
+            hessian_ratio = num_reg_val / den_reg_val
+            return (
+                "regularized_fallback",
+                "regularized_dequantized_weight_space",
+                hessian_num,
+                hessian_den,
+                hessian_ratio,
+                hessian_ratio,
+            )
+        return (
+            "unreliable_trace",
+            "regularized_dequantized_weight_space",
+            None,
+            None,
+            None,
+            -1.0,
+        )
+
+    hessian_domain = (
+        "dequantized_weight_space"
+        if hessian_uses_su_scale
+        else "regularized_exl3_search_space"
+    )
+    if reg_valid:
+        hessian_num = num_reg_val * su_rms_sq
+        hessian_den = den_reg_val * su_rms_sq
+        hessian_ratio = num_reg_val / den_reg_val
+        return (
+            "ok",
+            hessian_domain,
+            hessian_num,
+            hessian_den,
+            hessian_ratio,
+            hessian_ratio,
+        )
+    return (
+        "unreliable_trace",
+        hessian_domain,
+        None,
+        None,
+        None,
+        -1.0,
+    )
+
+
 def regularize(
     weight: torch.Tensor,
     su: torch.Tensor,
@@ -1618,6 +1780,11 @@ def _quantize_exl3_body(
         # so LDLQ optimizes true post-dequant output error (D_u S_u Q_k E Q_n S_v D_v).
         su_norm, su_rms = _normalize_su_for_hessian(su, su_signs)
         had_unfinalized_or_hmean = (not H_data["finalized"]) or ("H_mean" in H_data)
+        cached_scale_before = H_data.get("su_scale")
+        cached_scale_matches = (
+            cached_scale_before is not None
+            and torch.equal(cached_scale_before, su_norm.detach().cpu())
+        )
         q_fallback, H, L, _su_cached, _H_diag = finalize_capture_H(
             H_data,
             quant_args,
@@ -1625,7 +1792,7 @@ def _quantize_exl3_body(
             generator=generator,
             su_scale=su_norm,
         )
-        hessian_uses_su_scale = had_unfinalized_or_hmean or (H_data.get("su_scale") is not None)
+        hessian_uses_su_scale = had_unfinalized_or_hmean or cached_scale_matches
         if H.is_cuda:
             H = H.to(device)
         if L is not None and L.is_cuda:
@@ -1681,6 +1848,11 @@ def _quantize_exl3_body(
         hessian_den = None
         hessian_ratio = None
         hessian_status = "not_applicable_fallback" if q_fallback else "ok"
+        hessian_domain = (
+            "dequantized_weight_space"
+            if (not q_fallback and hessian_uses_su_scale)
+            else "regularized_exl3_search_space"
+        )
         if not q_fallback:
             W = weight_r
             Hd = None
@@ -1691,24 +1863,31 @@ def _quantize_exl3_body(
                 need_output_transform = bool(apply_out_scales) or has_zero_out_scales
                 reg_addend = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
 
-                # Evaluate Hessian-weighted error in true post-dequant weight space:
+                # Evaluate Hessian-weighted error in pre-FP16-cast dequantized
+                # weight space (using FP32 su/sv before casting to FP16 suh/svh):
                 #   Delta_W = diag(su) @ Q_k @ E @ Q_n @ diag(sv)
                 #   W       = diag(su) @ Q_k @ W_r @ Q_n @ diag(sv)
+                # Note: at high bitrates (e.g. K=8, NMSE ~ 2e-6), FP16 rounding
+                # of serialized suh/svh (~2.4e-4 relative step) adds a packed
+                # replay scale-cast floor outside this pre-cast trellis proxy.
                 # Since H_t = Q_k (diag(su_norm) H_mean diag(su_norm) + reg_addend I) Q_k
                 # and Q_k is orthogonal, letting E_out = E @ Q_n @ diag(sv):
                 #   tr(E_out^T H_t E_out) - reg_addend * ||E_out||_F^2
                 #     = (1 / su_rms^2) * tr(Delta_W^T H_mean Delta_W)
                 # Both E and weight_r are dropped right after this block, so
                 # transforming E_device and W_device in-place avoids an extra
-                # (k, n) GPU allocation. When apply_out_scales is False and
-                # there are no zero output columns, Q_n @ diag(sv) is orthogonal
-                # so the output transform is an exact identity and skipped.
+                # (k, n) GPU allocation, and chunked squared-norm accumulation
+                # avoids a full (k, n) temporary. When apply_out_scales is False
+                # and there are no zero output columns, Q_n @ diag(sv) is
+                # orthogonal so the output transform is an exact identity and
+                # skipped.
+                need_unreg_norm = reg_addend > 0.0 and hessian_uses_su_scale
                 E_device = E.to(device)
                 if need_output_transform:
                     blockwise_preapply_had_r_(E_device, had_n)
                     E_device *= sv_device
                 num_reg = block_trace(E_device, Hd)
-                e_sq = E_device.square().sum(dtype=torch.float64) if (reg_addend > 0.0 and hessian_uses_su_scale) else None
+                e_sq = _chunked_frobenius_sq(E_device) if need_unreg_norm else None
                 E_device = None
 
                 W_device = W.to(device)
@@ -1716,29 +1895,25 @@ def _quantize_exl3_body(
                     blockwise_preapply_had_r_(W_device, had_n)
                     W_device *= sv_device
                 den_reg = block_trace(W_device, Hd)
-                w_sq = W_device.square().sum(dtype=torch.float64) if (reg_addend > 0.0 and hessian_uses_su_scale) else None
+                w_sq = _chunked_frobenius_sq(W_device) if need_unreg_norm else None
                 W_device = None
 
-                num_reg_val = float(num_reg.item())
-                den_reg_val = float(den_reg.item())
-                su_rms_sq = (su_rms * su_rms) if hessian_uses_su_scale else 1.0
-                if reg_addend > 0.0 and hessian_uses_su_scale:
-                    num_unreg_val = num_reg_val - reg_addend * float(e_sq.item())
-                    den_unreg_val = den_reg_val - reg_addend * float(w_sq.item())
-                    if den_unreg_val > 1e-12 * max(den_reg_val, 1e-30):
-                        num_eff = max(0.0, num_unreg_val)
-                        den_eff = den_unreg_val
-                    else:
-                        num_eff = max(0.0, num_reg_val)
-                        den_eff = max(den_reg_val, 0.0)
-                else:
-                    num_eff = max(0.0, num_reg_val)
-                    den_eff = max(den_reg_val, 0.0)
-
-                hessian_num = num_eff * su_rms_sq
-                hessian_den = den_eff * su_rms_sq
-                hessian_ratio = num_eff / max(den_eff, 1e-20)
-                proxy_err = hessian_ratio
+                (
+                    hessian_status,
+                    hessian_domain,
+                    hessian_num,
+                    hessian_den,
+                    hessian_ratio,
+                    proxy_err,
+                ) = _resolve_hessian_proxy_metrics(
+                    num_reg_val=float(num_reg.item()),
+                    den_reg_val=float(den_reg.item()),
+                    reg_addend=reg_addend,
+                    hessian_uses_su_scale=hessian_uses_su_scale,
+                    su_rms=su_rms,
+                    e_sq_val=None if e_sq is None else float(e_sq.item()),
+                    w_sq_val=None if w_sq is None else float(w_sq.item()),
+                )
             except torch.OutOfMemoryError:
                 hessian_status = "out_of_memory"
                 proxy_err = -1.0
@@ -1755,15 +1930,18 @@ def _quantize_exl3_body(
             "reported_metric_kind": (
                 "unweighted_reconstruction_mse"
                 if q_fallback
-                else "hessian_weighted_relative_error"
+                else (
+                    "regularized_hessian_weighted_relative_error"
+                    if hessian_status == "regularized_fallback"
+                    else "hessian_weighted_relative_error"
+                )
             ),
             "reported_metric_value": (
                 error_metrics["mse"] if q_fallback else hessian_ratio
             ),
-            "hessian_domain": (
-                "dequantized_weight_space"
-                if (not q_fallback and hessian_uses_su_scale)
-                else "regularized_exl3_search_space"
+            "hessian_domain": hessian_domain,
+            "hessian_proxy_precision": (
+                None if q_fallback else "fp32_pre_fp16_cast"
             ),
             "hessian_sample_count": int(H_data["count"]),
             "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),

@@ -40,6 +40,7 @@ def test_quantizer_owns_raw_inputs_and_preserves_standard_padded_storage(monkeyp
         torch.testing.assert_close(weight[:,:576],original.T.float(),rtol=0,atol=0)
         assert torch.count_nonzero(weight[:,576:])==0
         assert h["H"].data_ptr()!=raw["H"].data_ptr()
+        assert h.get("single_use") is True
         called.append(True)
         h["H"].zero_()
         h["finalized"]=True
@@ -75,6 +76,8 @@ def test_mul1_encode_checks_the_requested_marker(monkeypatch):
 
 
 @pytest.mark.parametrize("key,value",[("quantizer_path","fallback"),("hessian_metric_status","oom"),
+    ("hessian_metric_status","regularized_fallback"),("hessian_metric_status","unreliable_trace"),
+    ("hessian_domain","regularized_dequantized_weight_space"),
     ("hessian_numerical_contract","old"),("hessian_transform_compute_dtype","torch.float32"),
     ("hessian_storage_dtype","torch.float64"),("hessian_sample_count",1),
     ("reported_metric_value",float("nan")),("hessian_weighted_reference_denominator",0.),
@@ -90,7 +93,8 @@ def test_quantizer_rejects_fallback_or_invalid_metric(monkeypatch,key,value):
 
 
 @pytest.mark.parametrize("options",[{"bits": 0},{"bits": 9},{"bits": True},{"bits": 4.},{"seed": False},
-    {"sigma": 0},{"sigma": float("inf")}])
+    {"sigma": 0},{"sigma": float("inf")},{"apply_out_scales": 0},{"apply_out_scales": 1},
+    {"apply_out_scales": 0.0},{"apply_out_scales": 1.0},{"apply_out_scales": "auto"}])
 def test_quantizer_rejects_unreviewed_parameters(options):
     with pytest.raises(ValueError):
         core.quantize_projection(torch.ones(576,128),{"H": torch.eye(128),"count": 4,"finalized": False},device="cpu",**options)
