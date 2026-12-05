@@ -3,6 +3,7 @@ from __future__ import annotations
 import glob
 import math
 import os
+import threading
 from functools import lru_cache
 
 import torch
@@ -10,6 +11,8 @@ import torch
 from ..ext import exllamav3_ext as ext
 
 
+_hadamard_lock = threading.RLock()
+_hadamard_dt_cache: dict[tuple[int, torch.device, torch.dtype, float], torch.Tensor] = {}
 had_dict: dict[int, torch.Tensor] = {}
 primes: set[int] = set()
 prime_limit = 1
@@ -126,7 +129,7 @@ def paley2(n: int):
     return h
 
 @lru_cache(maxsize = 100)
-def get_hadamard(n: int):
+def _get_hadamard_unlocked(n: int):
     global had_dict
 
     if not had_dict:
@@ -136,7 +139,7 @@ def get_hadamard(n: int):
 
     # Sylvester's construction
     if n % 2 == 0:
-        s = get_hadamard(n // 2)
+        s = _get_hadamard_unlocked(n // 2)
         if s is not None:
             s = sylvester(s)
             return s
@@ -154,8 +157,26 @@ def get_hadamard(n: int):
 
     return None
 
-@lru_cache(maxsize = 100)
+
+def get_hadamard(n: int):
+    with _hadamard_lock:
+        return _get_hadamard_unlocked(n)
+
+
 def get_hadamard_dt(n: int, device: torch.device | str, dtype: torch.dtype, scale = 1.0):
-    had = get_hadamard(n).to(device = device, dtype = dtype, copy = True)
-    had *= scale
-    return had
+    key = (int(n), torch.device(device), dtype, float(scale))
+    cached = _hadamard_dt_cache.get(key)
+    if cached is not None:
+        return cached
+    with _hadamard_lock:
+        cached = _hadamard_dt_cache.get(key)
+        if cached is not None:
+            return cached
+        had = _get_hadamard_unlocked(key[0]).to(device = key[1], dtype = key[2], copy = True)
+        had *= key[3]
+        if had.is_cuda:
+            # Ensure H2D copy + scale finish on the creating stream before
+            # publishing this shared read-only tensor to concurrent streams.
+            torch.cuda.current_stream(had.device).synchronize()
+        _hadamard_dt_cache[key] = had
+        return had

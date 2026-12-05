@@ -15,6 +15,12 @@ namespace cg = cooperative_groups;
 //    std::mutex mtx;
 //}
 
+DevCtx::DevCtx()
+{
+    for (int d = 0; d < MAX_DEVICES; ++d)
+        num_sms[d].store(0, std::memory_order_relaxed);
+}
+
 DevCtx& DevCtx::instance()
 {
     static DevCtx ctx;
@@ -23,10 +29,32 @@ DevCtx& DevCtx::instance()
 
 int DevCtx::get_num_sms(int device)
 {
+    const bool cacheable = (device >= 0 && device < MAX_DEVICES);
+    if (cacheable)
+    {
+        const int cached = num_sms[device].load(std::memory_order_acquire);
+        if (cached > 0) return cached;
+    }
     std::lock_guard<std::mutex> lock(mtx);
-    if (!num_sms[device])
-        cuda_check(cudaDeviceGetAttribute(&num_sms[device], cudaDevAttrMultiProcessorCount, device));
-    return num_sms[device];
+    if (cacheable)
+    {
+        const int cached = num_sms[device].load(std::memory_order_relaxed);
+        if (cached > 0) return cached;
+    }
+    int count = 0;
+    cudaError_t err = cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+    if (err != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        TORCH_CHECK(
+            false,
+            "EXL3 DevCtx::get_num_sms failed on device ",
+            device, ": ", cudaGetErrorString(err)
+        );
+    }
+    if (cacheable && count > 0)
+        num_sms[device].store(count, std::memory_order_release);
+    return count;
 }
 
 int DevCtx::get_cc(int device)

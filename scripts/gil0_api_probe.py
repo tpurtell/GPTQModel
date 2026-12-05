@@ -285,6 +285,66 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
             raise AssertionError("concurrent NF12 encode/decode/linear/embedding returned wrong values")
         return True
 
+    linalg_lock = threading.Lock()
+    linalg_tls = threading.local()
+    linalg_state: Dict[str, Any] = {}
+
+    def _linalg_worker_stream() -> "torch.cuda.Stream":
+        torch.cuda.set_device(0)
+        stream = getattr(linalg_tls, "stream", None)
+        if stream is None:
+            stream = torch.cuda.Stream(device=0)
+            linalg_tls.stream = stream
+        return stream
+
+    def linalg_cholesky_concurrent() -> bool:
+        with linalg_lock:
+            if "cholesky" not in linalg_state:
+                torch.cuda.set_device(0)
+                gen = torch.Generator(device="cuda:0").manual_seed(20260501)
+                n = 1024
+                A = torch.randn((n, 256), device="cuda:0", generator=gen, dtype=torch.float32)
+                H32 = (A @ A.T) / 256.0
+                H32.diagonal().add_(0.05 * H32.diagonal().mean())
+                H32 = ((H32 + H32.T) * 0.5).contiguous()
+                H64 = H32.to(torch.float64).contiguous()
+                ref32 = torch.linalg.cholesky(H32).cpu()
+                ref64 = torch.linalg.cholesky(H64).cpu()
+                torch.cuda.synchronize(0)
+                linalg_state["cholesky"] = (H32, H64, ref32, ref64)
+        H32, H64, ref32, ref64 = linalg_state["cholesky"]
+        stream = _linalg_worker_stream()
+        with torch.cuda.stream(stream):
+            L32 = torch.linalg.cholesky(H32)
+            L64 = torch.linalg.cholesky(H64)
+        stream.synchronize()
+        if not (torch.equal(L32.cpu(), ref32) and torch.equal(L64.cpu(), ref64)):
+            raise AssertionError("concurrent torch.linalg.cholesky diverged from sequential reference")
+        return True
+
+    def linalg_inv_concurrent() -> bool:
+        with linalg_lock:
+            if "inv" not in linalg_state:
+                torch.cuda.set_device(0)
+                gen = torch.Generator(device="cuda:0").manual_seed(20260502)
+                M = torch.randn((128, 16, 16), device="cuda:0", generator=gen, dtype=torch.float32) * 0.1
+                eye = torch.eye(16, device="cuda:0", dtype=torch.float32).unsqueeze(0)
+                D32 = (torch.tril(M) + 2.0 * eye).contiguous()
+                D64 = D32.to(torch.float64).contiguous()
+                ref32 = torch.linalg.inv(D32).cpu()
+                ref64 = torch.linalg.inv(D64).cpu()
+                torch.cuda.synchronize(0)
+                linalg_state["inv"] = (D32, D64, ref32, ref64)
+        D32, D64, ref32, ref64 = linalg_state["inv"]
+        stream = _linalg_worker_stream()
+        with torch.cuda.stream(stream):
+            inv32 = torch.linalg.inv(D32)
+            inv64 = torch.linalg.inv(D64)
+        stream.synchronize()
+        if not (torch.equal(inv32.cpu(), ref32) and torch.equal(inv64.cpu(), ref64)):
+            raise AssertionError("concurrent torch.linalg.inv diverged from sequential reference")
+        return True
+
     probes: Dict[str, Callable[[], Any]] = {
         "torch.cuda.is_available": torch.cuda.is_available,
         "torch.cuda.device_count": torch.cuda.device_count,
@@ -339,6 +399,8 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         "torch.unsqueeze": lambda: torch.unsqueeze(t(64), 0),
         "torch.diagonal": lambda: torch.diagonal(t(64)),
         "torch.matmul": lambda: torch.matmul(t(256), t(256)),
+        "torch.linalg.cholesky": linalg_cholesky_concurrent,
+        "torch.linalg.inv": linalg_inv_concurrent,
         "torch.einsum": lambda: torch.einsum("ij,jk->ik", t(128), t(128)),
         "torch.where": lambda: torch.where(t(128) > 0, t(128), t(128)),
         "torch.maximum": lambda: torch.maximum(t(128), t(128)),

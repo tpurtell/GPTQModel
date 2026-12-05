@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <tuple>
 #include <mutex>
 
@@ -21,7 +22,7 @@
 class DevCtx
 {
 private:
-    int num_sms[MAX_DEVICES] = {};
+    std::atomic<int> num_sms[MAX_DEVICES];
     int cc[MAX_DEVICES] = {};
     void* locks[MAX_DEVICES] = {};
     void* ws[MAX_DEVICES] = {};
@@ -35,7 +36,7 @@ public:
     int* get_locks(int device);
 
 private:
-    DevCtx() = default;
+    DevCtx();
     DevCtx(const DevCtx&) = delete;
     DevCtx& operator=(const DevCtx&) = delete;
 };

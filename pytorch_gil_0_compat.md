@@ -152,6 +152,8 @@ results below for that build.
 | `torch.unsqueeze` | SAFE (concurrent) | shape plumbing | - |
 | `torch.diagonal` | SAFE (concurrent) | math kernels | - |
 | `torch.matmul` | SAFE (concurrent) | calibration, Hessian | cuBLAS/hipBLAS handle per stream; safe. |
+| `torch.linalg.cholesky` | CAUTION (cold-start lazy-load race; post-init concurrent verified on CUDA GIL build, 3.14t GIL=0 pending) | EXL3 `block_ldl` / `finalize_capture_H` | First-ever CUDA linalg call in a process races PyTorch's lazy `libtorch_cuda_linalg.so` wrapper (`RuntimeError: lazy wrapper should be called at most once`); serialize a 1x1 warmup once via `_ensure_cuda_linalg_initialized` (see manual finding 6). Post-init on NVIDIA RTX PRO 6000 Max-Q SM120 (Python `3.12.7`, Torch `2.14.1+cu130`, CUDA `13.0`, 2026-12-05): 4 threads x 3 waves x 3 trials at `4096x4096` and `8192x8192` FP32/FP64 and 3 trials of `scripts/gil0_api_probe.py --only torch.linalg.cholesky` (8 threads x 4 iters) were 100% bit-exact with 0 errors/hangs. Re-run `gil0_api_probe.py` on a free-threaded `3.14t` wheel before upgrading to `SAFE (concurrent)` for GIL=0. |
+| `torch.linalg.inv` | CAUTION (cold-start lazy-load race; post-init concurrent verified on CUDA GIL build, 3.14t GIL=0 pending) | EXL3 `block_ldl` diagonal block inverse | Shares PyTorch's lazy `libtorch_cuda_linalg.so` loader; prewarmed alongside `cholesky_ex` in `_ensure_cuda_linalg_initialized` (manual finding 6). Post-init on NVIDIA RTX PRO 6000 Max-Q SM120 (Python `3.12.7`, Torch `2.14.1+cu130`, CUDA `13.0`, 2026-12-05): 4 threads x 4 waves x 3 trials on `(256, 16, 16)` and `(512, 16, 16)` FP32/FP64 and 3 trials of `scripts/gil0_api_probe.py --only torch.linalg.inv` (8 threads x 4 iters) were 100% bit-exact with 0 errors/hangs. Re-run on a free-threaded `3.14t` wheel before upgrading for GIL=0. |
 | `torch.einsum` | SAFE (concurrent) | math kernels | - |
 | `torch.where` | SAFE (concurrent) | masking | - |
 | `torch.maximum` | SAFE (concurrent) | clamping | - |
@@ -271,6 +273,52 @@ rather than incidental.
 Regression test:
 `tests/test_p2p_copy_utils.py::test_p2p_move_nested_is_ordered_on_destination_stream`
 (fails on the pre-fix code, passes after).
+
+### 6. PyTorch lazy `libtorch_cuda_linalg.so` loader races on concurrent first CUDA linalg call (2026-12-05)
+
+On NVIDIA CUDA (`torch 2.14.1+cu130`, CUDA `13.0`, NVIDIA RTX PRO 6000 Blackwell
+Max-Q SM120, even on a standard GIL build `Python 3.12.7` because C++ linalg
+ops release the GIL), PyTorch lazily `dlopen`s `libtorch_cuda_linalg.so` on the
+first CUDA `torch.linalg.*` invocation using a non-thread-safe dispatcher
+wrapper.
+
+- **Observed failure**: spawning a fresh process and sending 4 barrier-aligned
+  worker threads on distinct CUDA streams directly into
+  `finalize_capture_H(single_use=True)` -> `block_ldl` -> `torch.linalg.cholesky`
+  failed immediately on 3 of 4 threads with
+  `RuntimeError: lazy wrapper should be called at most once`.
+- **Fix**: `gptqmodel/exllamav3/modules/quant/exl3_lib/quantize.py` runs
+  `_ensure_cuda_linalg_initialized(device)` once per process under a dedicated
+  `_cuda_linalg_init_lock` (calling 1x1 `torch.linalg.cholesky_ex` and
+  `torch.linalg.inv_ex` and synchronizing the creating stream), then flips a
+  process-wide flag so all subsequent `block_ldl` calls execute lock-free across
+  concurrent streams. Similarly, `gptqmodel/exllamav3/util/hadamard.py` guards
+  cold `get_hadamard` / `get_hadamard_dt` cache population with an `RLock` and
+  synchronizes the creating CUDA stream once before publishing the cached tensor
+  to peer streams.
+- **Post-init concurrent measurements on `maxq` (SM120, Python `3.12.7`, Torch
+  `2.14.1+cu130`, 3 independent subprocess trials)**:
+  - `torch.linalg.cholesky` (4 threads x 3 waves, per-thread streams): 100%
+    bit-exact (`0` mismatches, `0` errors, `0` hangs) for `4096x4096` FP32
+    (`1.21-1.23x` vs sequential), `4096x4096` FP64 (`1.20-1.21x`), `8192x8192`
+    FP32 (`1.14-1.25x`), and `8192x8192` FP64 (`1.04-1.05x`).
+  - `torch.linalg.inv` (4 threads x 4 waves on `(256, 16, 16)` and
+    `(512, 16, 16)` FP32/FP64): 100% bit-exact (`0` mismatches, `0` errors).
+  - `finalize_capture_H(single_use=True)` unlocked vs `finalize_capture_H_mutex`
+    (4 threads x 3 waves): 100% bit-exact on `(q_fallback, H_cpu, L, su, diag)`
+    with `1.17-1.30x` wall-time speedup at `4096x4096` (`555-560 ms` ->
+    `432-478 ms`) and `1.25-1.29x` speedup at `8192x8192` (`2084-2148 ms` ->
+    `1625-1697 ms`).
+  - `scripts/gil0_api_probe.py --only torch.linalg.cholesky --only torch.linalg.inv`
+    (8 threads x 4 iters): 3/3 subprocess trials PASS. Note: `maxq` runs a GIL
+    build (`3.12.7`), so re-running `gil0_api_probe.py` on a free-threaded
+    `3.14t` wheel with `PYTHON_GIL=0` is still required before upgrading the
+    rows above to `SAFE (concurrent)` for free-threaded CPython.
+
+Regression test:
+`tests/kernels/test_exl3_trellis_opt.py::test_finalize_capture_H_single_use_concurrent_and_shared_serialization`
+(reproduces the cold-start `lazy wrapper should be called at most once` failure
+without `_ensure_cuda_linalg_initialized`, passes after).
 
 ## Adding a probe
 

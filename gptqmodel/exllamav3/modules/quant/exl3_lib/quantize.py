@@ -6,6 +6,7 @@
 # Portions of this file are adapted from turboderp-org/exllamav3.
 # Credits: TurboDerp / ExLlamaV3 contributors.
 
+import contextlib
 import math
 import threading
 from functools import lru_cache
@@ -14,7 +15,6 @@ import torch
 
 from ....ext import exllamav3_ext as ext
 from ....util.hadamard import get_hadamard_dt
-from ....util.memory import free_mem
 from ....util.progress import ProgressBar
 from ....util.tensor import save_tensor_image
 
@@ -410,11 +410,40 @@ def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
         x[:, start:end] = block_transformed
 
 
+_cuda_linalg_init_lock = threading.Lock()
+_cuda_linalg_initialized = False
+
+
+def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
+    """Serialize PyTorch's one-time lazy load of libtorch_cuda_linalg.so.
+
+    PyTorch lazily loads its CUDA linalg library via a non-thread-safe
+    dispatcher wrapper; concurrent first calls from worker threads fail with
+    ``RuntimeError: lazy wrapper should be called at most once``. Running a
+    tiny 1x1 probe once under a process-wide lock avoids the cold-start race
+    with zero steady-state contention.
+    """
+    global _cuda_linalg_initialized
+    if _cuda_linalg_initialized:
+        return
+    with _cuda_linalg_init_lock:
+        if _cuda_linalg_initialized:
+            return
+        eye = torch.eye(1, device=device, dtype=torch.float32)
+        _ = torch.linalg.cholesky_ex(eye)
+        _ = torch.linalg.inv_ex(eye.unsqueeze(0))
+        torch.cuda.current_stream(device).synchronize()
+        _cuda_linalg_initialized = True
+
+
 def block_ldl(H: torch.Tensor, b: int, verbose: bool):
 
     n, _ = H.shape
     assert (n % b == 0)
     m = n // b
+
+    if H.is_cuda:
+        _ensure_cuda_linalg_initialized(H.device)
 
     # Cholesky factorization: H = L @ L.T
     # Try on GPU first
@@ -436,10 +465,15 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
             raise e
     if retry_cpu:
         print(f" !! Out of memory on {str(H.device)}, trying CPU fallback")
-        free_mem()
+        # Do not invoke global free_mem() (gc.collect() + torch.cuda.empty_cache()) here:
+        # block_ldl can execute under finalize_capture_H_mutex (shared H_data) or
+        # concurrently across worker streams (single_use), where stop-the-world GC
+        # risks finalizer deadlocks and empty_cache() serializes/thrashes peer streams.
+        # PyTorch's caching allocator already reclaims cached blocks before raising OOM,
+        # and H.copy_(L_cpu) reuses H's existing GPU buffer in place.
         H_cpu = H.cpu()
         L_cpu = torch.linalg.cholesky(H_cpu)
-        # This is ugly, but overwrite H in VRAM to avoid allocating a new tensor, then replace reference with CPU copy
+        # Overwrite H in VRAM to avoid allocating a new tensor, then replace reference with CPU copy
         H.copy_(L_cpu)
         del L_cpu
         L = H
@@ -727,6 +761,11 @@ def fallback_quant(
 finalize_capture_H_mutex = threading.Lock()
 
 
+def _capture_H_lock(H_data: dict):
+    """Serialize shared H_data transitions while letting private single_use Hessians run concurrently."""
+    return contextlib.nullcontext() if H_data.get("single_use") else finalize_capture_H_mutex
+
+
 @torch.no_grad()
 def restore_hessian_symmetry_(H: torch.Tensor, quant_args: dict) -> None:
     """Restore symmetry lost to independent finite-precision Hadamard GEMMs."""
@@ -842,7 +881,8 @@ def _prepare_capture_H_locked(
 ) -> None:
     """Normalize raw captured H into H_mean, diagonal stats, and input signs.
 
-    Must be called while holding ``finalize_capture_H_mutex``. Separated from
+    Must be called while holding ``finalize_capture_H_mutex`` for shared
+    ``H_data``, or on a private ``single_use`` ``H_data``. Separated from
     the FP64 congruence + block-LDL factorization so ``quantize_exl3`` can run
     ``regularize()`` first and supply channel magnitudes ``D_u = |su|`` when
     building ``H_t`` and ``L``.
@@ -911,7 +951,7 @@ def prepare_capture_H(
     generator: torch.Generator | None = None,
 ):
     """Prepare H_data before ``regularize()`` without finalizing ``H_t``/``L``."""
-    with finalize_capture_H_mutex:
+    with _capture_H_lock(H_data):
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
         raw_diag = H_data.get("raw_diag", H_data["diag"])
         raw_q_fallback = bool(H_data.get("raw_q_fallback", H_data["q_fallback"]))
@@ -962,7 +1002,7 @@ def finalize_capture_H(
     generator: torch.Generator | None = None,
     su_scale: torch.Tensor | None = None,
 ):
-    with finalize_capture_H_mutex:
+    with _capture_H_lock(H_data):
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
         raw_q_fallback = bool(H_data.get("raw_q_fallback", H_data["q_fallback"]))
 
