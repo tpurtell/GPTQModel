@@ -77,6 +77,33 @@ def test_quantize_cu_rocm_and_compact_guards_clean():
         assert count > 0, f"expected {tok} in quantize.cu"
 
 
+def test_quantize_cu_shared_stream_pair_and_poison_guards():
+    """Verify CPU-side source contracts for shared-stream launch-pair isolation,
+    launch-error flag cleanup, and full-tile failure-safe output poisoning."""
+    cu_path = Path(__file__).resolve().parents[2] / "gptqmodel_ext" / "exllamav3" / "quant" / "quantize.cu"
+    text = cu_path.read_text(encoding="utf-8")
+
+    # Pointer-stable per-(device, stream) Entry holding its own launch_mtx
+    assert "std::unique_ptr<Entry>" in text
+    assert "std::mutex launch_mtx;" in text
+    assert "std::lock_guard<std::mutex> stream_pair_lock(status_entry->launch_mtx);" in text
+
+    # Launch pair must both sit inside the stream_pair_lock block with error cleanup
+    lock_pos = text.index("std::lock_guard<std::mutex> stream_pair_lock(status_entry->launch_mtx);")
+    fast_pos = text.index("quantize_tiles_kernel_fn<<<", lock_pos)
+    rescaled_pos = text.index("quantize_tiles_rescaled_kernel<<<", fast_pos)
+    post_rescaled = text[rescaled_pos : rescaled_pos + 900]
+    assert "cudaGetLastError()" in text[fast_pos:rescaled_pos]
+    assert "cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream)" in text[fast_pos:rescaled_pos]
+    assert "cudaGetLastError()" in post_rescaled
+    assert "cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream)" in post_rescaled
+
+    # Failure-safe full-tile poisoning in fast kernel on both non-finite and saturated paths
+    assert "atomicOr(status_flags, EXL3_STATUS_NONFINITE)" in text
+    assert text.count("atomicOr(status_flags, EXL3_STATUS_SATURATED)") >= 2
+    assert text.count("out_idx[ri] = 0;") >= 3
+
+
 def test_edge_row_bytes_compact_sizing():
     assert exl3_q._edge_row_bytes(1) == 16384
     assert exl3_q._edge_row_bytes(2) == 8192
@@ -262,16 +289,23 @@ def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: fl
     with pytest.raises(RuntimeError, match="non-finite"):
         exl3_q.quantize_tiles(bad_src, {"K": K, "mul1": True})
 
-    # Direct async C++ op boundary must fail closed by poisoning the non-finite tile
-    # with NaN (never emitting fake finite values) and clearing stream status cleanly.
+    # Direct async C++ op boundary must fail closed by poisoning every non-finite
+    # (and unresolved saturated) tile with all-qNaN weights and zeroed indices
+    # (never leaking pre-filled sentinels or stale finite values) and clearing
+    # stream status cleanly.
+    bad_mixed = bad_src.clone()
+    bad_mixed[2].fill_(500.0)
     edges = 65536 >> K
-    out = torch.zeros_like(bad_src)
-    idx = torch.zeros_like(bad_src, dtype=torch.int16)
+    out = torch.full_like(bad_mixed, 123.0)
+    idx = torch.full_like(bad_mixed, -123, dtype=torch.int16)
     costs = torch.empty((3, 2, edges), device="cuda", dtype=torch.float16)
     hist = torch.empty((3, 256, exl3_q._edge_row_bytes(K)), device="cuda", dtype=torch.uint8)
-    exllamav3_ext.quantize_tiles(bad_src, out, idx, costs, hist, K, False, True)
+    exllamav3_ext.quantize_tiles(bad_mixed, out, idx, costs, hist, K, False, True)
     torch.cuda.synchronize()
     assert torch.isnan(out[1]).all(), f"Expected all-NaN fail-closed output on bad tile K={K}"
+    assert (idx[1] == 0).all(), f"Expected zeroed indices on bad tile K={K}"
+    assert torch.isnan(out[2]).all(), f"Expected all-NaN fail-closed output on saturated tile in bad batch K={K}"
+    assert (idx[2] == 0).all(), f"Expected zeroed indices on saturated tile in bad batch K={K}"
 
     # Subsequent valid launch in the same process must succeed cleanly.
     ok_out, ok_idx = exl3_q.quantize_tiles(src, {"K": K, "mul1": True})
@@ -371,6 +405,201 @@ for idx, (K, cb) in enumerate(configs):
             capture_output=True,
             text=True,
             timeout=120,
+        )
+        assert proc.returncode == 0, f"trial={trial} failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_quantize_tiles_shared_stream_concurrent_status_isolation():
+    """Concurrent threads sharing the EXACT SAME CUDA stream (both default stream
+    and an explicit shared torch.cuda.Stream) with PYTHON_GIL=0 must serialize
+    [fast, rescaled] enqueue pairs so normal, extreme-outlier (rescaled fallback),
+    and NaN/Inf fail-closed calls never steal or corrupt each other's status flag."""
+    worker_script = """
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import torch
+from gptqmodel.exllamav3.ext import exllamav3_ext, prewarm_exllamav3_extension
+from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as exl3_q
+
+assert prewarm_exllamav3_extension()
+
+def make_q_args(K, cb):
+    q = {"K": K}
+    if cb == "mcg":
+        q["mcg"] = True
+    elif cb == "mul1":
+        q["mul1"] = True
+    return q
+
+def check_packed_tail_biting(out_gpu, idx_gpu, K, cb):
+    assert torch.isfinite(out_gpu).all(), f"non-finite outlier output K={K} cb={cb}"
+    idx_u16 = idx_gpu.detach().cpu().to(torch.int64) & 0xFFFF
+    overlap_mask = (1 << (16 - K)) - 1
+    next_idx = torch.roll(idx_u16, shifts=-1, dims=1)
+    assert torch.equal(idx_u16 & overlap_mask, next_idx >> K), f"broken closure K={K} cb={cb}"
+    num_tiles = idx_gpu.shape[0]
+    assert num_tiles % 8 == 0
+    idx_blk = idx_gpu.reshape(1, num_tiles, 256).contiguous()
+    packed = exl3_q.pack_trellis(idx_blk, {"K": K})
+    unpacked = torch.empty_like(idx_blk)
+    exllamav3_ext.unpack_trellis(unpacked, packed, K)
+    recon = torch.empty((16, num_tiles * 16), device=idx_gpu.device, dtype=torch.float16)
+    exllamav3_ext.reconstruct(recon, packed, K, cb == "mcg", cb == "mul1")
+    torch.cuda.synchronize()
+    assert torch.equal(unpacked, idx_blk), f"unpack mismatch K={K} cb={cb}"
+    expected_recon = exl3_q.tile_core_permute_i(out_gpu, num_tiles, num_tiles * 16).half()
+    assert torch.equal(recon, expected_recon), f"reconstruct mismatch K={K} cb={cb}"
+
+# Build deterministic normal, extreme-outlier (|w|=500 -> rescaled path), and NaN/Inf batches
+norm0_cfg = (4, "mul1")
+norm1_cfg = (6, "mul1")
+norm0 = torch.randn((4, 256), generator=torch.Generator().manual_seed(7101), dtype=torch.float32).cuda()
+norm1 = torch.randn((4, 256), generator=torch.Generator().manual_seed(7102), dtype=torch.float32).cuda()
+
+outlier_cfgs = [(2, "mul1"), (4, "mcg"), (8, "3inst")]
+outliers = []
+for idx_o, (K, cb) in enumerate(outlier_cfgs):
+    t = torch.randn((8, 256), generator=torch.Generator().manual_seed(7200 + idx_o), dtype=torch.float32).cuda()
+    t[1].fill_(25.0)
+    t[2, 0] = 500.0
+    t[2, 128] = -500.0
+    t[3].fill_(500.0)
+    t[4].fill_(-500.0)
+    t[5, 7] = 1.0e6
+    outliers.append(t)
+
+nan_batch = norm0.clone()
+nan_batch[1, 13] = float("nan")
+nan_batch[2].fill_(500.0)
+
+inf_batch = norm1.clone()
+inf_batch[0, 4] = float("inf")
+inf_batch[3, 99] = float("-inf")
+
+direct_outlier = outliers[1][:4].clone()
+direct_outlier_cfg = (4, "mul1")
+direct_mixed = norm0[:3].clone()
+direct_mixed[1, 19] = float("nan")
+direct_mixed[2].fill_(500.0)
+
+# Precompute sequential ground-truth references on an isolated setup stream so
+# the shared default & explicit streams under test start completely cold.
+setup_stream = torch.cuda.Stream(device=0)
+with torch.cuda.stream(setup_stream):
+    ref_norm0 = tuple(x.cpu() for x in exl3_q.quantize_tiles(norm0, make_q_args(*norm0_cfg)))
+    ref_norm1 = tuple(x.cpu() for x in exl3_q.quantize_tiles(norm1, make_q_args(*norm1_cfg)))
+    ref_outliers = [
+        tuple(x.cpu() for x in exl3_q.quantize_tiles(t, make_q_args(K, cb)))
+        for t, (K, cb) in zip(outliers, outlier_cfgs)
+    ]
+    ref_direct_outlier = tuple(x.cpu() for x in exl3_q.quantize_tiles(direct_outlier, make_q_args(*direct_outlier_cfg)))
+    ref_direct_tile0 = tuple(x.cpu() for x in exl3_q.quantize_tiles(direct_mixed[0:1], make_q_args(*direct_outlier_cfg)))
+setup_stream.synchronize()
+
+for mode in ("default_stream", "explicit_shared_stream"):
+    shared_stream = (
+        torch.cuda.default_stream(0)
+        if mode == "default_stream"
+        else torch.cuda.Stream(device=0)
+    )
+    barrier = threading.Barrier(8)
+    captured_outliers = [None] * len(outlier_cfgs)
+    errors = []
+
+    def worker(tid):
+        try:
+            torch.cuda.set_device(0)
+            with torch.cuda.stream(shared_stream):
+                for it in range(12):
+                    # Align all 8 threads on every iteration to maximize simultaneous
+                    # contention on the shared stream's [fast, rescaled] launch pair.
+                    barrier.wait()
+                    if tid == 0:
+                        out, qi = exl3_q.quantize_tiles(norm0, make_q_args(*norm0_cfg))
+                        shared_stream.synchronize()
+                        assert torch.equal(out.cpu(), ref_norm0[0]), f"{mode} t0 out mismatch it={it}"
+                        assert torch.equal(qi.cpu(), ref_norm0[1]), f"{mode} t0 idx mismatch it={it}"
+                    elif tid == 1:
+                        out, qi = exl3_q.quantize_tiles(norm1, make_q_args(*norm1_cfg))
+                        shared_stream.synchronize()
+                        assert torch.equal(out.cpu(), ref_norm1[0]), f"{mode} t1 out mismatch it={it}"
+                        assert torch.equal(qi.cpu(), ref_norm1[1]), f"{mode} t1 idx mismatch it={it}"
+                    elif tid in (2, 3, 4):
+                        oidx = tid - 2
+                        K, cb = outlier_cfgs[oidx]
+                        out, qi = exl3_q.quantize_tiles(outliers[oidx], make_q_args(K, cb))
+                        shared_stream.synchronize()
+                        assert torch.isfinite(out).all(), f"{mode} t{tid} non-finite outlier it={it}"
+                        assert torch.equal(out.cpu(), ref_outliers[oidx][0]), f"{mode} t{tid} out mismatch it={it}"
+                        assert torch.equal(qi.cpu(), ref_outliers[oidx][1]), f"{mode} t{tid} idx mismatch it={it}"
+                        if it == 11:
+                            captured_outliers[oidx] = (out.clone(), qi.clone())
+                    elif tid == 5:
+                        raised = False
+                        try:
+                            exl3_q.quantize_tiles(nan_batch, make_q_args(*norm0_cfg))
+                        except RuntimeError as exc:
+                            assert "non-finite" in str(exc), f"{mode} unexpected error: {exc}"
+                            raised = True
+                        assert raised, f"{mode} t5 NaN batch did not fail closed it={it}"
+                    elif tid == 6:
+                        raised = False
+                        try:
+                            exl3_q.quantize_tiles(inf_batch, make_q_args(*norm1_cfg))
+                        except RuntimeError as exc:
+                            assert "non-finite" in str(exc), f"{mode} unexpected error: {exc}"
+                            raised = True
+                        assert raised, f"{mode} t6 Inf batch did not fail closed it={it}"
+                    else:
+                        # Direct C++ op boundary with pre-filled non-NaN sentinels,
+                        # issuing outlier + mixed-NaN launches back-to-back async.
+                        K, cb = direct_outlier_cfg
+                        edges = 65536 >> K
+                        row_bytes = exl3_q._edge_row_bytes(K)
+                        out_o = torch.full_like(direct_outlier, 123.0)
+                        qi_o = torch.full_like(direct_outlier, -123, dtype=torch.int16)
+                        costs = torch.empty((4, 2, edges), device="cuda", dtype=torch.float16)
+                        hist = torch.empty((4, 256, row_bytes), device="cuda", dtype=torch.uint8)
+                        exllamav3_ext.quantize_tiles(direct_outlier, out_o, qi_o, costs, hist, K, False, True)
+
+                        out_m = torch.full_like(direct_mixed, 123.0)
+                        qi_m = torch.full_like(direct_mixed, -123, dtype=torch.int16)
+                        exllamav3_ext.quantize_tiles(direct_mixed, out_m, qi_m, costs, hist, K, False, True)
+                        shared_stream.synchronize()
+
+                        assert torch.isfinite(out_o).all(), f"{mode} t7 direct outlier non-finite it={it}"
+                        assert torch.equal(out_o.cpu(), ref_direct_outlier[0]), f"{mode} t7 direct out mismatch it={it}"
+                        assert torch.equal(qi_o.cpu(), ref_direct_outlier[1]), f"{mode} t7 direct idx mismatch it={it}"
+                        assert torch.equal(out_m[0:1].cpu(), ref_direct_tile0[0]), f"{mode} t7 mixed tile0 out mismatch"
+                        assert torch.equal(qi_m[0:1].cpu(), ref_direct_tile0[1]), f"{mode} t7 mixed tile0 idx mismatch"
+                        assert torch.isnan(out_m[1]).all(), f"{mode} t7 mixed NaN tile not poisoned"
+                        assert (qi_m[1] == 0).all(), f"{mode} t7 mixed NaN indices not zeroed"
+                        assert torch.isnan(out_m[2]).all(), f"{mode} t7 mixed sat tile not poisoned"
+                        assert (qi_m[2] == 0).all(), f"{mode} t7 mixed sat indices not zeroed"
+        except BaseException as exc:
+            errors.append((mode, tid, repr(exc)))
+            barrier.abort()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(8)))
+    assert not errors, f"shared-stream errors ({mode}): {errors}"
+
+    for oidx, (K, cb) in enumerate(outlier_cfgs):
+        assert captured_outliers[oidx] is not None
+        check_packed_tail_biting(captured_outliers[oidx][0], captured_outliers[oidx][1], K, cb)
+"""
+    env = os.environ.copy()
+    env["PYTHON_GIL"] = "0"
+    repo_root = Path(__file__).resolve().parents[2]
+    for trial in range(3):
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_script],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
         )
         assert proc.returncode == 0, f"trial={trial} failed:\n{proc.stdout}\n{proc.stderr}"
 

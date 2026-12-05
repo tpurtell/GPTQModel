@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -242,39 +243,48 @@ enum : int
     EXL3_STATUS_SATURATED = 2,
 };
 
-// Per-(device, stream) 4-byte device status flag initialized once to 0.
-// Every quantize_tiles call runs the fast kernel followed by a 1-CTA async
-// rescaled-fallback kernel on the same FIFO stream: on normal batches the
-// fallback reads *d_flag == 0 and exits immediately (~1.5 us, zero host sync);
-// on saturated/non-finite batches it resolves saturated tiles and resets
+// Per-(device, stream) 4-byte device status flag + host launch-pair mutex.
+// Every quantize_tiles call serializes its host-side [fast, rescaled] enqueue
+// pair on entry->launch_mtx so concurrent threads sharing the same CUDA stream
+// never interleave across *d_flag, while distinct streams use distinct mutexes
+// (zero cross-stream contention). On normal batches the 1-CTA async fallback
+// reads *d_flag == 0 and exits immediately (~1.5 us, zero host sync); on
+// saturated/non-finite batches it resolves saturated tiles and resets
 // *d_flag = 0 on-device before returning.
 struct StreamStatusCache
 {
-    std::mutex mtx;
-    std::unordered_map<uint64_t, int*> flags[MAX_DEVICES];
+    struct Entry
+    {
+        std::mutex launch_mtx;
+        int* d_flag = nullptr;
+    };
 
-    int* get_flag(int device, cudaStream_t stream)
+    std::mutex mtx;
+    std::unordered_map<uint64_t, std::unique_ptr<Entry>> entries[MAX_DEVICES];
+
+    Entry* get_entry(int device, cudaStream_t stream)
     {
         const uint64_t key = (uint64_t) (uintptr_t) stream;
         thread_local int tls_device = -1;
         thread_local uint64_t tls_key = 0;
-        thread_local int* tls_flag = nullptr;
-        if (tls_flag != nullptr && tls_device == device && tls_key == key)
-            return tls_flag;
+        thread_local Entry* tls_entry = nullptr;
+        if (tls_entry != nullptr && tls_device == device && tls_key == key)
+            return tls_entry;
 
         TORCH_CHECK(
             device >= 0 && device < MAX_DEVICES,
             "EXL3 quantize_tiles device ordinal ", device, " exceeds MAX_DEVICES=", MAX_DEVICES
         );
         std::lock_guard<std::mutex> lock(mtx);
-        auto& table = flags[device];
+        auto& table = entries[device];
         auto it = table.find(key);
         if (it != table.end())
         {
+            Entry* entry = it->second.get();
             tls_device = device;
             tls_key = key;
-            tls_flag = it->second;
-            return it->second;
+            tls_entry = entry;
+            return entry;
         }
         int* d_flag = nullptr;
         cudaError_t err = cudaMalloc(&d_flag, sizeof(int));
@@ -290,11 +300,14 @@ struct StreamStatusCache
             (void) cudaGetLastError();
             TORCH_CHECK(false, "EXL3 quantize_tiles cudaMemsetAsync(status_flag) failed: ", cudaGetErrorString(err));
         }
-        table.emplace(key, d_flag);
+        auto owned = std::make_unique<Entry>();
+        owned->d_flag = d_flag;
+        Entry* entry = owned.get();
+        table.emplace(key, std::move(owned));
         tls_device = device;
         tls_key = key;
-        tls_flag = d_flag;
-        return d_flag;
+        tls_entry = entry;
+        return entry;
     }
 };
 
@@ -451,8 +464,19 @@ void quantize_tiles_kernel
             }
             if (__syncthreads_or(nonfinite))
             {
-                if (thread == 0 && status_flags)
-                    atomicOr(status_flags, EXL3_STATUS_NONFINITE);
+                if (thread == 0)
+                {
+                    float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+                    uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
+                    #pragma unroll 1
+                    for (int ri = 0; ri < 256; ++ri)
+                    {
+                        out_tile[ri] = __int_as_float(0x7fc00000);
+                        out_idx[ri] = 0;
+                    }
+                    if (status_flags) atomicOr(status_flags, EXL3_STATUS_NONFINITE);
+                }
+                __syncthreads();
                 continue;
             }
         }
@@ -1121,9 +1145,17 @@ void quantize_tiles_kernel
                 {
                     if (thread == 0)
                     {
-                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
+                        float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+                        uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
+                        #pragma unroll 1
+                        for (int ri = 0; ri < 256; ++ri)
+                        {
+                            out_tile[ri] = __int_as_float(0x7fc00000);
+                            out_idx[ri] = 0;
+                        }
                         if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
                     }
+                    __syncthreads();
                     break;
                 }
                 end_state = backward(128, false, end_state);
@@ -1138,22 +1170,27 @@ void quantize_tiles_kernel
                                                   : end_state;
                     pass2_bad = !__hlt(temp_costs[end_slot], H_INF);
                 }
-                if (__syncthreads_or(pass2_bad))
+                bool sat = (__syncthreads_or(pass2_bad) != 0);
+                if (!sat)
+                {
+                    const int closed_state = backward(0, true, end_state);
+                    sat = (closed_state != end_state);
+                }
+                if (sat)
                 {
                     if (thread == 0)
                     {
-                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
+                        float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+                        uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
+                        #pragma unroll 1
+                        for (int ri = 0; ri < 256; ++ri)
+                        {
+                            out_tile[ri] = __int_as_float(0x7fc00000);
+                            out_idx[ri] = 0;
+                        }
                         if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
                     }
-                }
-                else
-                {
-                    const int closed_state = backward(0, true, end_state);
-                    if (thread == 0 && closed_state != end_state)
-                    {
-                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
-                        if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
-                    }
+                    __syncthreads();
                 }
             }
         }
@@ -1185,10 +1222,12 @@ void quantize_tiles_rescaled_kernel
 {
     const int flags = *status_flags;
     if (flags == 0) return;
+    // Ensure all warps have observed *status_flags before thread 0 can clear it.
+    __syncthreads();
 
     const int thread = threadIdx.x;
     // If any tile in the batch had non-finite (NaN/Inf) inputs, poison every
-    // non-finite (or flagged) tile with qNaN across all 256 outputs (fail-closed)
+    // non-finite tile with qNaN weights and zeroed indices (fail-closed)
     // and clear the stream flag for the next call.
     if ((flags & EXL3_STATUS_NONFINITE) != 0)
     {
@@ -1199,7 +1238,11 @@ void quantize_tiles_rescaled_kernel
             if (__syncthreads_or(bad))
             {
                 if (thread < 256)
-                    output_tiles_ptr[(size_t) 256 * tile_idx + thread] = __int_as_float(0x7fc00000);
+                {
+                    const size_t out_off = (size_t) 256 * tile_idx + thread;
+                    output_tiles_ptr[out_off] = __int_as_float(0x7fc00000);
+                    output_indices_ptr[out_off] = 0;
+                }
                 __syncthreads();
             }
         }
@@ -1435,7 +1478,10 @@ void quantize_tiles_rescaled_kernel
                     if (!ok)
                     {
                         for (int ri = 0; ri < 256; ++ri)
+                        {
                             output_tile[ri] = __int_as_float(0x7fc00000);
+                            output_indices[ri] = 0;
+                        }
                     }
                 }
                 __syncthreads();
@@ -1443,7 +1489,10 @@ void quantize_tiles_rescaled_kernel
         }
 
         if (failed && thread < 256)
+        {
             output_tile[thread] = __int_as_float(0x7fc00000);
+            output_indices[thread] = 0;
+        }
         __syncthreads();
     }
 
@@ -1496,10 +1545,14 @@ void quantize_tiles
     TORCH_CHECK(K >= 1 && K <= 8, "EXL3 quantize_tiles requires K in 1..8, got ", K);
     TORCH_CHECK_DIM(input_tiles, 2);
     TORCH_CHECK_SIZE(input_tiles, 1, 256);
+    TORCH_CHECK_SHAPES_FULL(input_tiles, output_tiles);
     TORCH_CHECK_SHAPES_FULL(input_tiles, output_indices);
     TORCH_CHECK_DTYPE(input_tiles, kFloat);
     TORCH_CHECK_DTYPE(output_tiles, kFloat);
     TORCH_CHECK_DTYPE(output_indices, kShort);
+    TORCH_CHECK(input_tiles.is_contiguous(), "input_tiles must be contiguous");
+    TORCH_CHECK(output_tiles.is_contiguous(), "output_tiles must be contiguous");
+    TORCH_CHECK(output_indices.is_contiguous(), "output_indices must be contiguous");
 
     const int edges = 65536 >> K;
     const int row_bytes = quantize_edge_row_bytes(K);
@@ -1529,8 +1582,13 @@ void quantize_tiles
     }
     const size_t tile_edge_stride_bytes = (size_t) temp_edges.stride(0) * (size_t) temp_edges.element_size();
 
-    int device;
-    cudaGetDevice(&device);
+    int device = -1;
+    cudaError_t dev_err = cudaGetDevice(&device);
+    if (dev_err != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        TORCH_CHECK(false, "EXL3 quantize_tiles cudaGetDevice failed: ", cudaGetErrorString(dev_err));
+    }
     const int num_sms = DevCtx::instance().get_num_sms(device);
     const int scratch_slots = (int) MIN(temp_costs.size(0), temp_edges.size(0));
     TORCH_CHECK(scratch_slots > 0, "temp scratch buffers must have positive batch size");
@@ -1565,39 +1623,65 @@ void quantize_tiles
     const int attr_slot = compact ? (24 + cb) : kernel_idx;
     cache.ensure_dynamic_shmem(device, attr_slot, (const void*) quantize_tiles_kernel_fn, shmem);
 
-    int* d_status = quantize_stream_status_cache().get_flag(device, stream);
+    auto* status_entry = quantize_stream_status_cache().get_entry(device, stream);
+    {
+        // Serialize the host-side [fast, rescaled] launch pair on this (device, stream)
+        // so concurrent threads sharing a CUDA stream never interleave across *d_flag.
+        // Distinct streams own distinct Entry::launch_mtx (zero cross-stream contention).
+        std::lock_guard<std::mutex> stream_pair_lock(status_entry->launch_mtx);
 
-    // Persistent-CTA single launch processes all num_tiles while keeping the
-    // temp_edges working set bounded to grid_blocks <= num_sms (L2-resident).
-    quantize_tiles_kernel_fn<<<grid_blocks, threads, shmem, stream>>>
-    (
-        (const float*) input_tiles.data_ptr(),
-        (float*) output_tiles.data_ptr(),
-        (uint16_t*) output_indices.data_ptr(),
-        (half*) temp_costs.data_ptr(),
-        (uint8_t*) temp_edges.data_ptr(),
-        tile_edge_stride_bytes,
-        num_tiles,
-        d_status
-    );
-    cuda_check(cudaPeekAtLastError());
+        // Persistent-CTA single launch processes all num_tiles while keeping the
+        // temp_edges working set bounded to grid_blocks <= num_sms (L2-resident).
+        quantize_tiles_kernel_fn<<<grid_blocks, threads, shmem, stream>>>
+        (
+            (const float*) input_tiles.data_ptr(),
+            (float*) output_tiles.data_ptr(),
+            (uint16_t*) output_indices.data_ptr(),
+            (half*) temp_costs.data_ptr(),
+            (uint8_t*) temp_edges.data_ptr(),
+            tile_edge_stride_bytes,
+            num_tiles,
+            status_entry->d_flag
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
+            (void) cudaGetLastError();
+            TORCH_CHECK(
+                false,
+                "EXL3 quantize_tiles fast kernel launch failed: ",
+                cudaGetErrorString(err)
+            );
+        }
 
-    // Async 1-CTA bounded-rescaled fallback: on normal tiles (*d_status == 0)
-    // exits immediately (~1.5 us, zero host sync); on saturated extreme-outlier
-    // tiles recomputes flagged tiles with proven-bounded rescaled DP and clears *d_status.
-    quantize_tiles_rescaled_kernel<<<1, threads, 0, stream>>>
-    (
-        (const float*) input_tiles.data_ptr(),
-        (float*) output_tiles.data_ptr(),
-        (uint16_t*) output_indices.data_ptr(),
-        (half*) temp_costs.data_ptr(),
-        (uint8_t*) temp_edges.data_ptr(),
-        num_tiles,
-        K,
-        cb,
-        d_status
-    );
-    cuda_check(cudaPeekAtLastError());
+        // Async 1-CTA bounded-rescaled fallback: on normal tiles (*d_flag == 0)
+        // exits immediately (~1.5 us, zero host sync); on saturated extreme-outlier
+        // tiles recomputes flagged tiles with proven-bounded rescaled DP and clears *d_flag.
+        quantize_tiles_rescaled_kernel<<<1, threads, 0, stream>>>
+        (
+            (const float*) input_tiles.data_ptr(),
+            (float*) output_tiles.data_ptr(),
+            (uint16_t*) output_indices.data_ptr(),
+            (half*) temp_costs.data_ptr(),
+            (uint8_t*) temp_edges.data_ptr(),
+            num_tiles,
+            K,
+            cb,
+            status_entry->d_flag
+        );
+        err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
+            (void) cudaGetLastError();
+            TORCH_CHECK(
+                false,
+                "EXL3 quantize_tiles rescaled fallback launch failed: ",
+                cudaGetErrorString(err)
+            );
+        }
+    }
 }
 
 template <typename T>
