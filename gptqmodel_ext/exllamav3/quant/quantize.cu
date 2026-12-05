@@ -6,42 +6,226 @@
 #include "../util.cuh"
 #include "codebook.cuh"
 #include "exl3_devctx.cuh"
+#include <array>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 
 #define NUM_THREADS 1024
 #define H_INF __ushort_as_half(0x7c00)
 #define H_NINF __ushort_as_half(0xfc00)
-// fp32 +inf for the trellis inner-loop arithmetic. Scalar fp16 arithmetic is
-// emulated (cvt/add/cvt) on AMD GPUs, so the cost/error accumulation runs in
-// fp32 there while the stored costs stay half to keep the shared-memory
-// footprint and layout unchanged.
+// fp32 +inf for the trellis inner-loop arithmetic on ROCm/HIP and pre-Ampere CUDA,
+// or when exact FP32 cost accumulation is selected.
 #define H_INF_F __int_as_float(0x7f800000)
 
+// Native SM80+ CUDA half2 cost accumulation mode:
+//   0 = FP32 cost accumulation for all K (100% bit-exact with FP32 oracle)
+//   1 = SM80+ CUDA native half2 cost accumulation for all K (ROCm/HIP always uses FP32)
+//   2 = SM80+ CUDA native half2 for K <= 6, FP32 for K >= 7 (ROCm/HIP always uses FP32)
+#ifndef EXL3_VITERBI_FP16_COST
+#define EXL3_VITERBI_FP16_COST 1
+#endif
+
+namespace
+{
+
+__host__ __device__ constexpr int quantize_edge_row_bytes(int K)
+{
+    const int edges = 65536 >> K;
+    return (K <= 4) ? (edges >> 1) : edges;
+}
+
+template <int K>
+__device__ __host__ constexpr bool use_fp16_cost_acc()
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+    #if EXL3_VITERBI_FP16_COST == 1
+        return true;
+    #elif EXL3_VITERBI_FP16_COST == 2
+        return (K <= 6);
+    #else
+        return false;
+    #endif
+#else
+    return false;
+#endif
+}
+
+template <int cb>
+__device__ __forceinline__ constexpr uint32_t cb_mult()
+{
+    if constexpr (cb == 0) return 89226354u;
+    else if constexpr (cb == 1) return 0xCBAC1FEDu;
+    else return 0x83DCD12Du;
+}
+
+template <int cb>
+__device__ __forceinline__ constexpr uint32_t cb_add()
+{
+    if constexpr (cb == 0) return 64248484u;
+    else return 0u;
+}
+
+// Fast 2-state decode from pre-multiplied linear hash states x0, x1
+// (bit-exact with decode_3inst<cb>(state) for all 65,536 states).
+template <int cb>
+__device__ __forceinline__ half2 decode_premul_pair(uint32_t x0, uint32_t x1)
+{
+    if constexpr (cb == 0 || cb == 1)
+    {
+        x0 = exl3_lop3_6a(x0, 0x8fff8fffu, 0x3b603b60u);
+        x1 = exl3_lop3_6a(x1, 0x8fff8fffu, 0x3b603b60u);
+        half2_uint32 xu0(x0);
+        half2_uint32 xu1(x1);
+        half2 d0 = __lows2half2(xu0.as_half2, xu1.as_half2);
+        half2 d1 = __highs2half2(xu0.as_half2, xu1.as_half2);
+        return __hadd2(d0, d1);
+    }
+    else
+    {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+        uint32_t sum0, sum1;
+        asm("dp4a.u32.u32 %0, %1, 0x01010101, 0x6400;" : "=r"(sum0) : "r"(x0));
+        asm("dp4a.u32.u32 %0, %1, 0x01010101, 0x6400;" : "=r"(sum1) : "r"(x1));
+        half2 h2 = half2_uint32(__byte_perm(sum0, sum1, 0x5410u)).as_half2;
+#else
+        const uint32_t acc = 0x6400u;
+        const uint32_t sum0 = exl3_vabsdiff4_sum(x0, acc);
+        const uint32_t sum1 = exl3_vabsdiff4_sum(x1, acc);
+        half_uint16 h0((uint16_t) sum0);
+        half_uint16 h1((uint16_t) sum1);
+        half2 h2 = __halves2half2(h0.as_half, h1.as_half);
+#endif
+        const half2 k_inv_h2 = __half2half2(__ushort_as_half(0x1eee));
+        const half2 k_bias_h2 = __half2half2(__ushort_as_half(0xc931));
+        return __hfma2(h2, k_inv_h2, k_bias_h2);
+    }
+}
+
+__device__ __forceinline__ float2 exl3_half2_to_float2(half2 h)
+{
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
+    return make_float2(__half2float(__low2half(h)), __half2float(__high2half(h)));
+#else
+    return __half22float2(h);
+#endif
+}
+
+__device__ __forceinline__ uint32_t exl3_lop3_sel(uint32_t a, uint32_t b, uint32_t mask)
+{
+#if defined(__CUDA_ARCH__) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xca;" : "=r"(d) : "r"(mask), "r"(a), "r"(b));
+    return d;
+#else
+    return (a & mask) | (b & ~mask);
+#endif
+}
+
+__device__ __forceinline__ uint32_t bitrev5(uint32_t x)
+{
+    return __brev(x) >> 27;
+}
+
+// Tie-break key matching the exact 1024-thread warp+block shuffle reduction order.
+__device__ __forceinline__ uint32_t argmin_tie_key(int e)
+{
+    uint32_t u = (uint32_t) e;
+    uint32_t w = (u >> 5) & 31u;
+    uint32_t l = u & 31u;
+    return (bitrev5(w) << 11) | (bitrev5(l) << 6) | (u >> 10);
+}
+
+struct QuantizeLaunchCache
+{
+    std::mutex mtx;
+    int max_shmem[MAX_DEVICES] = {};
+    bool attr_set[MAX_DEVICES][27] = {}; // 24 standard (K=1..8, cb=0..2) + 3 compact (K=2, cb=0..2)
+
+    int get_max_shmem(int device)
+    {
+        if (device >= 0 && device < MAX_DEVICES && max_shmem[device] > 0)
+            return max_shmem[device];
+        std::lock_guard<std::mutex> lock(mtx);
+        if (device >= 0 && device < MAX_DEVICES && max_shmem[device] > 0)
+            return max_shmem[device];
+        int val = 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
+        cudaDeviceProp device_props;
+        cudaGetDeviceProperties(&device_props, device);
+        val = (int) device_props.sharedMemPerBlockOptin;
+#else
+        cudaDeviceGetAttribute(
+            &val,
+            cudaDevAttrMaxSharedMemoryPerBlockOptin,
+            device
+        );
+#endif
+        if (device >= 0 && device < MAX_DEVICES && val > 0)
+            max_shmem[device] = val;
+        return val;
+    }
+
+    void ensure_dynamic_shmem(int device, int slot, const void* func, int shmem)
+    {
+        // Only opt in to extended dynamic shared memory when needed (> 48 KiB);
+        // calling cudaFuncSetAttribute with small shmem on SM120 shrinks the
+        // SMEM carveout and can cap active CTAs/SM.
+        if (shmem <= 49152) return;
+        if (device >= 0 && device < MAX_DEVICES && attr_set[device][slot])
+            return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (device >= 0 && device < MAX_DEVICES && attr_set[device][slot])
+            return;
+        cudaFuncSetAttribute(
+            func,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            shmem
+        );
+        cuda_check(cudaPeekAtLastError());
+        if (device >= 0 && device < MAX_DEVICES)
+            attr_set[device][slot] = true;
+    }
+};
+
+QuantizeLaunchCache& quantize_launch_cache()
+{
+    static QuantizeLaunchCache cache;
+    return cache;
+}
+
+} // namespace
+
 template <int K, int cb, bool compact = false>
-__global__ __launch_bounds__(MIN(NUM_THREADS, 65536 >> K))
+__global__ __launch_bounds__(NUM_THREADS, 1)
 void quantize_tiles_kernel
 (
     const float* __restrict__ input_tiles_ptr,
     float* __restrict__ output_tiles_ptr,
     uint16_t* __restrict__ output_indices_ptr,
     half* __restrict__ temp_costs_ptr,
-    uint16_t* __restrict__ temp_edges_ptr
+    uint8_t* __restrict__ temp_edges_ptr,
+    size_t tile_edge_stride_bytes,
+    int num_tiles
 )
 {
     extern __shared__ uint8_t shbuf[];
     uint8_t* sh = shbuf;
 
-    int tile_idx = blockIdx.x;
-    int thread = threadIdx.x;
+    const int thread = threadIdx.x;
 
     constexpr int Kr = 16 - K;
     constexpr int max_q = 1 << K;
     constexpr int edges = 65536 >> K;
+    constexpr int row_bytes = quantize_edge_row_bytes(K);
+    constexpr uint32_t MULT = cb_mult<cb>();
+    constexpr uint32_t ADD = cb_add<cb>();
+    constexpr uint32_t STEP_K = MULT << Kr;
+    constexpr bool FP16_ACC = use_fp16_cost_acc<K>();
 
-    const float* input_tile = input_tiles_ptr + 256 * tile_idx;
-    float* output_tile = output_tiles_ptr + 256 * tile_idx;
-    uint16_t* output_indices = output_indices_ptr + 256 * tile_idx;
-    uint16_t* temp_edges = temp_edges_ptr + 256 * edges * tile_idx;
+    // Persistent-CTA scratch slot indexed by blockIdx.x (<= num_sms), keeping the
+    // active temp_edges working set L2-resident (<= 94 MiB on SM120 for K=4).
+    uint8_t* tile_edges = temp_edges_ptr + (size_t) blockIdx.x * tile_edge_stride_bytes;
 
     // On 64 KiB devices the K=2 cost buffers fill LDS exactly. Read the tiny
     // input tile through the cache and reuse the dead cost buffer for reduction
@@ -56,236 +240,751 @@ void quantize_tiles_kernel
     // K >= mshk lets temp_costs fit in shmem, otherwise fall back to global temp buffer
     constexpr int mshk = 2;
     half* sh_temp_costs = (half*) sh;
-    half* temp_costs = K >= mshk ? sh_temp_costs : temp_costs_ptr + 2 * edges * tile_idx;
+    half* temp_costs = K >= mshk ? sh_temp_costs : temp_costs_ptr + (size_t) 2 * edges * blockIdx.x;
     half* temp_costs_inc = temp_costs + edges;
 
-    // Fetch input tile to shmem
-    if constexpr (!compact)
-        if (thread < 256) sh_input_tile[thread] = __float2half_rn(input_tile[thread]);
-    __syncthreads();
+    // Extra 3 KiB shared reduction scratch for warp-uniform split-k (K=7: 2-way, K=8: 4-way)
+    half* sh_part_err = (K >= 7) ? (sh_temp_costs + 2 * edges) : nullptr;
+    uint8_t* sh_part_k = (K >= 7) ? ((uint8_t*) (sh_part_err + NUM_THREADS)) : nullptr;
 
-    auto input_at = [&](int ri) -> float
+    // Precompute the 64 codebook entries owned by this thread as 32 packed half2
+    // registers ONCE per persistent CTA (reused across all tiles assigned to this CTA).
+    // Packing as half2[32] keeps the entire 65,536-entry codebook in 32 32-bit
+    // registers with zero register spills across all K=1..8.
+    half2 reg_tab[32];
+    if constexpr (K <= 5)
     {
-        if constexpr (compact) return __half2float(__float2half_rn(input_tile[ri]));
-        else return __half2float(sh_input_tile[ri]);
-    };
+        constexpr int M = edges / NUM_THREADS; // 32(K=1), 16(K=2), 8(K=3), 4(K=4), 2(K=5)
+        constexpr int TILE_M = MIN(M, max_q);  // 2(K=1), 4(K=2), 8(K=3), 4(K=4), 2(K=5)
+        constexpr int N_GROUPS = M / TILE_M;   // 16(K=1), 4(K=2), 1(K=3..5)
+        constexpr int PAIRS = TILE_M / 2;
+        static_assert(N_GROUPS * max_q * PAIRS == 32);
 
-    // Codebook decode cache. decode_3inst(state) is a pure function of the 16-bit
-    // state, and this thread revisits exactly the same n_oe * max_q states at every
-    // one of the 256 trellis positions (and again on the tail-biting second pass),
-    // so decoding once per tile instead of once per DP step drops ~5 ALU ops from
-    // the innermost loop. The table is 65536 / NUM_THREADS halfs, i.e. 32 packed
-    // VGPRs at NUM_THREADS = 1024, so it is only materialized for K <= 6 where the
-    // whole state space is 65536. K = 7/8 have one out-edge per thread and would
-    // need 128/256 halfs, so they keep decoding inline.
-    constexpr bool dec_cache = (K <= 6);
-    constexpr int n_oe = (edges + NUM_THREADS - 1) / NUM_THREADS;
-    [[maybe_unused]] half dec_tab[dec_cache ? (n_oe * max_q) : 1];
-    if constexpr (dec_cache)
-    {
+        const int base_e = thread * M;
         #pragma unroll
-        for (int j = 0; j < n_oe; ++j)
+        for (int g = 0; g < N_GROUPS; ++g)
         {
+            uint32_t x_k = (uint32_t) (base_e + g * TILE_M) * MULT + ADD;
             #pragma unroll
             for (int k = 0; k < max_q; ++k)
-                dec_tab[j * max_q + k] = decode_3inst<cb>((k << Kr) | (thread + j * NUM_THREADS));
+            {
+                #pragma unroll
+                for (int p = 0; p < PAIRS; ++p)
+                {
+                    reg_tab[(g * max_q + k) * PAIRS + p] = decode_premul_pair<cb>(
+                        x_k + (uint32_t) (2 * p) * MULT,
+                        x_k + (uint32_t) (2 * p + 1) * MULT
+                    );
+                }
+                x_k += STEP_K;
+            }
+        }
+    }
+    else if constexpr (K == 6)
+    {
+        // K=6: edges=1024, max_q=64 -> 1 edge/thread, 32 pairs of (k, k+1)
+        uint32_t x_k = (uint32_t) thread * MULT + ADD;
+        #pragma unroll
+        for (int p = 0; p < 32; ++p)
+        {
+            reg_tab[p] = decode_premul_pair<cb>(x_k, x_k + STEP_K);
+            x_k += 2u * STEP_K;
+        }
+    }
+    else if constexpr (K == 7)
+    {
+        // K=7: edges=512, max_q=128 -> 2-way warp-uniform split-k (sid = thread >> 9)
+        const int sid = thread >> 9;
+        const int out_e = thread & 511;
+        uint32_t x_k = (uint32_t) out_e * MULT + ADD + (uint32_t) (sid * 64) * STEP_K;
+        #pragma unroll
+        for (int p = 0; p < 32; ++p)
+        {
+            reg_tab[p] = decode_premul_pair<cb>(x_k, x_k + STEP_K);
+            x_k += 2u * STEP_K;
+        }
+    }
+    else // K == 8
+    {
+        // K=8: edges=256, max_q=256 -> 4-way warp-uniform split-k (sid = thread >> 8)
+        const int sid = thread >> 8;
+        const int out_e = thread & 255;
+        uint32_t x_k = (uint32_t) out_e * MULT + ADD + (uint32_t) (sid * 64) * STEP_K;
+        #pragma unroll
+        for (int p = 0; p < 32; ++p)
+        {
+            reg_tab[p] = decode_premul_pair<cb>(x_k, x_k + STEP_K);
+            x_k += 2u * STEP_K;
         }
     }
 
-    // Decoded codebook value for this thread's j-th out-edge and k-th state slot.
-    // All indices are compile-time constants after unrolling, so dec_tab stays in
-    // registers.
-    auto dec_at = [&](int j, int k, int out_edge_idx) -> float
+    const half2 hinf2 = __half2half2(H_INF);
+
+    for (int tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x)
     {
-        if constexpr (dec_cache) return __half2float(dec_tab[j * max_q + k]);
-        else return __half2float(decode_3inst<cb>((k << Kr) | out_edge_idx));
-    };
+        const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
+        float* output_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+        uint16_t* output_indices = output_indices_ptr + (size_t) 256 * tile_idx;
 
-    auto forward = [&](int roll, int pre_state)
-    {
-        int ri = roll % 256;
-
-        // temp_costs_inc[z] is the cost/cumulative error of an incoming edge from state (z & edge_mask)
-        half* t = temp_costs;
-        temp_costs = temp_costs_inc;
-        temp_costs_inc = t;
-
-        const float wf = input_at(ri);
-        const bool constrain = pre_state >= 0;
-
-        #pragma unroll
-        for (int j = 0; j < n_oe; ++j)
-        {
-            int out_edge_idx = thread + j * NUM_THREADS;
-            int in_edge_idx = out_edge_idx >> K;
-            float dh = dec_at(j, 0, out_edge_idx) - wf;
-            float err = dh * dh;
-            if (constrain && in_edge_idx != pre_state) err = H_INF_F;
-            float min_err = err;
-            int min_in_edge = in_edge_idx;
-
-            #pragma unroll
-            for (int k = 1; k < max_q; ++k)
-            {
-                in_edge_idx = ((k << Kr) | out_edge_idx) >> K;
-                dh = dec_at(j, k, out_edge_idx) - wf;
-                err = dh * dh;
-                if (constrain && in_edge_idx != pre_state) err = H_INF_F;
-                if (err < min_err) { min_err = err; min_in_edge = in_edge_idx; }
-            }
-
-            temp_costs[out_edge_idx] = __float2half(min_err);
-            temp_edges[edges * ri + out_edge_idx] = (uint16_t) min_in_edge;
-        }
-
-        // Next iteration depends on costs computed by current iteration
+        if constexpr (!compact)
+            if (thread < 256) sh_input_tile[thread] = __float2half_rn(input_tile[thread]);
         __syncthreads();
 
-        // Each thread iterates over all weights in the tile
-        for (int i = 1; i < 256; ++i)
+        auto input_half_at = [&](int ri) -> half
         {
-            ri = (i + roll) % 256;
+            if constexpr (compact) return __float2half_rn(input_tile[ri]);
+            else return sh_input_tile[ri];
+        };
 
-            // Swap buffers.
-            t = temp_costs;
-            temp_costs = temp_costs_inc;
-            temp_costs_inc = t;
+        auto argmin_cost = [&]()
+        {
+            half local_min = H_INF;
+            int local_idx = -1;
+            uint32_t local_key = 0xffffffffu;
 
-            const float wf = input_at(ri);
-
-            #pragma unroll
-            for (int j = 0; j < n_oe; ++j)
+            if constexpr (K == 6)
             {
-                int out_edge_idx = thread + j * NUM_THREADS;
-                int in_edge_idx = out_edge_idx >> K;
-                float dh = dec_at(j, 0, out_edge_idx) - wf;
-                float min_err = fmaf(dh, dh, __half2float(temp_costs_inc[in_edge_idx]));
-                int min_in_edge = in_edge_idx;
-
-                #pragma unroll
-                for (int k = 1; k < max_q; ++k)
+                // Transposed temp_costs layout: edge e stored at ((e & 15) << 6) | (e >> 4)
+                const int slot = ((thread & 15) << 6) | (thread >> 4);
+                local_min = temp_costs[slot];
+                local_idx = thread;
+                local_key = argmin_tie_key(thread);
+            }
+            else if constexpr (K == 7)
+            {
+                // Transposed temp_costs layout: edge e stored at ((e & 3) << 7) | (e >> 2)
+                if (thread < 512)
                 {
-                    in_edge_idx = ((k << Kr) | out_edge_idx) >> K;
-                    dh = dec_at(j, k, out_edge_idx) - wf;
-                    float err = fmaf(dh, dh, __half2float(temp_costs_inc[in_edge_idx]));
-                    if (err < min_err) { min_err = err; min_in_edge = in_edge_idx; }
+                    const int slot = ((thread & 3) << 7) | (thread >> 2);
+                    local_min = temp_costs[slot];
+                    local_idx = thread;
+                    local_key = argmin_tie_key(thread);
                 }
-
-                temp_costs[out_edge_idx] = __float2half(min_err);
-                temp_edges[edges * ri + out_edge_idx] = (uint16_t) min_in_edge;
             }
-
-            // Next iteration depends on costs computed by current iteration
-            __syncthreads();
-        }
-    };
-
-    auto argmin_cost = [&]()
-    {
-        // Find the final state with the lowest total cost. Return value is only valid in thread 0
-
-        half local_min = H_INF;
-        int local_idx = -1;
-        #pragma unroll
-        for (int e = threadIdx.x; e < edges; e += NUM_THREADS)
-        {
-            half v = temp_costs[e];
-            if (__hlt(v, local_min)) { local_min = v; local_idx = e; }
-        }
-        // In compact mode (K == 2 on 64 KiB LDS), sh_min/sh_idx alias the start of
-        // temp_costs (slot 0), so ensure all warps finish reading temp_costs before
-        // any warp writes reduction scratch.
-        if constexpr (compact) __syncthreads();
-
-        // Shuffle reduction
-        int lane_id = thread % 32;
-        int warp_id = thread / 32;
-
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-        {
-            // HIP requires a 64-bit shuffle mask; CUDA wants the 32-bit
-            // active-lane mask. __activemask() has the right width on both.
-            half other_min = __shfl_down_sync(__activemask(), local_min, offset, 32);
-            int other_idx = __shfl_down_sync(__activemask(), local_idx, offset, 32);
-            if (__hlt(other_min, local_min))
+            else
             {
-                local_min = other_min;
-                local_idx = other_idx;
+                #pragma unroll
+                for (int e = thread; e < edges; e += NUM_THREADS)
+                {
+                    half v = temp_costs[e];
+                    uint32_t key = argmin_tie_key(e);
+                    if (__hlt(v, local_min) || (__heq(v, local_min) && key < local_key))
+                    {
+                        local_min = v;
+                        local_idx = e;
+                        local_key = key;
+                    }
+                }
             }
-        }
+            // In compact mode (K == 2 on 64 KiB LDS), sh_min/sh_idx alias the start of
+            // temp_costs (slot 0), so ensure all warps finish reading temp_costs before
+            // any warp writes reduction scratch.
+            if constexpr (compact) __syncthreads();
 
-        if (lane_id == 0)
-        {
-            sh_min[warp_id] = local_min;
-            sh_idx[warp_id] = local_idx;
-        }
-        __syncthreads();
-
-        if (warp_id == 0)
-        {
-            local_min = lane_id * 32 < edges && thread < NUM_THREADS / 32 ? sh_min[lane_id] : H_INF;
-            local_idx = thread < NUM_THREADS ? sh_idx[lane_id] : 0;
+            const int lane_id = thread & 31;
+            const int warp_id = thread >> 5;
 
             #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1)
             {
                 half other_min = __shfl_down_sync(__activemask(), local_min, offset, 32);
                 int other_idx = __shfl_down_sync(__activemask(), local_idx, offset, 32);
-                if (__hlt(other_min, local_min))
+                uint32_t other_key = __shfl_down_sync(__activemask(), local_key, offset, 32);
+                if (__hlt(other_min, local_min) || (__heq(other_min, local_min) && other_key < local_key))
                 {
                     local_min = other_min;
                     local_idx = other_idx;
+                    local_key = other_key;
                 }
             }
-        }
 
-        return local_idx;
-    };
-
-    auto backward = [&](int roll, bool write, int edge)
-    {
-        // Construct output tile. Since the graph has to be walked, this will run in a single thread per block.
-        // Profiling says this is not a bottleneck
-
-        if (thread == 0)
-        {
-            for (int i = 255; i >= 0; --i)
+            if (lane_id == 0)
             {
-                int ri = (i + roll) % 256;
+                sh_min[warp_id] = local_min;
+                sh_idx[warp_id] = local_idx;
+            }
+            __syncthreads();
 
-                int prev_edge = (int) temp_edges[edges * ri + edge];
-                int encoded = (prev_edge << K) | edge;
-                edge = prev_edge;
+            if (warp_id == 0)
+            {
+                const bool valid = (lane_id * 32 < edges);
+                local_min = valid ? sh_min[lane_id] : H_INF;
+                local_idx = valid ? sh_idx[lane_id] : -1;
+                local_key = (valid && local_idx >= 0) ? argmin_tie_key(local_idx) : 0xffffffffu;
 
-                if (write)
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1)
                 {
-                    output_indices[ri] = (uint16_t) encoded;
-                    output_tile[ri] = __half2float(decode_3inst<cb>(encoded));
+                    half other_min = __shfl_down_sync(__activemask(), local_min, offset, 32);
+                    int other_idx = __shfl_down_sync(__activemask(), local_idx, offset, 32);
+                    uint32_t other_key = __shfl_down_sync(__activemask(), local_key, offset, 32);
+                    if (__hlt(other_min, local_min) || (__heq(other_min, local_min) && other_key < local_key))
+                    {
+                        local_min = other_min;
+                        local_idx = other_idx;
+                        local_key = other_key;
+                    }
                 }
-                else if (ri == 0) break;
+            }
+
+            return local_idx;
+        };
+
+        auto backward = [&](int roll, bool write, int edge)
+        {
+            if (thread == 0)
+            {
+                for (int i = 255; i >= 0; --i)
+                {
+                    const int ri = (i + roll) & 255;
+
+                    int k_val;
+                    if constexpr (K <= 4)
+                    {
+                        uint8_t b = tile_edges[(size_t) ri * row_bytes + (edge >> 1)];
+                        k_val = (edge & 1) ? (b >> 4) : (b & 0x0f);
+                    }
+                    else
+                    {
+                        k_val = (int) tile_edges[(size_t) ri * row_bytes + edge];
+                    }
+                    const int encoded = (k_val << Kr) | edge;
+                    edge = encoded >> K;
+
+                    if (write)
+                    {
+                        output_indices[ri] = (uint16_t) encoded;
+                        output_tile[ri] = __half2float(decode_3inst<cb>(encoded));
+                    }
+                    else if (ri == 0) break;
+                }
+                sh_idx[0] = edge;
+            }
+
+            __syncthreads();
+            edge = sh_idx[0];
+            if constexpr (compact) __syncthreads();
+            return edge;
+        };
+
+        int end_state = -1;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const int roll = (pass == 0) ? 128 : 0;
+            const int pre_state = (pass == 0) ? -1 : end_state;
+            const int store_from = (pass == 0) ? 128 : 0;
+            const bool constrain = (pass != 0);
+
+            auto run_step = [&](int i, bool is_first_rt, auto is_first_mode)
+            {
+                // is_first_mode: 1 = always first (peeled i=0), 0 = never first (peeled i>=1), -1 = runtime
+                constexpr int MODE = decltype(is_first_mode)::value;
+                const bool is_first = (MODE == 1) ? true : ((MODE == 0) ? false : is_first_rt);
+                const int ri = (i + roll) & 255;
+                const bool write_edges = (i >= store_from);
+
+                half* t = temp_costs;
+                temp_costs = temp_costs_inc;
+                temp_costs_inc = t;
+
+                const half wh = input_half_at(ri);
+                const float wf = __half2float(wh);
+                const half2 wf2 = __half2half2(wh);
+                uint8_t* row_edges = tile_edges + (size_t) ri * row_bytes;
+
+                if constexpr (K <= 5)
+                {
+                    constexpr int M = edges / NUM_THREADS;
+                    constexpr int TILE_M = MIN(M, max_q);
+                    constexpr int N_GROUPS = M / TILE_M;
+                    constexpr int PAIRS = TILE_M / 2;
+                    constexpr int IN_SHIFT = 16 - 2 * K;
+                    const int base_e = thread * M;
+
+                    [[maybe_unused]] uint32_t nibble_acc = 0u;
+                    [[maybe_unused]] int nibble_pos = 0;
+
+                    #pragma unroll
+                    for (int g = 0; g < N_GROUPS; ++g)
+                    {
+                        const int group_e = base_e + g * TILE_M;
+                        const int in_low = group_e >> K;
+
+                        if constexpr (!FP16_ACC)
+                        {
+                            float min_err[TILE_M];
+                            int min_k[TILE_M];
+
+                            #pragma unroll
+                            for (int k = 0; k < max_q; ++k)
+                            {
+                                const int in_edge = (k << IN_SHIFT) | in_low;
+                                const bool invalid = is_first && constrain && (in_edge != pre_state);
+                                const float inc = is_first ? 0.0f : __half2float(temp_costs_inc[in_edge]);
+
+                                #pragma unroll
+                                for (int p = 0; p < PAIRS; ++p)
+                                {
+                                    float2 df = exl3_half2_to_float2(reg_tab[(g * max_q + k) * PAIRS + p]);
+                                    float d0 = df.x - wf;
+                                    float d1 = df.y - wf;
+                                    float e0 = invalid ? H_INF_F : (is_first ? (d0 * d0) : fmaf(d0, d0, inc));
+                                    float e1 = invalid ? H_INF_F : (is_first ? (d1 * d1) : fmaf(d1, d1, inc));
+                                    if (k == 0)
+                                    {
+                                        min_err[2 * p] = e0;
+                                        min_k[2 * p] = 0;
+                                        min_err[2 * p + 1] = e1;
+                                        min_k[2 * p + 1] = 0;
+                                    }
+                                    else
+                                    {
+                                        if (e0 < min_err[2 * p]) { min_err[2 * p] = e0; min_k[2 * p] = k; }
+                                        if (e1 < min_err[2 * p + 1]) { min_err[2 * p + 1] = e1; min_k[2 * p + 1] = k; }
+                                    }
+                                }
+                            }
+
+                            #pragma unroll
+                            for (int p = 0; p < PAIRS; ++p)
+                            {
+                                ((half2*) (temp_costs + group_e))[p] = __halves2half2(
+                                    __float2half(min_err[2 * p]),
+                                    __float2half(min_err[2 * p + 1])
+                                );
+                            }
+
+                            if (write_edges)
+                            {
+                                if constexpr (K <= 4)
+                                {
+                                    if constexpr (TILE_M == 8)
+                                    {
+                                        uint32_t pk = ((uint32_t) min_k[0])
+                                                    | ((uint32_t) min_k[1] << 4)
+                                                    | ((uint32_t) min_k[2] << 8)
+                                                    | ((uint32_t) min_k[3] << 12)
+                                                    | ((uint32_t) min_k[4] << 16)
+                                                    | ((uint32_t) min_k[5] << 20)
+                                                    | ((uint32_t) min_k[6] << 24)
+                                                    | ((uint32_t) min_k[7] << 28);
+                                        ((uint32_t*) (row_edges + (group_e >> 1)))[0] = pk;
+                                    }
+                                    else if constexpr (K == 4) // TILE_M == 4, N_GROUPS == 1
+                                    {
+                                        uint16_t pk = (uint16_t) (min_k[0] | (min_k[1] << 4) | (min_k[2] << 8) | (min_k[3] << 12));
+                                        ((uint16_t*) (row_edges + (group_e >> 1)))[0] = pk;
+                                    }
+                                    else
+                                    {
+                                        #pragma unroll
+                                        for (int m = 0; m < TILE_M; ++m)
+                                        {
+                                            nibble_acc |= ((uint32_t) min_k[m]) << (nibble_pos * 4);
+                                            ++nibble_pos;
+                                        }
+                                        if (nibble_pos == 8)
+                                        {
+                                            int flush_e = group_e + TILE_M - 8;
+                                            ((uint32_t*) (row_edges + (flush_e >> 1)))[0] = nibble_acc;
+                                            nibble_acc = 0u;
+                                            nibble_pos = 0;
+                                        }
+                                    }
+                                }
+                                else // K == 5, TILE_M == 2
+                                {
+                                    uint16_t pk = (uint16_t) (min_k[0] | (min_k[1] << 8));
+                                    ((uint16_t*) (row_edges + group_e))[0] = pk;
+                                }
+                            }
+                        }
+                        else // FP16_ACC (SM80+ CUDA native half2)
+                        {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+                            half2 me[PAIRS];
+                            uint32_t mk[PAIRS];
+
+                            if (is_first)
+                            {
+                                #pragma unroll
+                                for (int k = 0; k < max_q; ++k)
+                                {
+                                    const int in_edge = (k << IN_SHIFT) | in_low;
+                                    const bool invalid = constrain && (in_edge != pre_state);
+                                    const uint32_t kk = (uint32_t) k | ((uint32_t) k << 16);
+
+                                    #pragma unroll
+                                    for (int p = 0; p < PAIRS; ++p)
+                                    {
+                                        half2 dh2 = __hsub2(reg_tab[(g * max_q + k) * PAIRS + p], wf2);
+                                        half2 err2 = invalid ? hinf2 : __hmul2(dh2, dh2);
+                                        if (k == 0)
+                                        {
+                                            me[p] = err2;
+                                            mk[p] = 0u;
+                                        }
+                                        else
+                                        {
+                                            uint32_t mask = __hlt2_mask(err2, me[p]);
+                                            me[p] = __hmin2(err2, me[p]);
+                                            mk[p] = exl3_lop3_sel(kk, mk[p], mask);
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                {
+                                    const half2 inc2 = __half2half2(temp_costs_inc[in_low]);
+                                    #pragma unroll
+                                    for (int p = 0; p < PAIRS; ++p)
+                                    {
+                                        half2 dh2 = __hsub2(reg_tab[(g * max_q) * PAIRS + p], wf2);
+                                        me[p] = __hfma2(dh2, dh2, inc2);
+                                        mk[p] = 0u;
+                                    }
+                                }
+                                #pragma unroll
+                                for (int k = 1; k < max_q; ++k)
+                                {
+                                    const half2 inc2 = __half2half2(temp_costs_inc[(k << IN_SHIFT) | in_low]);
+                                    const uint32_t kk = (uint32_t) k | ((uint32_t) k << 16);
+
+                                    #pragma unroll
+                                    for (int p = 0; p < PAIRS; ++p)
+                                    {
+                                        half2 dh2 = __hsub2(reg_tab[(g * max_q + k) * PAIRS + p], wf2);
+                                        half2 err2 = __hfma2(dh2, dh2, inc2);
+                                        uint32_t mask = __hlt2_mask(err2, me[p]);
+                                        me[p] = __hmin2(err2, me[p]);
+                                        mk[p] = exl3_lop3_sel(kk, mk[p], mask);
+                                    }
+                                }
+                            }
+
+                            if constexpr (PAIRS == 4)
+                            {
+                                uint4 v;
+                                memcpy(&v, me, 16);
+                                ((uint4*) (temp_costs + group_e))[0] = v;
+                            }
+                            else if constexpr (PAIRS == 2)
+                            {
+                                uint2 v;
+                                memcpy(&v, me, 8);
+                                ((uint2*) (temp_costs + group_e))[0] = v;
+                            }
+                            else
+                            {
+                                ((half2*) (temp_costs + group_e))[0] = me[0];
+                            }
+
+                            if (write_edges)
+                            {
+                                auto pack2_nib = [](uint32_t k2) -> uint32_t {
+                                    return (k2 & 0xfu) | ((k2 >> 12) & 0xf0u);
+                                };
+                                if constexpr (K <= 4)
+                                {
+                                    if constexpr (PAIRS == 4)
+                                    {
+                                        uint32_t pk = pack2_nib(mk[0])
+                                                    | (pack2_nib(mk[1]) << 8)
+                                                    | (pack2_nib(mk[2]) << 16)
+                                                    | (pack2_nib(mk[3]) << 24);
+                                        ((uint32_t*) (row_edges + (group_e >> 1)))[0] = pk;
+                                    }
+                                    else if constexpr (K == 4)
+                                    {
+                                        uint16_t pk = (uint16_t) (pack2_nib(mk[0]) | (pack2_nib(mk[1]) << 8));
+                                        ((uint16_t*) (row_edges + (group_e >> 1)))[0] = pk;
+                                    }
+                                    else
+                                    {
+                                        #pragma unroll
+                                        for (int p = 0; p < PAIRS; ++p)
+                                        {
+                                            nibble_acc |= pack2_nib(mk[p]) << (nibble_pos * 4);
+                                            nibble_pos += 2;
+                                        }
+                                        if (nibble_pos == 8)
+                                        {
+                                            int flush_e = group_e + TILE_M - 8;
+                                            ((uint32_t*) (row_edges + (flush_e >> 1)))[0] = nibble_acc;
+                                            nibble_acc = 0u;
+                                            nibble_pos = 0;
+                                        }
+                                    }
+                                }
+                                else // K == 5, PAIRS == 1
+                                {
+                                    uint16_t pk = (uint16_t) ((mk[0] & 0xffu) | ((mk[0] >> 8) & 0xff00u));
+                                    ((uint16_t*) (row_edges + group_e))[0] = pk;
+                                }
+                            }
+#endif
+                        }
+                    }
+                }
+                else if constexpr (K == 6)
+                {
+                    // K=6: transposed temp_costs so in_edge = (k << 4) | in_low sits at in_low * 64 + k.
+                    const int in_low = thread >> 6;
+                    const int store_slot = ((thread & 15) << 6) | (thread >> 4);
+                    const half2* inc_ptr = (const half2*) (temp_costs_inc + (in_low << 6));
+
+                    if constexpr (!FP16_ACC)
+                    {
+                        float min_err = H_INF_F;
+                        int min_k = 0;
+                        #pragma unroll
+                        for (int p = 0; p < 32; ++p)
+                        {
+                            const int k0 = 2 * p;
+                            float2 df = exl3_half2_to_float2(reg_tab[p]);
+                            float d0 = df.x - wf;
+                            float d1 = df.y - wf;
+                            float e0, e1;
+                            if (is_first)
+                            {
+                                e0 = (constrain && (((k0 << 4) | in_low) != pre_state)) ? H_INF_F : (d0 * d0);
+                                e1 = (constrain && ((((k0 + 1) << 4) | in_low) != pre_state)) ? H_INF_F : (d1 * d1);
+                            }
+                            else
+                            {
+                                float2 inc_f2 = exl3_half2_to_float2(inc_ptr[p]);
+                                e0 = fmaf(d0, d0, inc_f2.x);
+                                e1 = fmaf(d1, d1, inc_f2.y);
+                            }
+                            if (p == 0 || e0 < min_err) { min_err = e0; min_k = k0; }
+                            if (e1 < min_err) { min_err = e1; min_k = k0 + 1; }
+                        }
+                        temp_costs[store_slot] = __float2half(min_err);
+                        if (write_edges) row_edges[thread] = (uint8_t) min_k;
+                    }
+                    else
+                    {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+                        half2 me;
+                        uint32_t mk;
+                        if (is_first)
+                        {
+                            me = hinf2;
+                            mk = 0u;
+                            #pragma unroll
+                            for (int p = 0; p < 32; ++p)
+                            {
+                                const int k0 = 2 * p;
+                                half2 dh2 = __hsub2(reg_tab[p], wf2);
+                                half2 sq = __hmul2(dh2, dh2);
+                                half e0 = (constrain && (((k0 << 4) | in_low) != pre_state)) ? H_INF : __low2half(sq);
+                                half e1 = (constrain && ((((k0 + 1) << 4) | in_low) != pre_state)) ? H_INF : __high2half(sq);
+                                half2 err2 = __halves2half2(e0, e1);
+                                uint32_t k2 = (uint32_t) k0 | ((uint32_t) (k0 + 1) << 16);
+                                if (p == 0) { me = err2; mk = k2; }
+                                else
+                                {
+                                    uint32_t mask = __hlt2_mask(err2, me);
+                                    me = __hmin2(err2, me);
+                                    mk = exl3_lop3_sel(k2, mk, mask);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            half2 d0 = __hsub2(reg_tab[0], wf2);
+                            me = __hfma2(d0, d0, inc_ptr[0]);
+                            mk = 0u | (1u << 16);
+                            #pragma unroll
+                            for (int p = 1; p < 32; ++p)
+                            {
+                                const int k0 = 2 * p;
+                                half2 dh2 = __hsub2(reg_tab[p], wf2);
+                                half2 err2 = __hfma2(dh2, dh2, inc_ptr[p]);
+                                uint32_t k2 = (uint32_t) k0 | ((uint32_t) (k0 + 1) << 16);
+                                uint32_t mask = __hlt2_mask(err2, me);
+                                me = __hmin2(err2, me);
+                                mk = exl3_lop3_sel(k2, mk, mask);
+                            }
+                        }
+                        half lo = __low2half(me), hi = __high2half(me);
+                        int klo = (int) (mk & 0xffffu);
+                        int khi = (int) (mk >> 16);
+                        bool pick_hi = __hlt(hi, lo) || (__heq(hi, lo) && khi < klo);
+                        temp_costs[store_slot] = pick_hi ? hi : lo;
+                        if (write_edges) row_edges[thread] = (uint8_t) (pick_hi ? khi : klo);
+#endif
+                    }
+                }
+                else // K == 7 (2-way split-k) or K == 8 (4-way split-k), warp-uniform!
+                {
+                    constexpr int SPLIT = (K == 7) ? 2 : 4;
+                    constexpr int EDGE_MASK = edges - 1;
+                    constexpr int IN_SHIFT = 16 - 2 * K; // 2 for K=7, 0 for K=8
+                    const int sid = thread >> (K == 7 ? 9 : 8);
+                    const int out_e = thread & EDGE_MASK;
+                    const int in_low = (K == 7) ? (out_e >> 7) : 0;
+                    const int k_start = sid * 64;
+                    const half2* inc_ptr = (K == 7)
+                        ? (const half2*) (temp_costs_inc + (in_low << 7) + k_start)
+                        : (const half2*) (temp_costs_inc + k_start);
+
+                    if constexpr (!FP16_ACC)
+                    {
+                        float f_min = H_INF_F;
+                        int min_k = k_start;
+                        #pragma unroll
+                        for (int p = 0; p < 32; ++p)
+                        {
+                            const int k0 = k_start + 2 * p;
+                            float2 df = exl3_half2_to_float2(reg_tab[p]);
+                            float d0 = df.x - wf;
+                            float d1 = df.y - wf;
+                            float e0, e1;
+                            if (is_first)
+                            {
+                                e0 = (constrain && (((k0 << IN_SHIFT) | in_low) != pre_state)) ? H_INF_F : (d0 * d0);
+                                e1 = (constrain && ((((k0 + 1) << IN_SHIFT) | in_low) != pre_state)) ? H_INF_F : (d1 * d1);
+                            }
+                            else
+                            {
+                                float2 inc_f2 = exl3_half2_to_float2(inc_ptr[p]);
+                                e0 = fmaf(d0, d0, inc_f2.x);
+                                e1 = fmaf(d1, d1, inc_f2.y);
+                            }
+                            if (p == 0 || e0 < f_min) { f_min = e0; min_k = k0; }
+                            if (e1 < f_min) { f_min = e1; min_k = k0 + 1; }
+                        }
+                        ((float*) sh_part_err)[thread] = f_min;
+                        ((uint8_t*) (sh_part_err + 2 * NUM_THREADS))[thread] = (uint8_t) min_k;
+                        __syncthreads();
+                        if (sid == 0)
+                        {
+                            float bm = ((float*) sh_part_err)[out_e];
+                            uint8_t bk = ((uint8_t*) (sh_part_err + 2 * NUM_THREADS))[out_e];
+                            #pragma unroll
+                            for (int s = 1; s < SPLIT; ++s)
+                            {
+                                float v = ((float*) sh_part_err)[s * edges + out_e];
+                                if (v < bm)
+                                {
+                                    bm = v;
+                                    bk = ((uint8_t*) (sh_part_err + 2 * NUM_THREADS))[s * edges + out_e];
+                                }
+                            }
+                            const int store_slot = (K == 7) ? (((out_e & 3) << 7) | (out_e >> 2)) : out_e;
+                            temp_costs[store_slot] = __float2half(bm);
+                            if (write_edges) row_edges[out_e] = bk;
+                        }
+                    }
+                    else
+                    {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM)
+                        half2 me;
+                        uint32_t mk;
+                        if (is_first)
+                        {
+                            me = hinf2;
+                            mk = 0u;
+                            #pragma unroll
+                            for (int p = 0; p < 32; ++p)
+                            {
+                                const int k0 = k_start + 2 * p;
+                                half2 dh2 = __hsub2(reg_tab[p], wf2);
+                                half2 sq = __hmul2(dh2, dh2);
+                                half e0 = (constrain && (((k0 << IN_SHIFT) | in_low) != pre_state)) ? H_INF : __low2half(sq);
+                                half e1 = (constrain && ((((k0 + 1) << IN_SHIFT) | in_low) != pre_state)) ? H_INF : __high2half(sq);
+                                half2 err2 = __halves2half2(e0, e1);
+                                uint32_t k2 = (uint32_t) k0 | ((uint32_t) (k0 + 1) << 16);
+                                if (p == 0) { me = err2; mk = k2; }
+                                else
+                                {
+                                    uint32_t mask = __hlt2_mask(err2, me);
+                                    me = __hmin2(err2, me);
+                                    mk = exl3_lop3_sel(k2, mk, mask);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            half2 d0 = __hsub2(reg_tab[0], wf2);
+                            me = __hfma2(d0, d0, inc_ptr[0]);
+                            mk = (uint32_t) k_start | ((uint32_t) (k_start + 1) << 16);
+                            #pragma unroll
+                            for (int p = 1; p < 32; ++p)
+                            {
+                                const int k0 = k_start + 2 * p;
+                                half2 dh2 = __hsub2(reg_tab[p], wf2);
+                                half2 err2 = __hfma2(dh2, dh2, inc_ptr[p]);
+                                uint32_t k2 = (uint32_t) k0 | ((uint32_t) (k0 + 1) << 16);
+                                uint32_t mask = __hlt2_mask(err2, me);
+                                me = __hmin2(err2, me);
+                                mk = exl3_lop3_sel(k2, mk, mask);
+                            }
+                        }
+                        half lo = __low2half(me), hi = __high2half(me);
+                        int klo = (int) (mk & 0xffffu);
+                        int khi = (int) (mk >> 16);
+                        bool pick_hi = __hlt(hi, lo) || (__heq(hi, lo) && khi < klo);
+                        sh_part_err[thread] = pick_hi ? hi : lo;
+                        sh_part_k[thread] = (uint8_t) (pick_hi ? khi : klo);
+                        __syncthreads();
+                        if (sid == 0)
+                        {
+                            half bm = sh_part_err[out_e];
+                            uint8_t bk = sh_part_k[out_e];
+                            #pragma unroll
+                            for (int s = 1; s < SPLIT; ++s)
+                            {
+                                half v = sh_part_err[s * edges + out_e];
+                                if (__hlt(v, bm))
+                                {
+                                    bm = v;
+                                    bk = sh_part_k[s * edges + out_e];
+                                }
+                            }
+                            const int store_slot = (K == 7) ? (((out_e & 3) << 7) | (out_e >> 2)) : out_e;
+                            temp_costs[store_slot] = bm;
+                            if (write_edges) row_edges[out_e] = bk;
+                        }
+#endif
+                    }
+                }
+
+                // Next iteration depends on costs computed by current iteration
+                __syncthreads();
+            };
+
+            // Peel i = 0 on FP16_ACC (except K=7 where a single loop keeps 0 spills)
+            // so the 255-step DP loop has zero branch overhead on is_first.
+            if constexpr (FP16_ACC && K != 7)
+            {
+                run_step(0, true, std::integral_constant<int, 1>{});
+                for (int i = 1; i < 256; ++i)
+                {
+                    run_step(i, false, std::integral_constant<int, 0>{});
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    run_step(i, i == 0, std::integral_constant<int, -1>{});
+                }
+            }
+
+            if (pass == 0)
+            {
+                end_state = argmin_cost();
+                end_state = backward(128, false, end_state);
+            }
+            else
+            {
+                backward(0, true, end_state);
             }
         }
-
-        // Broadcast to block
-        if (thread == 0) sh_idx[0] = edge;
-        __syncthreads();
-        edge = sh_idx[0];
-        // The next forward pass overwrites the aliased reduction scratch.
-        // Every thread must finish reading the broadcast before that happens.
-        if constexpr (compact) __syncthreads();
-
-        return edge;
-    };
-
-    // Solve starting at position 128 find initial state for second pass
-    forward(128, -1);
-    int end_state = argmin_cost();
-    end_state = backward(128, false, end_state);
-
-    // Solve again from position 0 with tail-biting constraint
-    forward(0, end_state);
-    backward(0, true, end_state);
+    }
 }
 
 #define __(i, cb) quantize_tiles_kernel<i, cb>
@@ -310,8 +1009,9 @@ Quantize batch of tiles
 input_tiles: shape (n, 256), float
 output_tiles: shape (n, 256), float
 output_indices: shape (n, 256), uint16_t (unpacked)
-temp_costs: shape (max_bsz, 2, 65536 >> K), float (scratch space for Viterbi algorithm)
-temp_edges: shape (max_bsz, 256, 65536 >> K), uint16_t (scratch space for Viterbi algorithm)
+temp_costs: shape (max_bsz, 2, 65536 >> K), half (scratch space for Viterbi algorithm)
+temp_edges: shape (max_bsz, 256, 65536 >> K), int16 (legacy) OR
+            shape (max_bsz, 256, edge_row_bytes(K)), uint8 (compact packed k-symbol scratch)
 K: number of bits per weight (1..8)
 */
 
@@ -330,6 +1030,7 @@ void quantize_tiles
     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    TORCH_CHECK(K >= 1 && K <= 8, "EXL3 quantize_tiles requires K in 1..8, got ", K);
     TORCH_CHECK_DIM(input_tiles, 2);
     TORCH_CHECK_SIZE(input_tiles, 1, 256);
     TORCH_CHECK_SHAPES_FULL(input_tiles, output_indices);
@@ -337,10 +1038,11 @@ void quantize_tiles
     TORCH_CHECK_DTYPE(output_tiles, kFloat);
     TORCH_CHECK_DTYPE(output_indices, kShort);
 
-    int edges = 65536 >> K;
-    int threads = MIN(NUM_THREADS, edges);
+    const int edges = 65536 >> K;
+    const int row_bytes = quantize_edge_row_bytes(K);
+    const int threads = NUM_THREADS;
 
-    int num_tiles = input_tiles.size(0);
+    const int num_tiles = input_tiles.size(0);
     if (!num_tiles) return;
 
     TORCH_CHECK_DTYPE(temp_costs, kHalf);
@@ -348,49 +1050,44 @@ void quantize_tiles
     TORCH_CHECK_SIZE(temp_costs, 1, 2);
     TORCH_CHECK_SIZE(temp_costs, 2, edges);
 
-    TORCH_CHECK_DTYPE(temp_edges, kShort);
     TORCH_CHECK_DIM(temp_edges, 3);
     TORCH_CHECK_SIZE(temp_edges, 1, 256);
-    TORCH_CHECK_SIZE(temp_edges, 2, edges);
+    TORCH_CHECK(temp_edges.is_contiguous(), "temp_edges must be contiguous");
+    const bool compact_edges_buf = (temp_edges.dtype() == at::kByte);
+    if (compact_edges_buf)
+    {
+        TORCH_CHECK_SIZE(temp_edges, 2, row_bytes);
+    }
+    else
+    {
+        TORCH_CHECK_DTYPE(temp_edges, kShort);
+        TORCH_CHECK_SIZE(temp_edges, 2, edges);
+    }
+    const size_t tile_edge_stride_bytes = (size_t) temp_edges.stride(0) * (size_t) temp_edges.element_size();
 
     int device;
     cudaGetDevice(&device);
-    int num_sms = DevCtx::instance().get_num_sms(device);
-    int max_batch_size = MIN(temp_costs.size(0), num_sms);
+    const int num_sms = DevCtx::instance().get_num_sms(device);
+    const int scratch_slots = (int) MIN(temp_costs.size(0), temp_edges.size(0));
+    TORCH_CHECK(scratch_slots > 0, "temp scratch buffers must have positive batch size");
+    const int grid_blocks = MIN(num_tiles, MIN(scratch_slots, num_sms));
 
     int cb = 0;
     if (mcg) cb = 1;
     if (mul1) cb = 2;
 
-    // Largest dynamic shared-memory request the current device can satisfy.
-    //
-    // Read the device property directly instead of going through
-    // ``cudaDevAttrMaxSharedMemoryPerBlockOptin``: torch's hipify table maps
-    // that attribute onto ``hipDeviceAttributeMaxSharedMemoryPerBlock``, the
-    // *non*-opt-in limit, which is a flat 64 KiB on every AMD part. On CDNA4
-    // (gfx950, 160 KiB) and CDNA5 (gfx1250, 320 KiB) that would reject a 2-bit
-    // codebook the device can actually host.
-    int max_shmem = 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
-    cudaDeviceProp device_props;
-    cudaGetDeviceProperties(&device_props, device);
-    max_shmem = (int) device_props.sharedMemPerBlockOptin;
-#else
-    cudaDeviceGetAttribute
-    (
-        &max_shmem,
-        cudaDevAttrMaxSharedMemoryPerBlockOptin,
-        device
-    );
-#endif
+    auto& cache = quantize_launch_cache();
+    const int max_shmem = cache.get_max_shmem(device);
     TORCH_CHECK(max_shmem > 0, "EXL3 quantize_tiles could not query the device shared-memory limit.");
 
-    // Resolve the kernel and its LDS layout once for all workspace batches.
+    // Resolve the kernel and its LDS layout once.
     const int kernel_idx = K - 1 + 8 * cb;
     const bool compact = K == 2 && max_shmem >= 65536 && max_shmem < 66240;
-    const int shmem = 2 * (65536 >> K) * sizeof(half) + (compact ? 0 : 704);
-    auto quantize_tiles_kernel = compact ? quantize_tiles_compact_instances[cb]
-                                        : quantize_tiles_kernel_instances[kernel_idx];
+    // K=7,8 allocate 5 KiB (1024*float + 1024*uint8) for warp-uniform split-k reduction
+    const int split_k_scratch = (K >= 7) ? (NUM_THREADS * (sizeof(float) + sizeof(uint8_t))) : 0;
+    const int shmem = 2 * (65536 >> K) * sizeof(half) + (compact ? 0 : 704) + split_k_scratch;
+    auto quantize_tiles_kernel_fn = compact ? quantize_tiles_compact_instances[cb]
+                                            : quantize_tiles_kernel_instances[kernel_idx];
 
     // Reject unsupported configurations before the runtime can abort the process.
     TORCH_CHECK
@@ -401,45 +1098,22 @@ void quantize_tiles
         " B per block. Use bits >= 3 for this codebook on this GPU."
     );
 
-    cudaFuncSetAttribute
+    const int attr_slot = compact ? (24 + cb) : kernel_idx;
+    cache.ensure_dynamic_shmem(device, attr_slot, (const void*) quantize_tiles_kernel_fn, shmem);
+
+    // Persistent-CTA single launch processes all num_tiles while keeping the
+    // temp_edges working set bounded to grid_blocks <= num_sms (L2-resident).
+    quantize_tiles_kernel_fn<<<grid_blocks, threads, shmem, stream>>>
     (
-        // HIP only provides hipFuncSetAttribute(const void*, ...); the CUDA
-        // template overload that accepts a function pointer directly has no
-        // HIP equivalent. Casting keeps one spelling valid for both runtimes.
-        (const void*) quantize_tiles_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        shmem
+        (const float*) input_tiles.data_ptr(),
+        (float*) output_tiles.data_ptr(),
+        (uint16_t*) output_indices.data_ptr(),
+        (half*) temp_costs.data_ptr(),
+        (uint8_t*) temp_edges.data_ptr(),
+        tile_edge_stride_bytes,
+        num_tiles
     );
     cuda_check(cudaPeekAtLastError());
-
-    int batch_i = 0;
-    do
-    {
-        int batch_j = MIN(batch_i + max_batch_size, num_tiles);
-
-        const float* input_tiles_ptr = ((const float*) input_tiles.data_ptr()) + 256 * batch_i;
-        float* output_tiles_ptr = ((float*) output_tiles.data_ptr()) + 256 * batch_i;
-        uint16_t* output_indices_ptr = ((uint16_t*) output_indices.data_ptr()) + 256 * batch_i;
-        half* temp_costs_ptr = (half*) temp_costs.data_ptr();
-        uint16_t* temp_edges_ptr = (uint16_t*) temp_edges.data_ptr();
-
-        int bsz = batch_j - batch_i;
-
-        // See pack.cu: an indexed instantiation is mis-parsed by HIPify, so bind it
-        // to a local identifier before the launch.
-        quantize_tiles_kernel<<<bsz, threads, shmem, stream>>>
-        (
-            input_tiles_ptr,
-            output_tiles_ptr,
-            output_indices_ptr,
-            temp_costs_ptr,
-            temp_edges_ptr
-        );
-        cuda_check(cudaPeekAtLastError());
-
-        batch_i = batch_j;
-    }
-    while (batch_i < num_tiles);
 }
 
 template <typename T>

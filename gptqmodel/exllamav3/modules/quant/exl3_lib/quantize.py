@@ -102,6 +102,18 @@ def _tile_batch_size() -> int:
     return max(1, min(_DEFAULT_TILE_BATCH, batch))
 
 
+def _edge_row_bytes(K: int) -> int:
+    """Compact packed edge-history row width in bytes for bitrate *K*.
+
+    Each trellis transition only needs its K-bit symbol ``k`` (reconstructing
+    ``prev_edge = ((k << (16 - K)) | edge) >> K`` during backward walk):
+    K <= 4 packs 2 symbols per byte (4x smaller than uint16); K >= 5 stores
+    1 uint8 per symbol (2x smaller than uint16).
+    """
+    edges = 65536 >> K
+    return (edges >> 1) if K <= 4 else edges
+
+
 def _allocate_temp_buffers(device, K: int, batch: int):
     """Allocate one stream's worth of writable tile scratch.
 
@@ -114,7 +126,7 @@ def _allocate_temp_buffers(device, K: int, batch: int):
 
     max_batch_size = batch
     temp_costs = torch.empty((max_batch_size, 2, 65536 >> K), dtype = torch.half, device = device)
-    temp_edges = torch.empty((max_batch_size, 256, 65536 >> K), dtype = torch.short, device = device)
+    temp_edges = torch.empty((max_batch_size, 256, _edge_row_bytes(K)), dtype = torch.uint8, device = device)
     return temp_costs, temp_edges
 
 
@@ -144,17 +156,23 @@ def _stream_temp_buffers(device, K: int, stream):
 
 
 def _quantize_tiles_with_workspace(tiles, output, indices, K, mcg, mul1):
-    """Quantize every tile, splitting the launch to fit the scratch buffer.
+    """Quantize every tile using the stream-private scratch buffer.
 
-    Tiles are independent (each carries its own trellis and writes all 256 of
-    its entries), so processing them in batches is exactly equivalent to one
-    launch over the whole set.
+    The native kernel runs as a persistent-CTA grid bounded by
+    ``min(scratch_slots, num_sms)`` so arbitrary tile counts execute in one
+    launch with an L2-resident edge workspace. When ``GPTQMODEL_EXL3_TILE_BATCH``
+    is explicitly set, preserve explicit host-side batch splitting.
     """
+
+    import os
 
     stream = torch.cuda.current_stream(tiles.device)
     temp_costs, temp_edges = _stream_temp_buffers(tiles.device, K, stream)
-    batch = _tile_batch_size()
     rows = tiles.shape[0]
+    if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
+        ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, K, mcg, mul1)
+        return
+    batch = _tile_batch_size()
     if rows <= batch:
         ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, K, mcg, mul1)
         return
@@ -434,17 +452,22 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
     # Invert each diagonal block
     DL = torch.linalg.inv(DL)
 
-    # Multiply each block's column with its inverse
-    L = L.view(n, m, b)
-    for i in range(m):
-        L[:, i, :] = L[:, i, :] @ DL[i, :, :]  # TODO: Could maybe be L[m * b:, i, :]?
-    L = L.reshape(n, n).contiguous()
+    # Multiply each block's column with its inverse using bounded batched GEMM
+    # chunks (caps temporary VRAM at ~64 MiB while avoiding m tiny Python launches).
+    L_3d = L.view(n, m, b)
+    chunk_m = max(1, min(m, (16 * 1024 * 1024) // max(n * b, 1)))
+    for c0 in range(0, m, chunk_m):
+        c1 = min(c0 + chunk_m, m)
+        src = L_3d[:, c0:c1, :].transpose(0, 1).contiguous()
+        prod = torch.bmm(src, DL[c0:c1])
+        L_3d[:, c0:c1, :].copy_(prod.transpose(0, 1))
+        del src, prod
+    L = L_3d.reshape(n, n).contiguous()
 
     # Insert block identity matrices along the diagonal.
-    # TODO: Figure out if this is necessary. Diagonal blocks should already be identities after previous step
-    L_block = L.view(m, b, m, b).permute(0, 2, 1,3)
-    dr = torch.arange(m)
-    L_block[dr, dr] = torch.stack([torch.eye(b, device = L.device, dtype = H.dtype)] * m)
+    L_block = L.view(m, b, m, b).permute(0, 2, 1, 3)
+    dr = torch.arange(m, device = L.device)
+    L_block[dr, dr] = torch.eye(b, device = L.device, dtype = L.dtype).unsqueeze(0).expand(m, b, b)
 
     return L, H  # , D.to(DL.device)
 
@@ -518,6 +541,13 @@ def ldlq(
         prod_cache = torch.zeros((size_k, size_n), dtype = torch.float, device = device)
         weight_q = torch.empty((size_k, size_n), dtype = torch.float, device = buffer_device)
         encoded = torch.empty((tiles_k, tiles_n, 256), dtype = torch.short, device = buffer_device)
+        single_gpu = (len(devices) == 1)
+        if single_gpu:
+            K = quant_args["K"]
+            mcg = "mcg" in quant_args
+            mul1 = "mul1" in quant_args
+            quant_w_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = device)
+            tiles_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = device)
 
         for j in range(size_k, 0, -buf_size_k):
             i = j - buf_size_k
@@ -535,29 +565,33 @@ def ldlq(
             for bj in range(buf_size_k, 0, -16):
                 bi = bj - 16
 
-                # Error so far for the current span
-                bb_err = b_weight[bj:] - b_weight_q[bj:]
-
-                # Corresponding slice of LDL decomposition of H
-                bb_L = b_L[bj:, i + bi:i + bj]
-
                 # Input tiles for quantization
                 compensation_term = b_prod_cache[bi:bj]
-                compensation_term.addmm_(bb_L.T, bb_err,  alpha = 1.0, beta = 1.0)
+                if bj < buf_size_k:
+                    # Error so far for the current span
+                    bb_err = b_weight[bj:] - b_weight_q[bj:]
+                    # Corresponding slice of LDL decomposition of H
+                    bb_L = b_L[bj:, i + bi:i + bj]
+                    compensation_term.addmm_(bb_L.T, bb_err, alpha = 1.0, beta = 1.0)
                 rows = b_weight[bi:bj] + compensation_term
 
-                # Pre-permute to tensor core layout
-                tiles = tile_core_permute(rows, tiles_n)
-
-                # Quantize
-                quant_w, quant_i = quantize_tiles_multigpu(tiles, quant_args)
-
-                # Undo permutation on reconstructed tiles, but keep indices in tensor core layout
-                quant_w = tile_core_permute_i(quant_w, tiles_n, size_n)
-
-                # Store result
-                b_weight_q[bi:bj] = quant_w
-                b_encoded[bi // 16 : bj // 16] = quant_i.unsqueeze(0)
+                # Quantize (on single GPU, permute directly into reusable tiles_buf and
+                # write output indices directly into b_encoded slice with zero extra copies)
+                if single_gpu:
+                    tiles_buf.view(tiles_n, 8, 4, 2, 2, 2).copy_(
+                        rows.view(2, 4, 2, tiles_n, 2, 8).permute(3, 5, 1, 4, 0, 2)
+                    )
+                    quant_i_dst = b_encoded[bi // 16]
+                    _quantize_tiles_with_workspace(tiles_buf, quant_w_buf, quant_i_dst, K, mcg, mul1)
+                    b_weight_q[bi:bj].view(2, 4, 2, tiles_n, 2, 8).copy_(
+                        quant_w_buf.view(tiles_n, 8, 4, 2, 2, 2).permute(4, 2, 5, 0, 3, 1)
+                    )
+                else:
+                    tiles = tile_core_permute(rows, tiles_n)
+                    quant_w, quant_i = quantize_tiles_multigpu(tiles, quant_args)
+                    quant_w = tile_core_permute_i(quant_w, tiles_n, size_n)
+                    b_weight_q[bi:bj] = quant_w
+                    b_encoded[bi // 16 : bj // 16] = quant_i.unsqueeze(0)
 
                 # Update progress
                 if pb:
@@ -569,9 +603,11 @@ def ldlq(
                 weight_q[i:j] = b_weight_q.to(buffer_device)
                 encoded[i // 16 : j // 16] = b_encoded.to(buffer_device)
 
-            # Cache error term for the rest of the matrix
-            b_err = b_weight - b_weight_q
-            prod_cache.addmm_(b_L.T, b_err, alpha = 1.0, beta = 1.0)
+            # Cache error term for remaining earlier spans 0:i (L is strictly lower-triangular
+            # and spans >= i are already quantized and never read from prod_cache again).
+            if i > 0:
+                b_err = b_weight - b_weight_q
+                prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
 
     outer_stream.wait_stream(main_stream)
     return weight_q, encoded
@@ -1163,8 +1199,21 @@ def g_scale_gss(
         tiles.record_stream(main_stream)
     # TODO: Figure out why Torch always initializes cuda:0 when exiting this CM, even when it's not used
     with torch.cuda.stream(main_stream):
+        single_gpu = (len(devices) == 1)
+        if single_gpu:
+            K = quant_args["K"]
+            mcg = "mcg" in quant_args
+            mul1 = "mul1" in quant_args
+            scaled_tiles = torch.empty_like(tiles)
+            quant_w_buf = torch.empty_like(tiles)
+            quant_i_buf = torch.empty_like(tiles, dtype = torch.short)
 
         def test_scale(scale: float):
+            if single_gpu:
+                torch.mul(tiles, scale, out = scaled_tiles)
+                _quantize_tiles_with_workspace(scaled_tiles, quant_w_buf, quant_i_buf, K, mcg, mul1)
+                mse = ((quant_w_buf / scale - tiles) ** 2).mean()
+                return mse
             quant_w, quant_i = quantize_tiles_multigpu(tiles * scale, quant_args)
             mse = ((quant_w / scale - tiles) ** 2).mean()
             return mse
