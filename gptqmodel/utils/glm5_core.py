@@ -29,7 +29,7 @@ def _quantizer():
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg"):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
@@ -38,6 +38,8 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     """
     if codebook not in ("mcg", "mul1"):
         raise ValueError("unsupported EXL3 codebook")
+    if apply_out_scales not in (None, True, False):
+        raise ValueError("apply_out_scales must be None, True, or False")
     if (isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 8
             or isinstance(seed, bool) or not isinstance(seed, int)
             or isinstance(sigma, bool) or not isinstance(sigma, (int, float))
@@ -70,7 +72,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     working[:, :outputs].copy_(weight.T)
     target = torch.device(device)
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False}
-    args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], codebook: True, "apply_out_scales": None}
+    args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], codebook: True, "apply_out_scales": apply_out_scales}
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})
     required = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok",

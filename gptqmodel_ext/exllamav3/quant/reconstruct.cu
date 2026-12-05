@@ -31,7 +31,7 @@ void reconstruct_kernel
     __shared__ uint32_t s_packed[8][packed_size / 2];
     g_packed += (k * blocks_n + n) * packed_size;
     for (int s = t; s < packed_size * 8 / 8; s += 256)
-        ((int4*) s_packed)[t] = ((int4*) g_packed)[t];
+        ((int4*) s_packed)[s] = ((int4*) g_packed)[s];
     __syncthreads();
 
     // Dequant

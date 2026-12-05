@@ -189,9 +189,13 @@ void quantize_tiles_kernel
         #pragma unroll
         for (int e = threadIdx.x; e < edges; e += NUM_THREADS)
         {
-            half v = temp_costs_inc[e];
+            half v = temp_costs[e];
             if (__hlt(v, local_min)) { local_min = v; local_idx = e; }
         }
+        // In compact mode (K == 2 on 64 KiB LDS), sh_min/sh_idx alias the start of
+        // temp_costs (slot 0), so ensure all warps finish reading temp_costs before
+        // any warp writes reduction scratch.
+        if constexpr (compact) __syncthreads();
 
         // Shuffle reduction
         int lane_id = thread % 32;
