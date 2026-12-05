@@ -5,12 +5,16 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
 from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as exl3_q
+from tests.kernels.test_exllamav3_quantize_tiles import _codebook
 
 
 def test_quantize_cu_rocm_and_compact_guards_clean():
@@ -121,21 +125,254 @@ def test_compact_edges_and_persistent_wrap_match_legacy_exact(K: int, codebook: 
         assert torch.equal(cand_idx, ref_idx), f"index mismatch K={K} cb={codebook} slots={slots}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
-@pytest.mark.parametrize("K", [4, 6, 8])
-def test_quantize_tiles_large_outlier_inputs_stay_finite(K: int):
-    """Verify half2/FP32 trellis search handles large-magnitude inputs without NaN/crash."""
-    gen = torch.Generator().manual_seed(4242 + K)
-    src = torch.randn((4, 256), generator=gen, dtype=torch.float32).cuda()
-    src[1] *= 15.0   # severe outlier (~50)
-    src[2] *= 60.0   # extreme outlier (~200)
-    src[3, ::8] = 300.0  # beyond FP16 sqrt(65504) saturation threshold
+def _pure_torch_unpack_from_low_k_bits(idx_i16: torch.Tensor, K: int) -> torch.Tensor:
+    """Independent pure-Torch circular EXL3 trellis pack + unpack from low K bits."""
+    idx_u16 = idx_i16.detach().cpu().to(torch.int64) & 0xFFFF
+    num_tiles, length = idx_u16.shape
+    assert length == 256
+    total_bits = 256 * K
+    mask_k = (1 << K) - 1
+    out = torch.empty((num_tiles, 256), dtype=torch.int64)
+    for t in range(num_tiles):
+        bits = []
+        for i in range(256):
+            v = int(idx_u16[t, i].item()) & mask_k
+            for shift in range(K - 1, -1, -1):
+                bits.append((v >> shift) & 1)
+        for i in range(256):
+            end = (i + 1) * K
+            word = 0
+            for offset in range(16):
+                bit_pos = (end - 16 + offset) % total_bits
+                word = (word << 1) | bits[bit_pos]
+            out[t, i] = word
+    return out
 
-    out, idx = exl3_q.quantize_tiles(src, {"K": K, "mul1": True})
-    torch.cuda.synchronize()
+
+def _assert_tail_biting_and_packed_consistency(
+    out: torch.Tensor,
+    idx: torch.Tensor,
+    K: int,
+    codebook: str,
+) -> None:
+    """Verify shift-register closure, pure-Torch unpack, and native pack+reconstruct parity."""
+    from gptqmodel.exllamav3.ext import exllamav3_ext
+
     assert torch.isfinite(out).all()
+    idx_u16 = idx.detach().cpu().to(torch.int64) & 0xFFFF
+    overlap_mask = (1 << (16 - K)) - 1
+
+    # 1. Exact shift-register invariant at every step including wrap-around 255 -> 0
+    next_idx = torch.roll(idx_u16, shifts=-1, dims=1)
+    assert torch.equal(idx_u16 & overlap_mask, next_idx >> K), (
+        f"Broken tail-biting shift-register transition for K={K}, cb={codebook}"
+    )
+
+    # 2. Independent pure-Torch bitstream pack + unpack + codebook decode parity
+    pure_unpacked = _pure_torch_unpack_from_low_k_bits(idx, K)
+    assert torch.equal(pure_unpacked, idx_u16), (
+        f"Pure-Torch circular unpack diverged from output_indices for K={K}, cb={codebook}"
+    )
+    lut = _codebook(codebook)
+    pure_decoded = lut[pure_unpacked]
+    torch.testing.assert_close(out.detach().cpu(), pure_decoded, rtol=0, atol=0)
+
+    # 3. Native pack_trellis -> unpack_trellis & reconstruct parity (requires multiples of 8 tiles)
+    num_tiles = idx.shape[0]
+    if num_tiles % 8 == 0:
+        mcg = codebook == "mcg"
+        mul1 = codebook == "mul1"
+        idx_blk = idx.reshape(1, num_tiles, 256).contiguous()
+        packed = exl3_q.pack_trellis(idx_blk, {"K": K})
+        unpacked_native = torch.empty_like(idx_blk)
+        exllamav3_ext.unpack_trellis(unpacked_native, packed, K)
+        recon_fp16 = torch.empty((16, num_tiles * 16), device=idx.device, dtype=torch.float16)
+        exllamav3_ext.reconstruct(recon_fp16, packed, K, mcg, mul1)
+        torch.cuda.synchronize()
+
+        assert torch.equal(unpacked_native, idx_blk), (
+            f"Native unpack_trellis(pack_trellis(idx)) != idx for K={K}, cb={codebook}"
+        )
+        expected_recon = exl3_q.tile_core_permute_i(out, num_tiles, num_tiles * 16).half()
+        assert torch.equal(recon_fp16, expected_recon), (
+            f"Native reconstruct(pack_trellis(idx)) != output_tiles for K={K}, cb={codebook}"
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("K", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("codebook", ["3inst", "mcg", "mul1"])
+def test_quantize_tiles_extreme_outliers_packed_and_tail_biting_consistent(K: int, codebook: str):
+    """Extreme single-step and cumulative-saturation outlier tiles must stay finite,
+    preserve exact tail-biting closure (including wrap-around 255 -> 0), match
+    independent pure-Torch unpack and native pack_trellis/reconstruct bit-for-bit,
+    and preserve normal-tile exactness when mixed in the same batch."""
+    gen = torch.Generator().manual_seed(4242 + K * 17 + {"3inst": 0, "mcg": 1, "mul1": 2}[codebook])
+    # 8 tiles = 16x128 block so native pack_trellis + reconstruct runs directly.
+    src = torch.randn((8, 256), generator=gen, dtype=torch.float32).cuda()
+    src[1] *= 15.0             # severe outlier (~50)
+    src[2].fill_(25.0)         # cumulative 256-step saturation (256 * 625 = 160k > 65504)
+    src[3, ::8] = 300.0        # single-step FP16 saturation including ri=0 (constrained i=0)
+    src[4, 0] = -500.0         # single-step negative saturation at ri=0
+    src[4, 128] = 500.0        # single-step positive saturation at ri=128 (Pass-1 start)
+    src[4, 255] = -500.0       # single-step negative saturation at ri=255 (Pass-2 end)
+    src[5].fill_(500.0)        # extreme all-positive saturation
+    src[6].fill_(-500.0)       # extreme all-negative saturation
+    src[7, 42] = 1.0e6         # beyond FP16 max (65504) input magnitude
+
+    q_args = {"K": K}
+    if codebook == "mcg":
+        q_args["mcg"] = True
+    elif codebook == "mul1":
+        q_args["mul1"] = True
+
+    out, idx = exl3_q.quantize_tiles(src, q_args)
+    torch.cuda.synchronize()
     assert out.shape == src.shape
     assert idx.shape == src.shape
+
+    _assert_tail_biting_and_packed_consistency(out, idx, K, codebook)
+
+    # Normal tile 0 in a mixed batch must match standalone quantization bit-for-bit.
+    solo_out, solo_idx = exl3_q.quantize_tiles(src[0:1], q_args)
+    torch.cuda.synchronize()
+    assert torch.equal(out[0:1], solo_out)
+    assert torch.equal(idx[0:1], solo_idx)
+
+    # Shifted-FP64 fallback must actually optimize extreme tiles (at K=2, max cyclic
+    # codebook mean is ~1.68-1.95; at K>=4 it exceeds 2.2-3.4; an unoptimized walk is ~0.0).
+    assert out[2].mean().item() > 1.5, f"expected high positive mean on +25 tile, got {out[2].mean().item()}"
+    assert out[5].mean().item() > 1.5, f"expected high positive mean on +500 tile, got {out[5].mean().item()}"
+    assert out[6].mean().item() < -1.5, f"expected high negative mean on -500 tile, got {out[6].mean().item()}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("K", [2, 4, 6, 8])
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: float):
+    """NaN and +/-Inf inputs must fail closed with RuntimeError without poisoning
+    subsequent valid launches or leaving sticky CUDA/status-pool state."""
+    from gptqmodel.exllamav3.ext import exllamav3_ext
+
+    gen = torch.Generator().manual_seed(5150 + K)
+    src = torch.randn((3, 256), generator=gen, dtype=torch.float32).cuda()
+    bad_src = src.clone()
+    bad_src[1, 17] = bad_val
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        exl3_q.quantize_tiles(bad_src, {"K": K, "mul1": True})
+
+    # Direct async C++ op boundary must fail closed by poisoning the non-finite tile
+    # with NaN (never emitting fake finite values) and clearing stream status cleanly.
+    edges = 65536 >> K
+    out = torch.zeros_like(bad_src)
+    idx = torch.zeros_like(bad_src, dtype=torch.int16)
+    costs = torch.empty((3, 2, edges), device="cuda", dtype=torch.float16)
+    hist = torch.empty((3, 256, exl3_q._edge_row_bytes(K)), device="cuda", dtype=torch.uint8)
+    exllamav3_ext.quantize_tiles(bad_src, out, idx, costs, hist, K, False, True)
+    torch.cuda.synchronize()
+    assert torch.isnan(out[1]).all(), f"Expected all-NaN fail-closed output on bad tile K={K}"
+
+    # Subsequent valid launch in the same process must succeed cleanly.
+    ok_out, ok_idx = exl3_q.quantize_tiles(src, {"K": K, "mul1": True})
+    torch.cuda.synchronize()
+    _assert_tail_biting_and_packed_consistency(ok_out, ok_idx, K, "mul1")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_ldlq_nonfinite_weight_fails_closed():
+    """Single-GPU ldlq must fail closed cleanly if non-finite weights reach quantization."""
+    k, n = 128, 128
+    W = torch.randn((k, n), device="cuda", dtype=torch.float32) * 0.5
+    W[3, 7] = float("nan")
+    L = torch.zeros((k, k), device="cuda", dtype=torch.float32)
+    quant_args = {"K": 4, "mul1": True, "devices": [torch.device("cuda:0")], "buf_size_k": 128}
+    with pytest.raises(RuntimeError, match="non-finite"):
+        exl3_q.ldlq(W, L, quant_args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_quantize_tiles_concurrent_first_use_launch_cache():
+    """Concurrent first-use across 8 threads in fresh processes (with PYTHON_GIL=0 set)
+    must safely initialize QuantizeLaunchCache (including K=2 shmem > 48 KiB
+    cudaFuncSetAttribute) and QuantizeStatusPool with bit-exact results."""
+    worker_script = """
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import torch
+from gptqmodel.exllamav3.ext import prewarm_exllamav3_extension
+from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as exl3_q
+
+# Load the compiled extension on the main thread while keeping QuantizeLaunchCache
+# and QuantizeStatusPool completely cold until all threads hit the barrier.
+assert prewarm_exllamav3_extension()
+configs = [
+    (2, "3inst"),
+    (2, "mcg"),
+    (2, "mul1"),
+    (3, "mul1"),
+    (4, "mul1"),
+    (5, "mcg"),
+    (6, "mul1"),
+    (8, "3inst"),
+]
+inputs = []
+for i, (K, cb) in enumerate(configs):
+    gen = torch.Generator().manual_seed(8800 + i * 37 + K)
+    inputs.append(torch.randn((4, 256), generator=gen, dtype=torch.float32).cuda())
+torch.cuda.synchronize()
+
+barrier = threading.Barrier(len(configs))
+results = [None] * len(configs)
+
+def worker(idx):
+    torch.cuda.set_device(0)
+    K, cb = configs[idx]
+    q_args = {"K": K}
+    if cb == "mcg":
+        q_args["mcg"] = True
+    elif cb == "mul1":
+        q_args["mul1"] = True
+    stream = torch.cuda.Stream(device=0)
+    barrier.wait()
+    with torch.cuda.stream(stream):
+        first_out, first_idx = exl3_q.quantize_tiles(inputs[idx], q_args)
+        for _ in range(3):
+            out, qi = exl3_q.quantize_tiles(inputs[idx], q_args)
+            stream.synchronize()
+            assert torch.equal(out, first_out), f"iter out mismatch thread={idx} K={K} cb={cb}"
+            assert torch.equal(qi, first_idx), f"iter idx mismatch thread={idx} K={K} cb={cb}"
+        results[idx] = (first_out.cpu(), first_idx.cpu())
+
+with ThreadPoolExecutor(max_workers=len(configs)) as pool:
+    list(pool.map(worker, range(len(configs))))
+
+# Compare against sequential single-threaded reference.
+for idx, (K, cb) in enumerate(configs):
+    q_args = {"K": K}
+    if cb == "mcg":
+        q_args["mcg"] = True
+    elif cb == "mul1":
+        q_args["mul1"] = True
+    ref_out, ref_idx = exl3_q.quantize_tiles(inputs[idx], q_args)
+    torch.cuda.synchronize()
+    assert torch.equal(results[idx][0], ref_out.cpu()), f"ref out mismatch thread={idx} K={K} cb={cb}"
+    assert torch.equal(results[idx][1], ref_idx.cpu()), f"ref idx mismatch thread={idx} K={K} cb={cb}"
+"""
+    env = os.environ.copy()
+    env["PYTHON_GIL"] = "0"
+    repo_root = Path(__file__).resolve().parents[2]
+    for trial in range(3):
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_script],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, f"trial={trial} failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")

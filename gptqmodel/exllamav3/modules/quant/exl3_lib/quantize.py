@@ -198,6 +198,8 @@ def quantize_tiles(tiles, quant_args: dict):
     quantized_tiles = torch.empty_like(tiles)
     quantized_idx = torch.empty_like(tiles, dtype = torch.short)
     _quantize_tiles_with_workspace(tiles, quantized_tiles, quantized_idx, K, mcg, mul1)
+    if tiles.shape[0] > 0 and not torch.isfinite(quantized_tiles[:, 0]).all():
+        raise RuntimeError("EXL3 quantize_tiles received non-finite (NaN/Inf) input weights.")
     return quantized_tiles, quantized_idx
 
 
@@ -453,9 +455,12 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
     DL = torch.linalg.inv(DL)
 
     # Multiply each block's column with its inverse using bounded batched GEMM
-    # chunks (caps temporary VRAM at ~64 MiB while avoiding m tiny Python launches).
+    # chunks (caps combined src + prod temporaries at <= 64 MiB, excluding
+    # cuBLAS/hipBLAS workspace, while avoiding m tiny Python launches).
     L_3d = L.view(n, m, b)
-    chunk_m = max(1, min(m, (16 * 1024 * 1024) // max(n * b, 1)))
+    elem_bytes = max(L.element_size(), 1)
+    max_chunk_bytes = 64 * 1024 * 1024
+    chunk_m = max(1, min(m, max_chunk_bytes // max(2 * n * b * elem_bytes, 1)))
     for c0 in range(0, m, chunk_m):
         c1 = min(c0 + chunk_m, m)
         src = L_3d[:, c0:c1, :].transpose(0, 1).contiguous()
@@ -608,6 +613,9 @@ def ldlq(
             if i > 0:
                 b_err = b_weight - b_weight_q
                 prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
+
+        if not torch.isfinite(weight_q).all():
+            raise RuntimeError("EXL3 ldlq encountered non-finite (NaN/Inf) weights during quantization.")
 
     outer_stream.wait_stream(main_stream)
     return weight_q, encoded
@@ -1213,6 +1221,8 @@ def g_scale_gss(
                 torch.mul(tiles, scale, out = scaled_tiles)
                 _quantize_tiles_with_workspace(scaled_tiles, quant_w_buf, quant_i_buf, K, mcg, mul1)
                 mse = ((quant_w_buf / scale - tiles) ** 2).mean()
+                if not torch.isfinite(mse):
+                    raise RuntimeError("EXL3 g_scale_gss encountered non-finite (NaN/Inf) weights.")
                 return mse
             quant_w, quant_i = quantize_tiles_multigpu(tiles * scale, quant_args)
             mse = ((quant_w / scale - tiles) ** 2).mean()

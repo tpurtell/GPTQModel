@@ -39,12 +39,13 @@ def _torch_oracle(source, bits, codebook, *, fp16_acc: bool = False):
 
     Select the tail-biting anchor from the final cost buffer (step i=255) and
     preserve the exact 1024-thread warp+block shuffle tie order across all
-    bitrates K=2..8; neither is changed by the compact LDS layout.
+    bitrates K=1..8; neither is changed by the compact LDS layout.
 
     When ``fp16_acc`` is True (CUDA SM >= 8.0 native half2 path), transition
     differences and squared-error FMAs follow IEEE-754 half rounding
     (``rn_f16(d - w)`` followed by ``rn_f16(dh * dh + inc)``). When False
-    (ROCm/HIP and pre-Ampere CUDA), transition costs accumulate in FP32 before
+    (FP32-cost path: CUDA forced-FP32 fallback build ``EXL3_VITERBI_FP16_COST=0``,
+    pre-Ampere CUDA, or HIP/ROCm), transition costs accumulate in FP32 before
     storing to FP16.
     """
     weights = source.cpu().half().float()
@@ -201,8 +202,20 @@ def _native_checks(codebook):
         torch.cuda.synchronize()
         return output.cpu(), indices.cpu()
 
-    # Exercise rejection on RDNA4/Ada/SM120 before a supported call in the same process.
-    launch(1, 1)
+    # Exercise K=1 first so devices with < 131776 B opt-in SMEM (RDNA4/Ada/SM120)
+    # verify clean rejection before any supported call in the same process, while
+    # devices with >= 131776 B (e.g. A100/H100) validate K=1 against the Torch oracle.
+    k1_required = 4 * (65536 >> 1) + 704
+    if k1_required > limit:
+        assert launch(1, 1) is None
+    else:
+        expected_k1 = _torch_oracle(source, 1, codebook, fp16_acc=fp16_acc)
+        for compact_edges in (False, True):
+            for slots in (1, 2, 1):
+                actual_k1 = launch(1, slots, compact_edges=compact_edges)
+                assert actual_k1 is not None
+                for result, reference in zip(actual_k1, expected_k1):
+                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
     for bits in (2, 3, 4, 5, 6, 7, 8):
         expected = _torch_oracle(source, bits, codebook, fp16_acc=fp16_acc)
         for compact_edges in (False, True):
@@ -234,6 +247,43 @@ def test_native_quantize_tiles_memory_layout(codebook):
         timeout=600,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("codebook", ["3inst", "mcg", "mul1"])
+def test_native_quantize_tiles_k1_torch_oracle(codebook):
+    """Validate K=1 against the independent Torch oracle on devices with >= 131776 B SMEM."""
+    if not torch.cuda.is_available():
+        pytest.skip("EXL3 native quantization requires CUDA/HIP")
+    props = torch.cuda.get_device_properties(0)
+    limit = getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    k1_required = 4 * (65536 >> 1) + 704
+    if limit < k1_required:
+        pytest.skip(f"K=1 requires {k1_required} B opt-in shared memory; device supports {limit} B")
+
+    from gptqmodel.exllamav3.ext import exllamav3_ext
+
+    fp16_acc = _uses_native_fp16_cost_acc()
+    source = torch.randn((2, 256), generator=torch.Generator().manual_seed(3528)).cuda()
+    expected_out, expected_idx = _torch_oracle(source, 1, codebook, fp16_acc=fp16_acc)
+
+    edges = 65536 >> 1
+    row_bytes = edges >> 1
+    for compact_edges in (False, True):
+        for slots in (1, 2):
+            output = torch.empty_like(source)
+            indices = torch.empty_like(source, dtype=torch.int16)
+            costs = torch.empty((slots, 2, edges), device="cuda", dtype=torch.float16)
+            history = (
+                torch.empty((slots, 256, row_bytes), device="cuda", dtype=torch.uint8)
+                if compact_edges
+                else torch.empty((slots, 256, edges), device="cuda", dtype=torch.int16)
+            )
+            exllamav3_ext.quantize_tiles(
+                source, output, indices, costs, history, 1, codebook == "mcg", codebook == "mul1"
+            )
+            torch.cuda.synchronize()
+            torch.testing.assert_close(output.cpu(), expected_out, rtol=0, atol=0)
+            torch.testing.assert_close(indices.cpu(), expected_idx, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

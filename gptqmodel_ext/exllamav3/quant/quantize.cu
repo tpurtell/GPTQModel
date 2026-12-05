@@ -7,9 +7,12 @@
 #include "codebook.cuh"
 #include "exl3_devctx.cuh"
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #define NUM_THREADS 1024
 #define H_INF __ushort_as_half(0x7c00)
@@ -138,31 +141,61 @@ __device__ __forceinline__ uint32_t argmin_tie_key(int e)
 
 struct QuantizeLaunchCache
 {
+    static constexpr int kNumAttrSlots = 27; // 24 standard (K=1..8, cb=0..2) + 3 compact (K=2, cb=0..2)
+
     std::mutex mtx;
-    int max_shmem[MAX_DEVICES] = {};
-    bool attr_set[MAX_DEVICES][27] = {}; // 24 standard (K=1..8, cb=0..2) + 3 compact (K=2, cb=0..2)
+    std::atomic<int> max_shmem[MAX_DEVICES];
+    std::atomic<bool> attr_set[MAX_DEVICES][kNumAttrSlots];
+
+    QuantizeLaunchCache()
+    {
+        for (int d = 0; d < MAX_DEVICES; ++d)
+        {
+            max_shmem[d].store(0, std::memory_order_relaxed);
+            for (int s = 0; s < kNumAttrSlots; ++s)
+                attr_set[d][s].store(false, std::memory_order_relaxed);
+        }
+    }
 
     int get_max_shmem(int device)
     {
-        if (device >= 0 && device < MAX_DEVICES && max_shmem[device] > 0)
-            return max_shmem[device];
+        const bool cacheable = (device >= 0 && device < MAX_DEVICES);
+        if (cacheable)
+        {
+            const int cached = max_shmem[device].load(std::memory_order_acquire);
+            if (cached > 0) return cached;
+        }
         std::lock_guard<std::mutex> lock(mtx);
-        if (device >= 0 && device < MAX_DEVICES && max_shmem[device] > 0)
-            return max_shmem[device];
+        if (cacheable)
+        {
+            const int cached = max_shmem[device].load(std::memory_order_relaxed);
+            if (cached > 0) return cached;
+        }
         int val = 0;
+        cudaError_t err = cudaSuccess;
 #if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
         cudaDeviceProp device_props;
-        cudaGetDeviceProperties(&device_props, device);
-        val = (int) device_props.sharedMemPerBlockOptin;
+        err = cudaGetDeviceProperties(&device_props, device);
+        if (err == cudaSuccess)
+            val = (int) device_props.sharedMemPerBlockOptin;
 #else
-        cudaDeviceGetAttribute(
+        err = cudaDeviceGetAttribute(
             &val,
             cudaDevAttrMaxSharedMemoryPerBlockOptin,
             device
         );
 #endif
-        if (device >= 0 && device < MAX_DEVICES && val > 0)
-            max_shmem[device] = val;
+        if (err != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            TORCH_CHECK(
+                false,
+                "EXL3 quantize_tiles failed to query shared-memory limit on device ",
+                device, ": ", cudaGetErrorString(err)
+            );
+        }
+        if (cacheable && val > 0)
+            max_shmem[device].store(val, std::memory_order_release);
         return val;
     }
 
@@ -172,19 +205,28 @@ struct QuantizeLaunchCache
         // calling cudaFuncSetAttribute with small shmem on SM120 shrinks the
         // SMEM carveout and can cap active CTAs/SM.
         if (shmem <= 49152) return;
-        if (device >= 0 && device < MAX_DEVICES && attr_set[device][slot])
+        const bool cacheable = (device >= 0 && device < MAX_DEVICES && slot >= 0 && slot < kNumAttrSlots);
+        if (cacheable && attr_set[device][slot].load(std::memory_order_acquire))
             return;
         std::lock_guard<std::mutex> lock(mtx);
-        if (device >= 0 && device < MAX_DEVICES && attr_set[device][slot])
+        if (cacheable && attr_set[device][slot].load(std::memory_order_relaxed))
             return;
-        cudaFuncSetAttribute(
+        cudaError_t err = cudaFuncSetAttribute(
             func,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             shmem
         );
-        cuda_check(cudaPeekAtLastError());
-        if (device >= 0 && device < MAX_DEVICES)
-            attr_set[device][slot] = true;
+        if (err != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            TORCH_CHECK(
+                false,
+                "EXL3 quantize_tiles cudaFuncSetAttribute(MaxDynamicSharedMemorySize=",
+                shmem, ") failed on device ", device, ": ", cudaGetErrorString(err)
+            );
+        }
+        if (cacheable)
+            attr_set[device][slot].store(true, std::memory_order_release);
     }
 };
 
@@ -192,6 +234,81 @@ QuantizeLaunchCache& quantize_launch_cache()
 {
     static QuantizeLaunchCache cache;
     return cache;
+}
+
+enum : int
+{
+    EXL3_STATUS_NONFINITE = 1,
+    EXL3_STATUS_SATURATED = 2,
+};
+
+// Per-(device, stream) 4-byte device status flag initialized once to 0.
+// Every quantize_tiles call runs the fast kernel followed by a 1-CTA async
+// rescaled-fallback kernel on the same FIFO stream: on normal batches the
+// fallback reads *d_flag == 0 and exits immediately (~1.5 us, zero host sync);
+// on saturated/non-finite batches it resolves saturated tiles and resets
+// *d_flag = 0 on-device before returning.
+struct StreamStatusCache
+{
+    std::mutex mtx;
+    std::unordered_map<uint64_t, int*> flags[MAX_DEVICES];
+
+    int* get_flag(int device, cudaStream_t stream)
+    {
+        const uint64_t key = (uint64_t) (uintptr_t) stream;
+        thread_local int tls_device = -1;
+        thread_local uint64_t tls_key = 0;
+        thread_local int* tls_flag = nullptr;
+        if (tls_flag != nullptr && tls_device == device && tls_key == key)
+            return tls_flag;
+
+        TORCH_CHECK(
+            device >= 0 && device < MAX_DEVICES,
+            "EXL3 quantize_tiles device ordinal ", device, " exceeds MAX_DEVICES=", MAX_DEVICES
+        );
+        std::lock_guard<std::mutex> lock(mtx);
+        auto& table = flags[device];
+        auto it = table.find(key);
+        if (it != table.end())
+        {
+            tls_device = device;
+            tls_key = key;
+            tls_flag = it->second;
+            return it->second;
+        }
+        int* d_flag = nullptr;
+        cudaError_t err = cudaMalloc(&d_flag, sizeof(int));
+        if (err != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            TORCH_CHECK(false, "EXL3 quantize_tiles cudaMalloc(status_flag) failed: ", cudaGetErrorString(err));
+        }
+        err = cudaMemsetAsync(d_flag, 0, sizeof(int), stream);
+        if (err != cudaSuccess)
+        {
+            (void) cudaFree(d_flag);
+            (void) cudaGetLastError();
+            TORCH_CHECK(false, "EXL3 quantize_tiles cudaMemsetAsync(status_flag) failed: ", cudaGetErrorString(err));
+        }
+        table.emplace(key, d_flag);
+        tls_device = device;
+        tls_key = key;
+        tls_flag = d_flag;
+        return d_flag;
+    }
+};
+
+StreamStatusCache& quantize_stream_status_cache()
+{
+    static auto* cache = new StreamStatusCache();
+    return *cache;
+}
+
+__device__ __forceinline__ half decode_3inst_rt(int cb, uint32_t state)
+{
+    if (cb == 0) return decode_3inst<0>(state);
+    if (cb == 1) return decode_3inst<1>(state);
+    return decode_3inst<2>(state);
 }
 
 } // namespace
@@ -206,7 +323,8 @@ void quantize_tiles_kernel
     half* __restrict__ temp_costs_ptr,
     uint8_t* __restrict__ temp_edges_ptr,
     size_t tile_edge_stride_bytes,
-    int num_tiles
+    int num_tiles,
+    int* __restrict__ status_flags = nullptr
 )
 {
     extern __shared__ uint8_t shbuf[];
@@ -322,17 +440,26 @@ void quantize_tiles_kernel
 
     for (int tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x)
     {
-        const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
-        float* output_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-        uint16_t* output_indices = output_indices_ptr + (size_t) 256 * tile_idx;
-
-        if constexpr (!compact)
-            if (thread < 256) sh_input_tile[thread] = __float2half_rn(input_tile[thread]);
-        __syncthreads();
+        {
+            const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
+            int nonfinite = 0;
+            if (thread < 256)
+            {
+                const float v = input_tile[thread];
+                nonfinite = !isfinite(v);
+                if constexpr (!compact) sh_input_tile[thread] = __float2half_rn(v);
+            }
+            if (__syncthreads_or(nonfinite))
+            {
+                if (thread == 0 && status_flags)
+                    atomicOr(status_flags, EXL3_STATUS_NONFINITE);
+                continue;
+            }
+        }
 
         auto input_half_at = [&](int ri) -> half
         {
-            if constexpr (compact) return __float2half_rn(input_tile[ri]);
+            if constexpr (compact) return __float2half_rn(input_tiles_ptr[(size_t) 256 * tile_idx + ri]);
             else return sh_input_tile[ri];
         };
 
@@ -346,9 +473,13 @@ void quantize_tiles_kernel
             {
                 // Transposed temp_costs layout: edge e stored at ((e & 15) << 6) | (e >> 4)
                 const int slot = ((thread & 15) << 6) | (thread >> 4);
-                local_min = temp_costs[slot];
-                local_idx = thread;
-                local_key = argmin_tie_key(thread);
+                half v = temp_costs[slot];
+                if (__hlt(v, H_INF))
+                {
+                    local_min = v;
+                    local_idx = thread;
+                    local_key = argmin_tie_key(thread);
+                }
             }
             else if constexpr (K == 7)
             {
@@ -356,9 +487,13 @@ void quantize_tiles_kernel
                 if (thread < 512)
                 {
                     const int slot = ((thread & 3) << 7) | (thread >> 2);
-                    local_min = temp_costs[slot];
-                    local_idx = thread;
-                    local_key = argmin_tie_key(thread);
+                    half v = temp_costs[slot];
+                    if (__hlt(v, H_INF))
+                    {
+                        local_min = v;
+                        local_idx = thread;
+                        local_key = argmin_tie_key(thread);
+                    }
                 }
             }
             else
@@ -367,12 +502,15 @@ void quantize_tiles_kernel
                 for (int e = thread; e < edges; e += NUM_THREADS)
                 {
                     half v = temp_costs[e];
-                    uint32_t key = argmin_tie_key(e);
-                    if (__hlt(v, local_min) || (__heq(v, local_min) && key < local_key))
+                    if (__hlt(v, H_INF))
                     {
-                        local_min = v;
-                        local_idx = e;
-                        local_key = key;
+                        uint32_t key = argmin_tie_key(e);
+                        if (__hlt(v, local_min) || (__heq(v, local_min) && key < local_key))
+                        {
+                            local_min = v;
+                            local_idx = e;
+                            local_key = key;
+                        }
                     }
                 }
             }
@@ -434,6 +572,8 @@ void quantize_tiles_kernel
         {
             if (thread == 0)
             {
+                float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+                uint16_t* out_indices = output_indices_ptr + (size_t) 256 * tile_idx;
                 for (int i = 255; i >= 0; --i)
                 {
                     const int ri = (i + roll) & 255;
@@ -453,8 +593,8 @@ void quantize_tiles_kernel
 
                     if (write)
                     {
-                        output_indices[ri] = (uint16_t) encoded;
-                        output_tile[ri] = __half2float(decode_3inst<cb>(encoded));
+                        out_indices[ri] = (uint16_t) encoded;
+                        out_tile[ri] = __half2float(decode_3inst<cb>(encoded));
                     }
                     else if (ri == 0) break;
                 }
@@ -977,14 +1117,337 @@ void quantize_tiles_kernel
             if (pass == 0)
             {
                 end_state = argmin_cost();
+                if (__syncthreads_or(thread == 0 && end_state < 0))
+                {
+                    if (thread == 0)
+                    {
+                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
+                        if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
+                    }
+                    break;
+                }
                 end_state = backward(128, false, end_state);
             }
             else
             {
-                backward(0, true, end_state);
+                int pass2_bad = 0;
+                if (thread == 0)
+                {
+                    const int end_slot = (K == 6) ? (((end_state & 15) << 6) | (end_state >> 4))
+                                       : (K == 7) ? (((end_state & 3) << 7) | (end_state >> 2))
+                                                  : end_state;
+                    pass2_bad = !__hlt(temp_costs[end_slot], H_INF);
+                }
+                if (__syncthreads_or(pass2_bad))
+                {
+                    if (thread == 0)
+                    {
+                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
+                        if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
+                    }
+                }
+                else
+                {
+                    const int closed_state = backward(0, true, end_state);
+                    if (thread == 0 && closed_state != end_state)
+                    {
+                        output_tiles_ptr[(size_t) 256 * tile_idx] = __int_as_float(0x7fc00000);
+                        if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
+                    }
+                }
             }
         }
     }
+}
+
+// Asynchronous proven-bounded rescaled fallback for finite tiles whose FP16
+// cumulative costs saturated in the fast kernel.
+// Every codebook entry satisfies |d| < 4.0 across all 3 codebooks. Clamping
+// wc = clamp(w, -4.0, 4.0) yields the state-equivalent non-negative shifted cost
+//   e_ri(d) = (d - wc) * (d + wc - 2*w) == (d - w)^2 - (wc - w)^2 >= 0
+// bounded above by M_ri = (|w| <= 4) ? (|w| + 4)^2 : 16*|w|.
+// Dividing by S = max(1.0, sum(M_ri) / 16384.0) guarantees every 256-step
+// cumulative cost stays in [0, 16384 + rounding] << 65504 (FP16 max) inside the
+// existing half temp_costs buffer for all finite float32 inputs in [-FLT_MAX, +FLT_MAX].
+__global__ __launch_bounds__(NUM_THREADS, 1)
+void quantize_tiles_rescaled_kernel
+(
+    const float* __restrict__ input_tiles_ptr,
+    float* __restrict__ output_tiles_ptr,
+    uint16_t* __restrict__ output_indices_ptr,
+    half* __restrict__ temp_costs_ptr,
+    uint8_t* __restrict__ temp_edges_ptr,
+    int num_tiles,
+    int K,
+    int cb,
+    int* __restrict__ status_flags
+)
+{
+    const int flags = *status_flags;
+    if (flags == 0) return;
+
+    const int thread = threadIdx.x;
+    // If any tile in the batch had non-finite (NaN/Inf) inputs, poison every
+    // non-finite (or flagged) tile with qNaN across all 256 outputs (fail-closed)
+    // and clear the stream flag for the next call.
+    if ((flags & EXL3_STATUS_NONFINITE) != 0)
+    {
+        for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx)
+        {
+            const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
+            const int bad = (thread < 256) ? (!isfinite(input_tile[thread])) : 0;
+            if (__syncthreads_or(bad))
+            {
+                if (thread < 256)
+                    output_tiles_ptr[(size_t) 256 * tile_idx + thread] = __int_as_float(0x7fc00000);
+                __syncthreads();
+            }
+        }
+        if (thread == 0) *status_flags = 0;
+        return;
+    }
+    if ((flags & EXL3_STATUS_SATURATED) == 0)
+    {
+        if (thread == 0) *status_flags = 0;
+        return;
+    }
+
+    __shared__ float sh_in[256];
+    __shared__ double sh_min[NUM_THREADS];
+    __shared__ int sh_idx[NUM_THREADS];
+
+    const int Kr = 16 - K;
+    const int max_q = 1 << K;
+    const int edges = 65536 >> K;
+    const int row_bytes = (K <= 4) ? (edges >> 1) : edges;
+    const double d_inf = __longlong_as_double(0x7ff0000000000000LL);
+
+    uint8_t* tile_edges = temp_edges_ptr;
+    half* tc = temp_costs_ptr;
+    half* tc_inc = temp_costs_ptr + edges;
+
+    for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx)
+    {
+        float* output_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
+        if (!isnan(output_tile[0])) continue;
+
+        const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
+        uint16_t* output_indices = output_indices_ptr + (size_t) 256 * tile_idx;
+
+        double m_val = 0.0;
+        if (thread < 256)
+        {
+            const float v = input_tile[thread];
+            sh_in[thread] = v;
+            const double aw = fabs((double) v);
+            m_val = (aw <= 4.0) ? ((aw + 4.0) * (aw + 4.0)) : (16.0 * aw);
+        }
+        sh_min[thread] = m_val;
+        __syncthreads();
+
+        for (int s = 128; s > 0; s >>= 1)
+        {
+            if (thread < s) sh_min[thread] += sh_min[thread + s];
+            __syncthreads();
+        }
+        const double m_total = sh_min[0];
+        const double inv_scale = (m_total > 16384.0) ? (16384.0 / m_total) : 1.0;
+        __syncthreads();
+
+        int end_state = -1;
+        bool failed = false;
+
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const int roll = (pass == 0) ? 128 : 0;
+            const int pre_state = (pass == 0) ? -1 : end_state;
+            const int store_from = (pass == 0) ? 128 : 0;
+            const bool constrain = (pass != 0);
+
+            for (int i = 0; i < 256; ++i)
+            {
+                const int ri = (i + roll) & 255;
+                const bool write_edges = (i >= store_from);
+
+                half* tmp = tc;
+                tc = tc_inc;
+                tc_inc = tmp;
+
+                const double w = (double) sh_in[ri];
+                const double wc = fmax(-4.0, fmin(4.0, w));
+                uint8_t* row_edges = tile_edges + (size_t) ri * row_bytes;
+
+                auto eval_edge = [&](int out_e, int& out_best_k) -> half
+                {
+                    double best_err = d_inf;
+                    int best_k = -1;
+                    for (int k = 0; k < max_q; ++k)
+                    {
+                        const int encoded = (k << Kr) | out_e;
+                        const int in_edge = encoded >> K;
+                        if (i == 0 && constrain && in_edge != pre_state) continue;
+                        double inc = 0.0;
+                        if (i > 0)
+                        {
+                            const half h_inc = tc_inc[in_edge];
+                            if (!__hlt(h_inc, H_INF)) continue;
+                            inc = (double) __half2float(h_inc);
+                        }
+                        const double d = (double) __half2float(decode_3inst_rt(cb, (uint32_t) encoded));
+                        const double step_err = (d - wc) * (d + wc - 2.0 * w) * inv_scale;
+                        const double total_err = inc + step_err;
+                        if (total_err < best_err)
+                        {
+                            best_err = total_err;
+                            best_k = k;
+                        }
+                    }
+                    out_best_k = (best_k >= 0) ? best_k : 0;
+                    return (best_k >= 0) ? __float2half((float) best_err) : H_INF;
+                };
+
+                if (K <= 4)
+                {
+                    const int half_edges = edges >> 1;
+                    for (int pair_e = thread; pair_e < half_edges; pair_e += NUM_THREADS)
+                    {
+                        int k0 = 0, k1 = 0;
+                        const int e0 = pair_e << 1;
+                        const int e1 = e0 | 1;
+                        tc[e0] = eval_edge(e0, k0);
+                        tc[e1] = eval_edge(e1, k1);
+                        if (write_edges)
+                            row_edges[pair_e] = (uint8_t) ((k0 & 0x0f) | ((k1 & 0x0f) << 4));
+                    }
+                }
+                else
+                {
+                    for (int out_e = thread; out_e < edges; out_e += NUM_THREADS)
+                    {
+                        int bk = 0;
+                        tc[out_e] = eval_edge(out_e, bk);
+                        if (write_edges)
+                            row_edges[out_e] = (uint8_t) bk;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (pass == 0)
+            {
+                double local_min = d_inf;
+                int local_idx = -1;
+                for (int e = thread; e < edges; e += NUM_THREADS)
+                {
+                    const half hv = tc[e];
+                    if (__hlt(hv, H_INF))
+                    {
+                        const double v = (double) __half2float(hv);
+                        if (v < local_min || (v == local_min && (local_idx < 0 || e < local_idx)))
+                        {
+                            local_min = v;
+                            local_idx = e;
+                        }
+                    }
+                }
+                sh_min[thread] = local_min;
+                sh_idx[thread] = local_idx;
+                __syncthreads();
+
+                for (int stride = NUM_THREADS >> 1; stride > 0; stride >>= 1)
+                {
+                    if (thread < stride)
+                    {
+                        double om = sh_min[thread + stride];
+                        int oi = sh_idx[thread + stride];
+                        double lm = sh_min[thread];
+                        int li = sh_idx[thread];
+                        if (oi >= 0 && (li < 0 || om < lm || (om == lm && oi < li)))
+                        {
+                            sh_min[thread] = om;
+                            sh_idx[thread] = oi;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                if (thread == 0)
+                {
+                    int edge = sh_idx[0];
+                    if (edge >= 0)
+                    {
+                        for (int i = 255; i >= 0; --i)
+                        {
+                            const int ri = (i + 128) & 255;
+                            int k_val;
+                            if (K <= 4)
+                            {
+                                uint8_t b = tile_edges[(size_t) ri * row_bytes + (edge >> 1)];
+                                k_val = (edge & 1) ? (b >> 4) : (b & 0x0f);
+                            }
+                            else
+                            {
+                                k_val = (int) tile_edges[(size_t) ri * row_bytes + edge];
+                            }
+                            const int encoded = (k_val << Kr) | edge;
+                            edge = encoded >> K;
+                            if (ri == 0) break;
+                        }
+                    }
+                    sh_idx[0] = edge;
+                }
+                __syncthreads();
+                end_state = sh_idx[0];
+                if (end_state < 0)
+                {
+                    failed = true;
+                    break;
+                }
+            }
+            else
+            {
+                if (thread == 0)
+                {
+                    int edge = end_state;
+                    bool ok = __hlt(tc[end_state], H_INF);
+                    if (ok)
+                    {
+                        for (int i = 255; i >= 0; --i)
+                        {
+                            const int ri = i;
+                            int k_val;
+                            if (K <= 4)
+                            {
+                                uint8_t b = tile_edges[(size_t) ri * row_bytes + (edge >> 1)];
+                                k_val = (edge & 1) ? (b >> 4) : (b & 0x0f);
+                            }
+                            else
+                            {
+                                k_val = (int) tile_edges[(size_t) ri * row_bytes + edge];
+                            }
+                            const int encoded = (k_val << Kr) | edge;
+                            edge = encoded >> K;
+                            output_indices[ri] = (uint16_t) encoded;
+                            output_tile[ri] = __half2float(decode_3inst_rt(cb, (uint32_t) encoded));
+                        }
+                        if (edge != end_state) ok = false;
+                    }
+                    if (!ok)
+                    {
+                        for (int ri = 0; ri < 256; ++ri)
+                            output_tile[ri] = __int_as_float(0x7fc00000);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        if (failed && thread < 256)
+            output_tile[thread] = __int_as_float(0x7fc00000);
+        __syncthreads();
+    }
+
+    if (thread == 0) *status_flags = 0;
 }
 
 #define __(i, cb) quantize_tiles_kernel<i, cb>
@@ -1049,6 +1512,7 @@ void quantize_tiles
     TORCH_CHECK_DIM(temp_costs, 3);
     TORCH_CHECK_SIZE(temp_costs, 1, 2);
     TORCH_CHECK_SIZE(temp_costs, 2, edges);
+    TORCH_CHECK(temp_costs.is_contiguous(), "temp_costs must be contiguous");
 
     TORCH_CHECK_DIM(temp_edges, 3);
     TORCH_CHECK_SIZE(temp_edges, 1, 256);
@@ -1101,6 +1565,8 @@ void quantize_tiles
     const int attr_slot = compact ? (24 + cb) : kernel_idx;
     cache.ensure_dynamic_shmem(device, attr_slot, (const void*) quantize_tiles_kernel_fn, shmem);
 
+    int* d_status = quantize_stream_status_cache().get_flag(device, stream);
+
     // Persistent-CTA single launch processes all num_tiles while keeping the
     // temp_edges working set bounded to grid_blocks <= num_sms (L2-resident).
     quantize_tiles_kernel_fn<<<grid_blocks, threads, shmem, stream>>>
@@ -1111,7 +1577,25 @@ void quantize_tiles
         (half*) temp_costs.data_ptr(),
         (uint8_t*) temp_edges.data_ptr(),
         tile_edge_stride_bytes,
-        num_tiles
+        num_tiles,
+        d_status
+    );
+    cuda_check(cudaPeekAtLastError());
+
+    // Async 1-CTA bounded-rescaled fallback: on normal tiles (*d_status == 0)
+    // exits immediately (~1.5 us, zero host sync); on saturated extreme-outlier
+    // tiles recomputes flagged tiles with proven-bounded rescaled DP and clears *d_status.
+    quantize_tiles_rescaled_kernel<<<1, threads, 0, stream>>>
+    (
+        (const float*) input_tiles.data_ptr(),
+        (float*) output_tiles.data_ptr(),
+        (uint16_t*) output_indices.data_ptr(),
+        (half*) temp_costs.data_ptr(),
+        (uint8_t*) temp_edges.data_ptr(),
+        num_tiles,
+        K,
+        cb,
+        d_status
     );
     cuda_check(cudaPeekAtLastError());
 }
