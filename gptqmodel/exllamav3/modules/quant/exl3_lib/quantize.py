@@ -1365,6 +1365,8 @@ def block_nmse(x: torch.Tensor, y: torch.Tensor, dim: int = 0, blocksize: int = 
 
 def exl3_uses_cpu_offload(input_rows: int, output_columns: int) -> bool:
     """Whether the regularized EXL3 matrix uses host work buffers."""
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in (input_rows, output_columns)):
+        raise TypeError("EXL3 projection dimensions must be integers")
     if input_rows < 0 or output_columns < 0:
         raise ValueError("negative EXL3 projection dimension")
     return input_rows * output_columns > 500_000_000
@@ -1372,27 +1374,33 @@ def exl3_uses_cpu_offload(input_rows: int, output_columns: int) -> bool:
 
 def exl3_cpu_offload_scratch_bytes(
     input_rows: int, output_columns: int, *, single_use: bool = False,
-    verbose: bool = False, cpu_hessian: bool = False,
+    verbose: bool = False, cpu_hessian: bool = False, return_weight_q: bool = False,
 ) -> int:
     """Peak named host tensors for one offloaded FP32 quantization.
 
     Pass the stored (padded) projection shape. Caller-owned source weights,
     input Hessians and retained outputs are additional to this reservation.
     """
-    if not exl3_uses_cpu_offload(input_rows, output_columns):
+    offload = exl3_uses_cpu_offload(input_rows, output_columns)
+    if not offload and not cpu_hessian:
         return 0
 
     cells = input_rows * output_columns
-    weight_r = weight_q = residual = diagnostic_scratch = 4 * cells
-    encoded_indices = 2 * cells
+    host_cells = cells if offload else 0
+    weight_r = weight_q = residual = diagnostic_scratch = 4 * host_cells
+    encoded_indices = 2 * host_cells
     # The tile reduction creates this vector before releasing the squared
     # residual. Quantile sorting only uses tile-sized buffers after its release.
-    tile_sse = 4 * (input_rows // 16) * (output_columns // 16)
+    tile_sse = 4 * (input_rows // 16) * (output_columns // 16) if offload else 0
     transformed_hessian = 4 * input_rows * input_rows
     hessian_caches = 0 if single_use else 2 * transformed_hessian  # H_mean and L
     verbose_weight_copy = 4 * cells if verbose else 0
-    reconstruction = (weight_r + weight_q + residual + diagnostic_scratch + encoded_indices
-                      + tile_sse + transformed_hessian + hessian_caches)
+    # E = weight_r - weight_q first needs both matrices. The packed-only
+    # path drops weight_q before starting diagnostics.
+    retained_q = weight_q if return_weight_q or verbose else 0
+    residual_creation = weight_r + weight_q + residual + encoded_indices
+    diagnostics = weight_r + retained_q + residual + diagnostic_scratch + encoded_indices + tile_sse
+    reconstruction = max(residual_creation, diagnostics) + transformed_hessian + hessian_caches
     # CPU Cholesky fallback holds H_cpu, L_cpu and two block diagonals.
     retained_mean = 0 if single_use else transformed_hessian
     factorization = retained_mean + 2 * transformed_hessian + 2 * 16 * input_rows * 4
@@ -1840,9 +1848,12 @@ def quantize_exl3(
     """
 
     hessian = H_data.get("H")
-    hessian_device = H_data.get("H_swap_device", getattr(hessian, "device", None))
+    hessian_device = H_data.get("H_swap_device")
+    if hessian_device is None:
+        hessian_device = getattr(hessian, "device", None)
     host_bytes = exl3_cpu_offload_scratch_bytes(
         *weight.shape, single_use=bool(H_data.get("single_use")), verbose=verbose,
+        return_weight_q=return_weight_q,
         cpu_hessian=hessian_device is not None and torch.device(hessian_device).type == "cpu",
     )
     with exl3_host_reservation(host_bytes):
@@ -2021,6 +2032,8 @@ def _quantize_exl3_body(
         # proxy number is insufficient because the fallback and Hessian paths
         # do not have the same meaning.
         E = weight_r - weight_q  # may run on CPU
+        if not return_weight_q and not verbose:
+            weight_q = None
         error_metrics = reconstruction_error_metrics(E, weight_r)
         hessian_num = None
         hessian_den = None

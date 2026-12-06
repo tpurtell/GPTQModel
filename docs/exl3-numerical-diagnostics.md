@@ -22,7 +22,11 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Entry["quantize_exl3<br/>quant_stream.wait_stream(outer_stream)<br/>record_stream(weight, H)"] --> Body["_quantize_exl3_body"]
+    Entry["quantize_exl3"] --> Admit["exl3_host_reservation"]
+    Admit -->|"Admitted"| Stream["quant_stream.wait_stream(outer_stream)<br/>record_stream(weight, H)"]
+    Admit -->|"Insufficient available memory without an active owner"| Deny["Raise MemoryError"]
+    Stream --> Body["_quantize_exl3_body"]
+    style Deny fill:#fee,stroke:#b22
     Body --> P1["prepare_capture_H<br/>_prepare_capture_H_locked:<br/>H_mean = H / count, raw_diag, su_signs, raw_q_fallback<br/>stash H_mean on CPU if not single_use"]
     P1 --> P2["regularize(weight_r, su_signs, sv_signs, raw_diag)"]
     P2 --> Skew{"apply_out_scales is None<br/>and not raw_q_fallback?"}
@@ -104,9 +108,12 @@ Measured on real `Amazon-FMR/Ergo-bf16` weights (`f47e685ec4b5095a0880e05cc514a4
 
 `quantize_exl3` reserves host tensor storage before opening the projection's
 quantization stream. `exl3_cpu_offload_scratch_bytes` accepts the padded
-`(input_rows, output_columns)` and returns zero through 500,000,000 cells.
-On Linux, the process pool checks system MemAvailable and visible cgroup
-ancestor limits. Reservations coordinate threads in the same process.
+`(input_rows, output_columns)`. Weight matrices above 500,000,000 cells
+use host work buffers. An explicitly CPU-resident Hessian requires
+admission at every projection size. On Linux, the process pool checks
+MemAvailable and the limits and clean inactive file pages of visible
+memory-cgroup ancestors. Threads wait in FIFO order. A second positive
+reservation by the same thread raises `RuntimeError`.
 Callers running several processes must budget their combined work and outputs.
 
 ```mermaid
@@ -117,7 +124,8 @@ flowchart TD
     D --> C
     C -->|"Insufficient room, no active reservation"| F["Raise MemoryError before stream setup"]
     C -->|"Admitted"| E["_quantize_exl3_body"]
-    E --> G["reconstruction_error_metrics"]
+    E --> Q["Form the residual, release weight_q for packed-only output"]
+    Q --> G["reconstruction_error_metrics"]
     G --> H["Reduce reference.square, then error.square and its tile SSE"]
     H --> I["Release error square, reduce absolute error once"]
     I --> J["Summarize tiles and check finite blocks"]
@@ -125,15 +133,20 @@ flowchart TD
     style F fill:#fee,stroke:#b22
 ```
 
-At `36fc91841 quantize.py:1394–1436` the squared error and reference remained
-live through two full-matrix absolute-error calls and both finiteness checks.
-The current projection-local peak during reconstruction comprises FP32
-regularized weights, quantized weights, residual and one diagnostic matrix,
-INT16 indices, and one FP32 value per 16×16 tile. For the stored 8192×262144
-Ergo head this is 36 GiB + 32 MiB, plus a 256 MiB transformed Hessian in
-single-use mode. These are tensor byte counts. Other live allocations and
-caller-owned retained outputs consume additional host capacity. Returning
-the raw `weight_q` on the packed-only path preserves the existing API.
+| Location at `36fc91841` | Previous allocation or decision | Current mechanism |
+|---|---|---|
+| `quantize.py:661` | LDLQ checks finiteness over an entire matrix. | `_all_finite` checks bounded host slices. |
+| `quantize.py:1394–1436` | Both squared matrices stay live during absolute-error and finiteness checks. | `reconstruction_error_metrics` releases each full-size temporary before the next allocation. |
+| `quantize.py:1780–1804` | A worker acquires its stream immediately. | `quantize_exl3` reserves the named host bytes before stream setup. |
+| `quantize.py:1954` | The packed-only path retains the dense output through all diagnostics and returns it. | The packed-only path releases the dense output after forming the residual and returns `None` in its tuple slot. |
+
+For the stored 8192×262144 Ergo head, packed-only reconstruction holds the
+FP32 regularized weights, residual and one diagnostic matrix, INT16 indices,
+and one FP32 value per 16×16 tile. This is 28 GiB + 32 MiB, plus a 256 MiB
+transformed Hessian in single-use mode. Requesting a dense reconstruction
+retains another 8 GiB through the diagnostics. These are tensor byte counts.
+Other live allocations and caller-owned retained outputs consume additional
+host capacity.
 
 The reservation includes reusable host Hessian caches, optional verbose
 source copies, and the larger of the factorization and reconstruction phases.
