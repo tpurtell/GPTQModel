@@ -17,6 +17,7 @@ from ....ext import exllamav3_ext as ext
 from ....util.hadamard import get_hadamard_dt
 from ....util.progress import ProgressBar
 from ....util.tensor import save_tensor_image
+from .host_memory import exl3_host_reservation
 
 
 # Constant
@@ -658,7 +659,7 @@ def ldlq(
                 b_err = b_weight - b_weight_q
                 prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
 
-        if not torch.isfinite(weight_q).all():
+        if not _all_finite(weight_q):
             raise RuntimeError("EXL3 ldlq encountered non-finite (NaN/Inf) weights during quantization.")
 
     outer_stream.wait_stream(main_stream)
@@ -1362,6 +1363,62 @@ def block_nmse(x: torch.Tensor, y: torch.Tensor, dim: int = 0, blocksize: int = 
     return diff_sq.item() / (sq.item() + 1e-20)
 
 
+def exl3_uses_cpu_offload(input_rows: int, output_columns: int) -> bool:
+    """Whether the regularized EXL3 matrix uses host work buffers."""
+    if input_rows < 0 or output_columns < 0:
+        raise ValueError("negative EXL3 projection dimension")
+    return input_rows * output_columns > 500_000_000
+
+
+def exl3_cpu_offload_scratch_bytes(
+    input_rows: int, output_columns: int, *, single_use: bool = False,
+    verbose: bool = False, cpu_hessian: bool = False,
+) -> int:
+    """Peak named host tensors for one offloaded FP32 quantization.
+
+    Pass the stored (padded) projection shape. Caller-owned source weights,
+    input Hessians and retained outputs are additional to this reservation.
+    """
+    if not exl3_uses_cpu_offload(input_rows, output_columns):
+        return 0
+
+    cells = input_rows * output_columns
+    weight_r = weight_q = residual = diagnostic_scratch = 4 * cells
+    encoded_indices = 2 * cells
+    # The tile reduction creates this vector before releasing the squared
+    # residual. Quantile sorting only uses tile-sized buffers after its release.
+    tile_sse = 4 * (input_rows // 16) * (output_columns // 16)
+    transformed_hessian = 4 * input_rows * input_rows
+    hessian_caches = 0 if single_use else 2 * transformed_hessian  # H_mean and L
+    verbose_weight_copy = 4 * cells if verbose else 0
+    reconstruction = (weight_r + weight_q + residual + diagnostic_scratch + encoded_indices
+                      + tile_sse + transformed_hessian + hessian_caches)
+    # CPU Cholesky fallback holds H_cpu, L_cpu and two block diagonals.
+    retained_mean = 0 if single_use else transformed_hessian
+    factorization = retained_mean + 2 * transformed_hessian + 2 * 16 * input_rows * 4
+    if cpu_hessian:
+        # restore_hessian_symmetry_ on the FP64 transformed matrix can also hold
+        # its symmetric result, the difference, and its absolute value.
+        cpu_congruence = retained_mean + transformed_hessian + 4 * 8 * input_rows**2
+        factorization = max(factorization, cpu_congruence)
+    return verbose_weight_copy + max(reconstruction, factorization)
+
+
+def _all_finite(tensor: torch.Tensor, max_elements: int = 1 << 20) -> bool:
+    # The CPU isfinite kernel can materialize both FP32 and boolean temporaries.
+    # Partition only the boolean predicate. Each floating-point reduction uses
+    # its original full tensor and layout.
+    if tensor.device.type != "cpu" or tensor.numel() <= max_elements:
+        return bool(torch.isfinite(tensor).all().item())
+    rows, columns = tensor.shape
+    rows_per_block = max(1, max_elements // columns)
+    return all(
+        torch.isfinite(tensor[i:i + rows_per_block, j:j + max_elements]).all().item()
+        for i in range(0, rows, rows_per_block)
+        for j in range(0, columns, max_elements)
+    )
+
+
 def reconstruction_error_metrics(
     error: torch.Tensor,
     reference: torch.Tensor,
@@ -1391,11 +1448,10 @@ def reconstruction_error_metrics(
             f"{tile_rows}x{tile_cols}, got {rows}x{columns}"
         )
 
+    reference_sum_sq = reference.square().sum().item()
     error_sq = error.square()
-    reference_sq = reference.square()
     element_count = error.numel()
     error_sum_sq = error_sq.sum().item()
-    reference_sum_sq = reference_sq.sum().item()
     mse = error_sum_sq / max(element_count, 1)
     nmse = error_sum_sq / max(reference_sum_sq, 1e-20)
 
@@ -1404,6 +1460,12 @@ def reconstruction_error_metrics(
         .sum(dim=(1, 3))
         .flatten()
     )
+    del error_sq
+    absolute_error = error.abs()
+    mean_abs_error = absolute_error.mean().item()
+    max_abs_error = absolute_error.max().item()
+    del absolute_error
+
     quantile_levels = torch.tensor(
         [0.5, 0.9, 0.99, 0.999],
         dtype=torch.float,
@@ -1429,10 +1491,10 @@ def reconstruction_error_metrics(
         "mse": mse,
         "nmse": nmse,
         "relative_frobenius": math.sqrt(max(nmse, 0.0)),
-        "mean_abs_error": error.abs().mean().item(),
-        "max_abs_error": error.abs().max().item(),
-        "reference_finite": bool(torch.isfinite(reference).all().item()),
-        "error_finite": bool(torch.isfinite(error).all().item()),
+        "mean_abs_error": mean_abs_error,
+        "max_abs_error": max_abs_error,
+        "reference_finite": _all_finite(reference),
+        "error_finite": _all_finite(error),
         "tile_shape": [tile_rows, tile_cols],
         "tile_count": tile_sse.numel(),
         "tile_sse_sum": tile_sse.sum().item(),
@@ -1777,30 +1839,37 @@ def quantize_exl3(
           - quantized and packed tensors
     """
 
-    device = torch.device(quant_args["devices"][0])
-    quant_stream = get_quant_stream(device)
-    outer_stream = torch.cuda.current_stream(device)
-    quant_stream.wait_stream(outer_stream)
-    if quant_stream != outer_stream:
-        if weight.is_cuda and weight.device == device:
-            weight.record_stream(quant_stream)
-        h_tensor = H_data.get("H")
-        if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
-            h_tensor.record_stream(quant_stream)
-    with torch.cuda.stream(quant_stream):
-        try:
-            return _quantize_exl3_body(
-                weight,
-                H_data,
-                quant_args,
-                return_weight_q,
-                progress_str=progress_str,
-                verbose=verbose,
-                swap_to_device=swap_to_device,
-                save_reg=save_reg,
-            )
-        finally:
-            outer_stream.wait_stream(quant_stream)
+    hessian = H_data.get("H")
+    hessian_device = H_data.get("H_swap_device", getattr(hessian, "device", None))
+    host_bytes = exl3_cpu_offload_scratch_bytes(
+        *weight.shape, single_use=bool(H_data.get("single_use")), verbose=verbose,
+        cpu_hessian=hessian_device is not None and torch.device(hessian_device).type == "cpu",
+    )
+    with exl3_host_reservation(host_bytes):
+        device = torch.device(quant_args["devices"][0])
+        quant_stream = get_quant_stream(device)
+        outer_stream = torch.cuda.current_stream(device)
+        quant_stream.wait_stream(outer_stream)
+        if quant_stream != outer_stream:
+            if weight.is_cuda and weight.device == device:
+                weight.record_stream(quant_stream)
+            h_tensor = H_data.get("H")
+            if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
+                h_tensor.record_stream(quant_stream)
+        with torch.cuda.stream(quant_stream):
+            try:
+                return _quantize_exl3_body(
+                    weight,
+                    H_data,
+                    quant_args,
+                    return_weight_q,
+                    progress_str=progress_str,
+                    verbose=verbose,
+                    swap_to_device=swap_to_device,
+                    save_reg=save_reg,
+                )
+            finally:
+                outer_stream.wait_stream(quant_stream)
 
 
 def _quantize_exl3_body(
@@ -1934,7 +2003,7 @@ def _quantize_exl3_body(
 
         # Select device for work buffers (CPU is slower for small tensors but saves a lot of VRAM on big ones)
         # TODO: Use pynvml or mem_get_info to predict whether CPU buffer is needed
-        if weight_r.numel() > 5e8:
+        if exl3_uses_cpu_offload(*weight_r.shape):
             weight_r = weight_r.cpu()
 
         # Quantize

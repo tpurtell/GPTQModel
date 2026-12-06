@@ -99,3 +99,43 @@ Measured on real `Amazon-FMR/Ergo-bf16` weights (`f47e685ec4b5095a0880e05cc514a4
 - `hessian_numerical_contract` remains `"signed-block-hadamard-congruence-fp64-v1"` and `hessian_regularization_placement` remains `"before-fp64-congruence"` for full compatibility with existing remote/core verifiers (`glm5_core`, `kimi_k3_core_format`, `step5_core`, `exl3_remote`).
 - `reconstruction.domain` remains `"regularized_exl3_search_space"`.
 - Serialized EXL3 tensors (`trellis`, `suh`, `svh`, `mcg`/`mul1`) and all EXL3 inference kernels are bit-compatible with existing checkpoints.
+
+## Host working storage during EXL3 quantization
+
+`quantize_exl3` reserves host tensor storage before opening the projection's
+quantization stream. `exl3_cpu_offload_scratch_bytes` accepts the padded
+`(input_rows, output_columns)` and returns zero through 500,000,000 cells.
+On Linux, the process pool checks system MemAvailable and visible cgroup
+ancestor limits. Reservations coordinate threads in the same process.
+Callers running several processes must budget their combined work and outputs.
+
+```mermaid
+flowchart TD
+    A["quantize_exl3"] --> B["exl3_cpu_offload_scratch_bytes"]
+    B --> C["exl3_host_reservation"]
+    C -->|"Insufficient room, another projection active"| D["Wait for release and remeasure"]
+    D --> C
+    C -->|"Insufficient room, no active reservation"| F["Raise MemoryError before stream setup"]
+    C -->|"Admitted"| E["_quantize_exl3_body"]
+    E --> G["reconstruction_error_metrics"]
+    G --> H["Reduce reference.square, then error.square and its tile SSE"]
+    H --> I["Release error square, reduce absolute error once"]
+    I --> J["Summarize tiles and check finite blocks"]
+    E -->|"Return or exception"| K["Release reservation and notify waiters"]
+    style F fill:#fee,stroke:#b22
+```
+
+At `36fc91841 quantize.py:1394–1436` the squared error and reference remained
+live through two full-matrix absolute-error calls and both finiteness checks.
+The current projection-local peak during reconstruction comprises FP32
+regularized weights, quantized weights, residual and one diagnostic matrix,
+INT16 indices, and one FP32 value per 16×16 tile. For the stored 8192×262144
+Ergo head this is 36 GiB + 32 MiB, plus a 256 MiB transformed Hessian in
+single-use mode. These are tensor byte counts. Other live allocations and
+caller-owned retained outputs consume additional host capacity. Returning
+the raw `weight_q` on the packed-only path preserves the existing API.
+
+The reservation includes reusable host Hessian caches, optional verbose
+source copies, and the larger of the factorization and reconstruction phases.
+All floating-point reductions still use their original shape, strides,
+dtype and Torch operation. Only the boolean finiteness predicate is partitioned.
