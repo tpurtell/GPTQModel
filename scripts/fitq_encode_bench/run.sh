@@ -13,7 +13,14 @@
 # 3. runs the bench under `peerswarm resource exec --locks <host>` (--exclusive on the 3-slot Sparks);
 # 4. copies results.json / results.md (and golden.json with --write-golden) back to --out.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
+# Run from a private copy, so editing or checking out this file never changes a run in flight.
+if [ -z "${FITQ_BENCH_HERE:-}" ]; then
+  FITQ_BENCH_HERE=$(cd "$(dirname "$0")" && pwd)
+  copy=$(mktemp "${TMPDIR:-/tmp}/fitq-bench-run.XXXXXX.sh")
+  cp "$0" "$copy"
+  FITQ_BENCH_HERE=$FITQ_BENCH_HERE exec bash "$copy" "$@"
+fi
+here=$FITQ_BENCH_HERE
 tool=$(cd "$here/../.." && pwd)
 PS=${PEERSWARM:-/home/tj/Developer/cuteafd/peerswarm/target/release/peerswarm}
 PS_ROOT=${PEERSWARM_ROOT:-/home/tj/Developer/cuteafd}
@@ -46,7 +53,11 @@ short=${full:0:12}
 label=${label:-$short}
 out=${out:-$DUEL/runs/$label-$host}
 mkdir -p "$out"
-[ "$baseline" = auto ] && baseline=$DUEL/baseline/$host/results.json
+if [ "$baseline" = auto ]; then  # kakapo and cassowary are the same GB10 build: either baseline serves both
+  baseline=$DUEL/baseline/$host/results.json
+  for h in cassowary kakapo; do [ -f "$baseline" ] || baseline=$DUEL/baseline/$h/results.json; done
+  case "$host" in maxq) baseline=$DUEL/baseline/maxq/results.json ;; esac
+fi
 [ "$fixture" = auto ] && fixture=$DUEL/fixtures/real_expert_l23.safetensors
 log() { echo "[run $(date +%H:%M:%S)] $*"; }
 
@@ -60,7 +71,7 @@ if ! ssh "$host" "test -f $stage_rel/src/$short/.staged"; then
   git -C "$repo" archive --format=tar "$full" gptqmodel gptqmodel_ext | ssh "$host" "tar -x -C $stage_rel/src/$short"
   ssh "$host" "echo $full > $stage_rel/src/$short/.staged"
 fi
-bench_args=(--label "$label")
+bench_args=(--label "$label" --tool "$(git -C "$tool" rev-parse --short=12 HEAD)$(git -C "$tool" diff --quiet HEAD -- tests/bench_fitq_encode.py scripts/fitq_encode_bench || echo -dirty)")
 if [ "$baseline" != none ] && [ -f "$baseline" ]; then
   rsync -a "$baseline" "$host:$stage_rel/out/baseline-$host.json"
   bench_args+=(--baseline "\$HOME/$stage_rel/out/baseline-$host.json")

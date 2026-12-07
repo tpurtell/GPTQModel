@@ -217,6 +217,7 @@ def main():
     ap.add_argument("--src", type=Path, default=Path.cwd(), help="tree holding gptqmodel/ (default: cwd)")
     ap.add_argument("--sha", default="unknown", help="commit of --src, recorded in the results")
     ap.add_argument("--label", default=None, help="run label (default: sha)")
+    ap.add_argument("--tool", default=None, help="commit of the bench itself, recorded in the results")
     ap.add_argument("--golden", type=Path, default=Path(__file__).resolve().parent.parent
                     / "scripts/fitq_encode_bench/golden.json")
     ap.add_argument("--write-golden", action="store_true",
@@ -376,7 +377,7 @@ def main():
 
     fails = [c["id"] for c in cases if c["exact"] not in ("yes",)]
     hard = [c["id"] for c in cases if c["exact"].startswith("FAIL")]
-    result = dict(schema=SCHEMA, label=a.label or a.sha, env=env, base_sha=BASE_SHA,
+    result = dict(schema=SCHEMA, label=a.label or a.sha, tool=a.tool, env=env, base_sha=BASE_SHA,
                   golden=str(a.golden), baseline=str(a.baseline) if a.baseline else None,
                   settings=dict(kernel_warmup=a.kernel_warmup, kernel_reps=a.kernel_reps, e2e_reps=a.e2e_reps,
                                 mul1_reps=a.mul1_reps, cases=a.cases, fixture=str(a.fixture) if a.fixture else None),
