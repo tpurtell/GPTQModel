@@ -554,7 +554,7 @@ def test_quantize_exl3_dead_relu2_and_massive_spike_matches_fp64_direct_gemm_ora
         "apply_out_scales": apply_out_scales_arg,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     _, proxy_err, out_tensors = quantize_exl3(
         weight=w_cpu.to(device),
@@ -621,7 +621,7 @@ def test_quantize_exl3_dead_input_rows_and_reused_h_data_match_fp64_oracle():
             "apply_out_scales": None,
             "sigma_reg": 0.025,
             "seed": 787,
-            "mul1": True,
+            "codebook": "mul1",
         }
         _, proxy_err, out_tensors = quantize_exl3(
             weight=w.to(device),
@@ -668,7 +668,7 @@ def test_quantize_exl3_nullspace_cancellation_never_reports_ok_and_glm5_rejects(
         "apply_out_scales": False,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     _, proxy_err, _ = quantize_exl3(
         weight=w_cpu.to(device),
@@ -729,7 +729,7 @@ def test_quantize_exl3_low_effective_energy_first_projection_does_not_poison_sha
         "apply_out_scales": None,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     quantize_exl3(
         weight=w1.to(device),
@@ -753,7 +753,7 @@ def test_quantize_exl3_low_effective_energy_first_projection_does_not_poison_sha
         "apply_out_scales": None,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     _, proxy_shared, tensors_shared = quantize_exl3(
         weight=w2.to(device),
@@ -800,7 +800,7 @@ def test_quantize_exl3_low_effective_energy_first_projection_does_not_poison_sha
         "apply_out_scales": None,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     _, _, tensors_ctrl = quantize_exl3(
         weight=w2.to(device),
@@ -842,7 +842,7 @@ def test_pack_reconstruct_and_fp64_dequant_oracle_parity(bits: int, codebook: st
         "apply_out_scales": True,
         "sigma_reg": 0.025,
         "seed": 787,
-        codebook: True,
+        "codebook": codebook,
     }
     _, _, out_tensors = quantize_exl3(
         weight=w_cpu.to(device),
@@ -905,7 +905,7 @@ def test_quantize_exl3_records_quant_stream_for_L_and_matches_concurrent_runs():
         "apply_out_scales": True,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mul1": True,
+        "codebook": "mul1",
     }
     monkey_orig = torch.Tensor.record_stream
     try:
@@ -932,7 +932,7 @@ def test_quantize_exl3_records_quant_stream_for_L_and_matches_concurrent_runs():
             "apply_out_scales": True,
             "sigma_reg": 0.025,
             "seed": 787,
-            "mul1": True,
+            "codebook": "mul1",
         }
         _, _, tensors = quantize_exl3(
             weight=w.to(device),

@@ -698,7 +698,7 @@ def test_exl3_measurement_recomputes_error_instead_of_using_native_sentinels(mon
     hessian = torch.eye(4)
     config = EXL3Config(bits=3, codebook='mul1', out_scales='never')
     assert runner.exl3_error(weight, 3, hessian, torch.device('cpu'), config) == pytest.approx(.25)
-    assert seen['K'] == 3 and seen['mul1'] is True and seen['apply_out_scales'] is False
+    assert seen['K'] == 3 and seen['codebook'] == 'mul1' and seen['apply_out_scales'] is False
     assert torch.equal(hessian, torch.eye(4))
 
 

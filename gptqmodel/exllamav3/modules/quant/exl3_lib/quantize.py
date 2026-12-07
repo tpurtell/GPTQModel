@@ -17,6 +17,7 @@ from ....ext import exllamav3_ext as ext
 from ....util.hadamard import get_hadamard_dt
 from ....util.progress import ProgressBar
 from ....util.tensor import save_tensor_image
+from .codebooks import TileWorkspace, codebook_for_quant_args, codebook_for_tensors
 from .host_memory import exl3_host_reservation
 
 
@@ -30,9 +31,6 @@ EXL3_OUT_SCALE_LIVE_RATIO = 0.10
 EXL3_OUT_SCALE_MIN = 0.10
 EXL3_UNDAMPED_CANCEL_REL_TOL = 1e-4
 codebook_scale = 1.24371088
-
-codebook_mcg_mult = 0xCBAC1FED
-codebook_mul1_mult = 0x83DCD12D
 
 @lru_cache
 def tensor_core_perm(device):
@@ -189,8 +187,7 @@ def quantize_tiles(tiles, quant_args: dict):
     assert tiles.dtype == torch.float
 
     K = quant_args["K"]
-    mcg = "mcg" in quant_args
-    mul1 = "mul1" in quant_args
+    codebook = codebook_for_quant_args(quant_args)
     # ``quantize_tiles_kernel`` writes every one of the 256 entries of each
     # output tile (the final backward pass walks all 256 positions with
     # ``write = true``), so zero-filling the buffers first only costs a
@@ -198,7 +195,7 @@ def quantize_tiles(tiles, quant_args: dict):
     # a few hundred extra launches per weight matrix.
     quantized_tiles = torch.empty_like(tiles)
     quantized_idx = torch.empty_like(tiles, dtype = torch.short)
-    _quantize_tiles_with_workspace(tiles, quantized_tiles, quantized_idx, K, mcg, mul1)
+    codebook.encode_tiles(tiles, K, TileWorkspace(quantized_tiles, quantized_idx))
     if tiles.shape[0] > 0 and not torch.isfinite(quantized_tiles[:, 0]).all():
         raise RuntimeError("EXL3 quantize_tiles received non-finite (NaN/Inf) input weights.")
     return quantized_tiles, quantized_idx
@@ -307,9 +304,8 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
 
                 # Work buffers
                 K = quant_args["K"]
-                mcg = "mcg" in quant_args
-                mul1 = "mul1" in quant_args
-                _quantize_tiles_with_workspace(dev_tiles, dev_q_tiles, dev_q_idx, K, mcg, mul1)
+                codebook = codebook_for_quant_args(quant_args)
+                codebook.encode_tiles(dev_tiles, K, TileWorkspace(dev_q_tiles, dev_q_idx))
 
                 # Async copy back to pinned memory
                 pin_split_q_tiles[i].copy_(dev_q_tiles, non_blocking = True)
@@ -594,8 +590,7 @@ def ldlq(
         single_gpu = (len(devices) == 1)
         if single_gpu:
             K = quant_args["K"]
-            mcg = "mcg" in quant_args
-            mul1 = "mul1" in quant_args
+            codebook = codebook_for_quant_args(quant_args)
             quant_w_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = device)
             tiles_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = device)
 
@@ -632,7 +627,7 @@ def ldlq(
                         rows.view(2, 4, 2, tiles_n, 2, 8).permute(3, 5, 1, 4, 0, 2)
                     )
                     quant_i_dst = b_encoded[bi // 16]
-                    _quantize_tiles_with_workspace(tiles_buf, quant_w_buf, quant_i_dst, K, mcg, mul1)
+                    codebook.encode_tiles(tiles_buf, K, TileWorkspace(quant_w_buf, quant_i_dst))
                     b_weight_q[bi:bj].view(2, 4, 2, tiles_n, 2, 8).copy_(
                         quant_w_buf.view(tiles_n, 8, 4, 2, 2, 2).permute(4, 2, 5, 0, 3, 1)
                     )
@@ -1157,46 +1152,15 @@ def reconstruct_exl3_tensors(
     device: torch.device | str,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Reconstruct the exact runtime EXL3 weight represented by packed tensors."""
+    """Reconstruct the exact runtime EXL3 weight represented by packed tensors.
+
+    The codebook is the one whose marker the tensor set carries.
+    """
 
     required = {"trellis", "suh", "svh"}
     if not required.issubset(tensors):
         raise ValueError("EXL3 reconstruction is missing trellis/suh/svh tensors")
-    trellis = tensors["trellis"]
-    suh = tensors["suh"]
-    svh = tensors["svh"]
-    if (
-        trellis.ndim != 3
-        or suh.ndim != 1
-        or svh.ndim != 1
-        or suh.numel() != trellis.shape[0] * 16
-        or svh.numel() != trellis.shape[1] * 16
-        or trellis.shape[-1] % 16
-    ):
-        raise ValueError("EXL3 reconstruction received inconsistent tensor geometry")
-    K = int(trellis.shape[-1] // 16)
-    if K < 1 or K > 8:
-        raise ValueError(f"EXL3 reconstruction received invalid K={K}")
-
-    target = torch.device(device)
-    packed = trellis.to(device=target, non_blocking=True).contiguous()
-    reconstructed = torch.empty(
-        (suh.numel(), svh.numel()),
-        dtype=torch.float16,
-        device=target,
-    )
-    ext.reconstruct(
-        reconstructed,
-        packed,
-        K,
-        "mcg" in tensors,
-        "mul1" in tensors,
-    )
-    reconstructed = preapply_had_l(reconstructed, had_k)
-    reconstructed *= suh.to(device=target, dtype=torch.float16).unsqueeze(1)
-    reconstructed = preapply_had_r(reconstructed, had_n)
-    reconstructed *= svh.to(device=target, dtype=torch.float16).unsqueeze(0)
-    return reconstructed.to(dtype=dtype)
+    return codebook_for_tensors(tensors).reconstruct(tensors, device=device, dtype=dtype)
 
 
 def pack_signs(signs: torch.Tensor, quant_args: dict) -> torch.Tensor:
@@ -1261,8 +1225,7 @@ def g_scale_gss(
         single_gpu = (len(devices) == 1)
         if single_gpu:
             K = quant_args["K"]
-            mcg = "mcg" in quant_args
-            mul1 = "mul1" in quant_args
+            codebook = codebook_for_quant_args(quant_args)
             scaled_tiles = torch.empty_like(tiles)
             quant_w_buf = torch.empty_like(tiles)
             quant_i_buf = torch.empty_like(tiles, dtype = torch.short)
@@ -1270,7 +1233,7 @@ def g_scale_gss(
         def test_scale(scale: float):
             if single_gpu:
                 torch.mul(tiles, scale, out = scaled_tiles)
-                _quantize_tiles_with_workspace(scaled_tiles, quant_w_buf, quant_i_buf, K, mcg, mul1)
+                codebook.encode_tiles(scaled_tiles, K, TileWorkspace(quant_w_buf, quant_i_buf))
                 mse = ((quant_w_buf / scale - tiles) ** 2).mean()
                 if not torch.isfinite(mse):
                     raise RuntimeError("EXL3 g_scale_gss encountered non-finite (NaN/Inf) weights.")
@@ -1822,6 +1785,7 @@ def quantize_exl3(
     :param quant_args:
         dict:
          - K: bitrate
+         - codebook: registered codebook name (see ``exl3_lib/codebooks``)
          - seed: integer seed for random sign flips etc.
          - sigma_reg: regularization factor
 
@@ -1847,6 +1811,10 @@ def quantize_exl3(
           - quantized and packed tensors
     """
 
+    codebook = codebook_for_quant_args(quant_args)
+    if not codebook.supports(quant_args["K"]):
+        raise ValueError(f"EXL3 codebook `{codebook.name}` does not support K={quant_args['K']!r}")
+
     hessian = H_data.get("H")
     hessian_device = H_data.get("H_swap_device")
     if hessian_device is None:
@@ -1869,7 +1837,7 @@ def quantize_exl3(
                 h_tensor.record_stream(quant_stream)
         with torch.cuda.stream(quant_stream):
             try:
-                return _quantize_exl3_body(
+                return codebook.quantize(
                     weight,
                     H_data,
                     quant_args,
@@ -1893,7 +1861,13 @@ def _quantize_exl3_body(
     swap_to_device: torch.device | None = None,
     save_reg: str | None = None
 ):
-    """Runs the EXL3 quantization body; see :func:`quantize_exl3`."""
+    """Runs the shared EXL3 quantization body; see :func:`quantize_exl3`.
+
+    This is the default :meth:`Codebook.quantize`: the codebook supplies the
+    scale plan, the tile encoder and its packed tensors.
+    """
+
+    codebook = codebook_for_quant_args(quant_args)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with (ProgressBar(progress_text, 100) as pb):
@@ -1954,6 +1928,9 @@ def _quantize_exl3_body(
             print(f"     - input tensor rms: {rms:.6f}")
 
         # Phase 2: Regularize weights -> compute channel scales su, sv and search-space W_r
+        scale_plan = codebook.scales(weight_r, quant_args["K"])
+        if scale_plan.out_scales is not None:
+            quant_args["apply_out_scales"] = scale_plan.out_scales
         apply_out_scales, weight_r, g_scale, scale_search_mse, su, sv = regularize(
             weight_r,
             su_signs,
@@ -1962,6 +1939,7 @@ def _quantize_exl3_body(
             verbose,
             H_diag_skew,
             pb,
+            skip_g_scale = not scale_plan.global_scale_search,
             q_fallback = q_fallback
         )
 
@@ -2195,17 +2173,16 @@ def _quantize_exl3_body(
             "trellis": trellis,
         }
 
-        # Safetensors doesn't know what to do with a torch.uint32 tensor. Anyway, since the multipliers are now
-        # locked, the values in these tensors are never read, but they need to be present in the model files to
-        # indicate which codebook to use during inference, per individual tensor.
-        if quant_args.get("mcg"):
-            out_tensors.update({
-                "mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)
-            })
-        if quant_args.get("mul1"):
-            out_tensors.update({
-                "mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
-            })
+        # The marker indicates which codebook to use during inference, per individual tensor.
+        out_tensors.update(codebook.marker_tensors(quant_args["K"]))
+        out_tensors.update(codebook.extra_tensors({
+            "bits": quant_args["K"],
+            "su": su,
+            "sv": sv,
+            "apply_out_scales": apply_out_scales,
+            "g_scale": g_scale,
+            "q_fallback": q_fallback,
+        }))
 
         quant_args.update({
             "apply_out_scales": apply_out_scales,

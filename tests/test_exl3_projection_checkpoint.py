@@ -427,7 +427,7 @@ def test_packed_replay_matches_exllamav3_runtime_reconstruction() -> None:
         "apply_out_scales": None,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mcg": True,
+        "codebook": "mcg",
     }
     _, _, tensors = quantize_exl3(
         weight,

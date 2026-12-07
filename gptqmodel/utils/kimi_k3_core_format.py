@@ -14,6 +14,8 @@ import re
 import torch
 from torch import nn
 
+from ..exllamav3.modules.quant.exl3_lib.codebooks.mcg import MCG_MULTIPLIER
+from ..exllamav3.modules.quant.exl3_lib.codebooks.mul1 import MUL1_MULTIPLIER
 from .kimi_k3 import KimiK3Source
 
 
@@ -26,7 +28,7 @@ def _quantizer():
     return quantize
 
 
-_MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
+_MULTIPLIERS = {"mcg": MCG_MULTIPLIER, "mul1": MUL1_MULTIPLIER}
 
 
 def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
@@ -102,7 +104,7 @@ def quantize_core_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.02
     target = torch.device(device)
     working_hessian = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target],
-                "mcg": True, "apply_out_scales": None}
+                "codebook": "mcg", "apply_out_scales": None}
     _, _, packed = _quantizer().quantize_exl3(
         working_weight, working_hessian, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})

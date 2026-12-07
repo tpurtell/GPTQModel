@@ -1,0 +1,185 @@
+{
+  "cases": {
+    "3inst-k4": {
+      "apply_out_scales": true,
+      "g_scale": "0x1.cd86835d75680p-1",
+      "packed_sha256": "548bedf0255d8389c13bc209f24ff348a9220a74723fff622f56b0dfed1cc871",
+      "reconstruct_fp16_sha256": "386d5893053da51f9ad79078e01328a5c9eeaf81a9179a0a5571b94b30e73fcb",
+      "tensors": {
+        "suh": {
+          "dtype": "torch.float16",
+          "sha256": "6c70f8a61886827ef2a3323d464b768bf0f38fcb5b9679c4b046dc47d67a119b",
+          "shape": [
+            256
+          ]
+        },
+        "svh": {
+          "dtype": "torch.float16",
+          "sha256": "9e4067f3290eabfccfcdfb0df362861c085c8a371ff5e21ae1c641348eb0345a",
+          "shape": [
+            128
+          ]
+        },
+        "trellis": {
+          "dtype": "torch.int16",
+          "sha256": "da3cc7f55a91fe171c82ebef5cb0d61cbe2819283706c5b7ddf9d878da27f0b9",
+          "shape": [
+            16,
+            8,
+            64
+          ]
+        }
+      },
+      "weight_q_sha256": "eb4ba2672a457e66f10f64b74bf27015406233bba5f2728f6dc8c3e74c9b20a1"
+    },
+    "mcg-k4": {
+      "apply_out_scales": true,
+      "g_scale": "0x1.d33fedb387be4p-1",
+      "packed_sha256": "7b119d50d8420cd9e65771bb3d7ff7cdf974a4f0ba0265ea4e2b1b1898eee4a2",
+      "reconstruct_fp16_sha256": "ceeae3dd8abc81c96e7011b2525420f892205c7316f4797161fc8ddd487be373",
+      "tensors": {
+        "mcg": {
+          "dtype": "torch.int32",
+          "sha256": "ade4fb124dda0f3537386cdd4a3cdcea3a223d386e506a4be89394bb33ee13fe",
+          "shape": []
+        },
+        "suh": {
+          "dtype": "torch.float16",
+          "sha256": "52d2845fdfbc3544533ca681a3804f40afcd6f2a03b409ac9dc71f368484c3ab",
+          "shape": [
+            256
+          ]
+        },
+        "svh": {
+          "dtype": "torch.float16",
+          "sha256": "450931f71b1e42255b7b1ea6c3b75de702abd6fe9d742331e5655e52dd452c85",
+          "shape": [
+            128
+          ]
+        },
+        "trellis": {
+          "dtype": "torch.int16",
+          "sha256": "2d263e89f0ff1e8da4f3d6516da6106682dfb33fea7d8f523304770f5233d191",
+          "shape": [
+            16,
+            8,
+            64
+          ]
+        }
+      },
+      "weight_q_sha256": "58d782ce3d6b27c5aa33899764da42f0eea4e1e48bd69c63774b1204451ebd27"
+    },
+    "mcg-k6": {
+      "apply_out_scales": true,
+      "g_scale": "0x1.ac03d275e955fp-1",
+      "packed_sha256": "e126fc5b04d29f459a29265340d633426d48e441ff376399f337384d86ffe92a",
+      "reconstruct_fp16_sha256": "ea6efb75dc860871b033538dbc261913337889681a300bb153af49a7a882a3f3",
+      "tensors": {
+        "mcg": {
+          "dtype": "torch.int32",
+          "sha256": "ade4fb124dda0f3537386cdd4a3cdcea3a223d386e506a4be89394bb33ee13fe",
+          "shape": []
+        },
+        "suh": {
+          "dtype": "torch.float16",
+          "sha256": "be5057e78bbceafec5ca00f6ce448dbf2f697fffabd21e0f4298f9b55aff2f91",
+          "shape": [
+            256
+          ]
+        },
+        "svh": {
+          "dtype": "torch.float16",
+          "sha256": "eaa61a600180e371844b8549519eff69a8d00e8c1c828b8e95439e4822d9fb56",
+          "shape": [
+            128
+          ]
+        },
+        "trellis": {
+          "dtype": "torch.int16",
+          "sha256": "0e9a92f971137cc0b04a3710d82cbb146ad606e71629be3443e0a2c24cdbc06d",
+          "shape": [
+            16,
+            8,
+            96
+          ]
+        }
+      },
+      "weight_q_sha256": "ea3ad2b1a889f69e17d761c4de2b77e5636f9692ae9fbf7cf7a7e261d77f485a"
+    },
+    "mul1-k4": {
+      "apply_out_scales": true,
+      "g_scale": "0x1.81eb020d41c27p-1",
+      "packed_sha256": "f3096ac332a5b5519389d97eac10866a8f58895f4928e38da48828f4c29c6971",
+      "reconstruct_fp16_sha256": "3be765a6a157f5d29a1dccd5d3d1614874e12a8d4d263f324e431fe5756c967e",
+      "tensors": {
+        "mul1": {
+          "dtype": "torch.int32",
+          "sha256": "20feb8ff6dbb9b28746f70893914cd343f8a92629ad812923fb29772030dd082",
+          "shape": []
+        },
+        "suh": {
+          "dtype": "torch.float16",
+          "sha256": "a573f74c02d579955420b8aa2e6e7fd109114428ee3c01321fbeded4776ce9cc",
+          "shape": [
+            256
+          ]
+        },
+        "svh": {
+          "dtype": "torch.float16",
+          "sha256": "836f50a8bbbddaad8321a46b364d47f24c3d78b4ad7500bdb37f7521595e2d5d",
+          "shape": [
+            128
+          ]
+        },
+        "trellis": {
+          "dtype": "torch.int16",
+          "sha256": "4f6f9fbb765d33f5233117a1e21df2099077d7b4dae31ff2f42b09ec00f2e174",
+          "shape": [
+            16,
+            8,
+            64
+          ]
+        }
+      },
+      "weight_q_sha256": "8a2d8d791282ccd41ada359db1ffe8197c640e5d739845783c13cac599e1b9ac"
+    },
+    "mul1-k6": {
+      "apply_out_scales": true,
+      "g_scale": "0x1.4e8f1a1ec6f07p-1",
+      "packed_sha256": "dcdc86bfef934f6df46499fca381e23242d9db2cd65c9b0ba6d75e072f636cd5",
+      "reconstruct_fp16_sha256": "549e0fe1710749906b7a8552ff1637b31cfe903a76001b683f5979d96deb4aab",
+      "tensors": {
+        "mul1": {
+          "dtype": "torch.int32",
+          "sha256": "20feb8ff6dbb9b28746f70893914cd343f8a92629ad812923fb29772030dd082",
+          "shape": []
+        },
+        "suh": {
+          "dtype": "torch.float16",
+          "sha256": "bbb71847bf20ea22a61b3379bb7af8233076071574f06837521342086804f8d1",
+          "shape": [
+            256
+          ]
+        },
+        "svh": {
+          "dtype": "torch.float16",
+          "sha256": "32857a9219084873513fc06ddb7f3a120c6576c4964c358311924bf2dd68c752",
+          "shape": [
+            128
+          ]
+        },
+        "trellis": {
+          "dtype": "torch.int16",
+          "sha256": "d7a45fbe9e3612d003cf1733f9d4afbc6b74b424af67fed87358c97dacaff9c2",
+          "shape": [
+            16,
+            8,
+            96
+          ]
+        }
+      },
+      "weight_q_sha256": "fe602d0064c034b853fb2c54ce3ea9c938a4e717ded39a698c33eb8862eff489"
+    }
+  },
+  "host_class": "sm121"
+}

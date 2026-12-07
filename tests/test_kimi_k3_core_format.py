@@ -78,7 +78,7 @@ def mock_core_encoder(monkeypatch, quantizer_owner):
     def quantize(weight, raw, args, *, return_weight_q):
         assert not return_weight_q
         assert args == {"K": args["K"], "seed": 787, "sigma_reg": .025,
-                       "devices": [torch.device("cpu")], "mcg": True, "apply_out_scales": None}
+                       "devices": [torch.device("cpu")], "codebook": "mcg", "apply_out_scales": None}
         calls.append((args.copy(), weight.clone(), raw["H"].clone()))
         args["error_metrics"] = valid_metrics(raw["count"])
         outputs = weight.shape[1]

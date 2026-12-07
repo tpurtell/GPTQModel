@@ -109,7 +109,7 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     working[:, :outputs].copy_(weight.T)
     target = torch.device(device)
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False}
-    args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "mcg": True, "apply_out_scales": None}
+    args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "codebook": "mcg", "apply_out_scales": None}
     _, _, packed = base._quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})
     required = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok",

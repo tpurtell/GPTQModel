@@ -41,7 +41,7 @@ def test_quantize_entry_refuses_insufficient_host_memory_before_stream_setup(mon
     # Shape-only matrix: denial must occur before any attempted allocation or CUDA work.
     weight = torch.empty(8192, 262144, device="meta")
     with pytest.raises(MemoryError, match=f"requires {required} bytes"):
-        quantize.quantize_exl3(weight, {"single_use": True}, {"devices": ["cuda:0"]}, False)
+        quantize.quantize_exl3(weight, {"single_use": True}, {"devices": ["cuda:0"], "K": 4, "codebook": "mcg"}, False)
 
 
 def test_explicit_null_swap_keeps_cpu_hessian_admission_below_offload_threshold(monkeypatch):
@@ -54,7 +54,7 @@ def test_explicit_null_swap_keeps_cpu_hessian_admission_below_offload_threshold(
     cpu = quantize.tensor_core_perm("cpu")
     with pytest.raises(MemoryError, match=f"requires {required} bytes"):
         quantize.quantize_exl3(weight, {"H": cpu, "H_swap_device": None, "single_use": True},
-                               {"devices": ["cuda:0"]}, False)
+                               {"devices": ["cuda:0"], "K": 4, "codebook": "mcg"}, False)
 
 
 @pytest.mark.parametrize("transpose", [False, True])
@@ -138,7 +138,7 @@ def test_packed_only_quantizer_releases_dense_output_before_diagnostics(monkeypa
         return metrics(*args)
     monkeypatch.setattr(quantize, "reconstruction_error_metrics", observed)
     result, _, packed = quantize._quantize_exl3_body(
-        weight, {"finalized": True, "count": 1}, {"devices": ["cpu"], "seed": 787}, False,
+        weight, {"finalized": True, "count": 1}, {"devices": ["cpu"], "seed": 787, "K": 4, "codebook": "3inst"}, False,
     )
     assert result is None
     assert torch.equal(packed["trellis"], weight.short())

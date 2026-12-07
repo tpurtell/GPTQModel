@@ -122,7 +122,7 @@ def direct_quantizer_baseline(weight, raw):
     output_pad = math.ceil(outputs / 128) * 128 - outputs
     padded = F.pad(weight.float(),(0,0,0,output_pad)).T.contiguous()
     args = {'K': 6,'seed': 787,'sigma_reg': .025,'devices': [torch.device('cuda:0')],
-                'mcg': True,'apply_out_scales': None}
+                'codebook': 'mcg','apply_out_scales': None}
     h = {'H': raw['H'].clone(),'count': raw['count'],'finalized': False}
     _,_,packed = quantize_exl3(padded,h,args,return_weight_q=False)
     return {key:value.detach().cpu() for key,value in packed.items()}

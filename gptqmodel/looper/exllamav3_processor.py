@@ -21,6 +21,7 @@ import transformers
 from torch.nn import Module
 from torch.nn.modules.conv import _ConvNd
 
+from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_tensor_suffixes
 from ..exllamav3.modules.quant.exl3_lib.quantize import (
     EXL3_HESSIAN_NUMERICAL_CONTRACT,
     EXL3_HESSIAN_SYMMETRY_CONTRACT,
@@ -2315,12 +2316,8 @@ class EXL3Processor(LoopProcessor):
             "apply_out_scales": _OUT_SCALES_TO_ARG.get(module_qcfg.out_scales, None),
             "sigma_reg": _EXL3_SIGMA_REG,
             "seed": 787,
+            "codebook": module_qcfg.codebook,
         }
-
-        if module_qcfg.codebook == "mcg":
-            quant_args["mcg"] = True
-        elif module_qcfg.codebook == "mul1":
-            quant_args["mul1"] = True
 
         return quant_args
 
@@ -2417,7 +2414,7 @@ class EXL3Processor(LoopProcessor):
             )
 
         module.stream_sync()
-        packed_names = ("trellis", "suh", "svh", "su", "sv", "mcg", "mul1")
+        packed_names = ("trellis", "suh", "svh", "su", "sv", *codebook_tensor_suffixes())
         packed = {
             name: module.state[name]
             for name in packed_names
@@ -3302,8 +3299,7 @@ class EXL3Processor(LoopProcessor):
                 "su",
                 "sv",
                 "bias",
-                "mcg",
-                "mul1",
+                *codebook_tensor_suffixes(),
             ):
                 tensor = module.state.pop(tensor_name, None)
                 if tensor is not None:

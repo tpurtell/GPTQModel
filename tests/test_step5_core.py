@@ -184,7 +184,7 @@ def test_all_core_bits_use_calibrated_contract_without_mutating_raw_hessian(monk
     class Quantizer:
         def quantize_exl3(self,weight,raw,args,return_weight_q):
             assert raw["H"].data_ptr()!=original.data_ptr()
-            assert args["K"]==bits and args["mcg"] is True and return_weight_q is False
+            assert args["K"]==bits and args["codebook"] == "mcg" and return_weight_q is False
             raw["H"].zero_()
             args["error_metrics"]={
                 "quantizer_path":"hessian_ldlq","hessian_metric_status":"ok",

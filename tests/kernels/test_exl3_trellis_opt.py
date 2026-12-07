@@ -299,10 +299,7 @@ def test_quantize_tiles_extreme_outliers_packed_and_tail_biting_consistent(K: in
     src[7, 42] = 1.0e6         # beyond FP16 max (65504) input magnitude
 
     q_args = {"K": K}
-    if codebook == "mcg":
-        q_args["mcg"] = True
-    elif codebook == "mul1":
-        q_args["mul1"] = True
+    q_args["codebook"] = codebook
 
     out, idx = exl3_q.quantize_tiles(src, q_args)
     torch.cuda.synchronize()
@@ -338,7 +335,7 @@ def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: fl
     bad_src[1, 17] = bad_val
 
     with pytest.raises(RuntimeError, match="non-finite"):
-        exl3_q.quantize_tiles(bad_src, {"K": K, "mul1": True})
+        exl3_q.quantize_tiles(bad_src, {"K": K, "codebook": "mul1"})
 
     # Direct async C++ op boundary must fail closed by poisoning every non-finite
     # (and unresolved saturated) tile with all-qNaN weights and zeroed indices
@@ -359,7 +356,7 @@ def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: fl
     assert (idx[2] == 0).all(), f"Expected zeroed indices on saturated tile in bad batch K={K}"
 
     # Subsequent valid launch in the same process must succeed cleanly.
-    ok_out, ok_idx = exl3_q.quantize_tiles(src, {"K": K, "mul1": True})
+    ok_out, ok_idx = exl3_q.quantize_tiles(src, {"K": K, "codebook": "mul1"})
     torch.cuda.synchronize()
     _assert_tail_biting_and_packed_consistency(ok_out, ok_idx, K, "mul1")
 
@@ -371,7 +368,7 @@ def test_ldlq_nonfinite_weight_fails_closed():
     W = torch.randn((k, n), device="cuda", dtype=torch.float32) * 0.5
     W[3, 7] = float("nan")
     L = torch.zeros((k, k), device="cuda", dtype=torch.float32)
-    quant_args = {"K": 4, "mul1": True, "devices": [torch.device("cuda:0")], "buf_size_k": 128}
+    quant_args = {"K": 4, "codebook": "mul1", "devices": [torch.device("cuda:0")], "buf_size_k": 128}
     with pytest.raises(RuntimeError, match="non-finite"):
         exl3_q.ldlq(W, L, quant_args)
 
@@ -415,10 +412,7 @@ def worker(idx):
     torch.cuda.set_device(0)
     K, cb = configs[idx]
     q_args = {"K": K}
-    if cb == "mcg":
-        q_args["mcg"] = True
-    elif cb == "mul1":
-        q_args["mul1"] = True
+    q_args["codebook"] = cb
     stream = torch.cuda.Stream(device=0)
     barrier.wait()
     with torch.cuda.stream(stream):
@@ -436,10 +430,7 @@ with ThreadPoolExecutor(max_workers=len(configs)) as pool:
 # Compare against sequential single-threaded reference.
 for idx, (K, cb) in enumerate(configs):
     q_args = {"K": K}
-    if cb == "mcg":
-        q_args["mcg"] = True
-    elif cb == "mul1":
-        q_args["mul1"] = True
+    q_args["codebook"] = cb
     ref_out, ref_idx = exl3_q.quantize_tiles(inputs[idx], q_args)
     torch.cuda.synchronize()
     assert torch.equal(results[idx][0], ref_out.cpu()), f"ref out mismatch thread={idx} K={K} cb={cb}"
@@ -477,10 +468,7 @@ assert prewarm_exllamav3_extension()
 
 def make_q_args(K, cb):
     q = {"K": K}
-    if cb == "mcg":
-        q["mcg"] = True
-    elif cb == "mul1":
-        q["mul1"] = True
+    q["codebook"] = cb
     return q
 
 def check_packed_tail_biting(out_gpu, idx_gpu, K, cb):
@@ -701,7 +689,7 @@ def test_optimized_ldlq_matches_reference_prod_cache():
     L, _ = exl3_q.block_ldl(H, 16, verbose=False)
     L.diagonal().zero_()
 
-    quant_args = {"K": 4, "mul1": True, "devices": [torch.device("cuda:0")], "buf_size_k": 128}
+    quant_args = {"K": 4, "codebook": "mul1", "devices": [torch.device("cuda:0")], "buf_size_k": 128}
     wq_opt, enc_opt = exl3_q.ldlq(W.clone(), L.clone(), quant_args)
 
     # Independent reference LDLQ using full prod_cache and unshared buffers
@@ -1020,7 +1008,7 @@ K = 4
 edges = 65536 >> K
 row_bytes = exl3_q._edge_row_bytes(K)
 src = torch.randn((4, 256), generator=torch.Generator().manual_seed(30501), dtype=torch.float32).cuda()
-ref_out, ref_idx = exl3_q.quantize_tiles(src, {"K": K, "mul1": True})
+ref_out, ref_idx = exl3_q.quantize_tiles(src, {"K": K, "codebook": "mul1"})
 torch.cuda.synchronize()
 
 # Preallocate Sub-test 1 tensors on stream S2 (with a cached small-pool block on S2)

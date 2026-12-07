@@ -157,7 +157,7 @@ def test_exllamav3_fallback_reports_unweighted_mse_without_fake_hessian_error():
         "apply_out_scales": True,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mcg": True,
+        "codebook": "mcg",
     }
 
     _, proxy_error, _ = quantize_exl3(
@@ -204,7 +204,7 @@ def test_exllamav3_projection_seed_does_not_mutate_global_cuda_rng():
         "apply_out_scales": True,
         "sigma_reg": 0.025,
         "seed": 787,
-        "mcg": True,
+        "codebook": "mcg",
     }
 
     quantize_exl3(
@@ -242,10 +242,7 @@ def _build_kernels(
         "sigma_reg": 0.025,
         "seed": 787,
     }
-    if codebook == "mcg":
-        quant_args["mcg"] = True
-    elif codebook == "mul1":
-        quant_args["mul1"] = True
+    quant_args["codebook"] = codebook
 
     weight_q, _, out_tensors = quantize_exl3(
         weight=weight,
@@ -323,6 +320,7 @@ def _quantize_single_tensor(*, single_use: bool):
         "apply_out_scales": True,
         "sigma_reg": 0.025,
         "seed": 787,
+        "codebook": "3inst",
     }
     h_data: dict[str, object] = {"H": hessian, "count": in_features, "finalized": False}
     if single_use:

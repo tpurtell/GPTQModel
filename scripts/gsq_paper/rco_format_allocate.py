@@ -243,9 +243,8 @@ def exl3_error(weight, bits, hessian, device, config=None):
         "apply_out_scales": _OUT_SCALES_TO_ARG.get(config.out_scales, None),
         "sigma_reg": _EXL3_SIGMA_REG,
         "seed": 787,
+        "codebook": config.codebook,
     }
-    if config.codebook in {"mcg", "mul1"}:
-        quant_args[config.codebook] = True
     restored, _, _ = quantize_exl3(
         weight.to(device).t().contiguous().clone(), h_data, quant_args, True
     )

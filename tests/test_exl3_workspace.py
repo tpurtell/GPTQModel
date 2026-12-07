@@ -95,7 +95,7 @@ def test_concurrent_streams_do_not_overwrite_tile_workspace(device):
         pytest.skip(f"requires {device}")
     generator = torch.Generator().manual_seed(152)
     tiles = [torch.randn((16, 256), generator=generator).to(device) for _ in range(4)]
-    config = {"K": 4, "mcg": True}
+    config = {"K": 4, "codebook": "mcg"}
     expected = [
         tuple(value.cpu() for value in implementation.quantize_tiles(tile, config))
         for tile in tiles

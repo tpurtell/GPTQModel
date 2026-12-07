@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import torch
 import torch.nn as nn
 
+from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_tensor_suffixes
 from ..models._const import DEVICE, normalize_device
 
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
     from ..exllamav3.modules.quant.exl3 import LinearEXL3
 
 
-_EXL3_BUFFER_NAMES = ("trellis", "suh", "svh", "su", "sv", "bias", "mcg", "mul1")
+_EXL3_BUFFER_NAMES = ("trellis", "suh", "svh", "su", "sv", "bias", *codebook_tensor_suffixes())
 
 
 def _torch_dtype(value: Any) -> torch.dtype:

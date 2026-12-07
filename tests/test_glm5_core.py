@@ -35,7 +35,7 @@ def test_quantizer_owns_raw_inputs_and_preserves_standard_padded_storage(monkeyp
     raw={"H": torch.eye(128),"count": 1024,"finalized": False,"identity_rows": 7}
     called=[]
     def quantize(weight,h,args,*,return_weight_q):
-        assert args=={"K": bits,"seed": 787,"sigma_reg": .025,"devices": [torch.device("cpu")],"mcg": True,"apply_out_scales": None}
+        assert args=={"K": bits,"seed": 787,"sigma_reg": .025,"devices": [torch.device("cpu")],"codebook": "mcg","apply_out_scales": None}
         assert not return_weight_q and weight.shape==(128,640)
         torch.testing.assert_close(weight[:,:576],original.T.float(),rtol=0,atol=0)
         assert torch.count_nonzero(weight[:,576:])==0
@@ -62,7 +62,7 @@ def test_mul1_encode_checks_the_requested_marker(monkeypatch):
     data["mul1"] = torch.tensor(0x83DCD12D, dtype=torch.uint32).view(torch.int32)
 
     def quantize(weight, h, args, **kwargs):
-        assert args["mul1"] and "mcg" not in args
+        assert args["codebook"] == "mul1"
         args["error_metrics"] = metrics(h["count"])
         return None, 0., data
 

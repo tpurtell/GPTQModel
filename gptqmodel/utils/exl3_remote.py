@@ -512,7 +512,7 @@ def execute_remote_projection(
         "apply_out_scales": contract["apply_out_scales"],
         "sigma_reg": float(contract["sigma_reg"]),
         "seed": contract["seed"],
-        contract["codebook"]: True,
+        "codebook": contract["codebook"],
     }
     started = time.perf_counter()
     device_hessian = hessian.to(device=target)

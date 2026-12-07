@@ -6031,8 +6031,14 @@ class EXL3Config(PreProcessorConfig):
             self.out_scales = out_scale_aliases[normalized_out_scales]
 
         self.codebook = str(self.codebook).strip().lower()
-        if self.codebook not in {"mcg", "mul1", "3inst"}:
-            raise ValueError("EXL3Config: `codebook` must be one of `mcg`, `mul1`, or `3inst`.")
+        from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_names
+
+        if self.codebook not in codebook_names():
+            raise ValueError(
+                "EXL3Config: `codebook` must be one of "
+                + ", ".join(f"`{name}`" for name in codebook_names())
+                + "."
+            )
 
         if self.tensor_storage is not None and not isinstance(self.tensor_storage, dict):
             raise ValueError("EXL3Config: `tensor_storage` must be a dictionary when provided.")
