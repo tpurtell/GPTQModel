@@ -111,6 +111,14 @@ __device__ __forceinline__ uint32_t coarse_word_t(uint32_t A, uint32_t B) {
   return c;
 }
 
+// c3 = byte 3 of coarse_word_t<IS_Q2>(A, B) (no byte of the coarse word carries into the next).
+template <bool IS_Q2>
+__device__ __forceinline__ uint32_t coarse_byte3_t(uint32_t A, uint32_t B) {
+  uint32_t c = ((A >> 24) & 0x0Fu) + (A >> 28);
+  if constexpr (!IS_Q2) c += (B >> 24) & 0x0Fu;
+  return c;
+}
+
 __device__ __forceinline__ uint32_t coarse_word(uint32_t A, uint32_t B, int is_q2) {
   uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
   if (!is_q2) c += B & 0x0F0F0F0Fu;
@@ -1358,6 +1366,57 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       if (use_l46 && tid < NBIN) F->hist[tid] = 0;
       __syncthreads();
 
+      auto store_hit = [&](int idx, float cst, uint32_t u) __attribute__((always_inline)) {
+        const uint32_t uc = __float_as_uint(cst);
+        const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u;
+        if (idx < BUF) buf[idx] = key;
+        else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
+        if (use_l46) {
+          const uint32_t d = (uc > u_base_step) ? (uc - u_base_step) : 0u;
+          atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
+        }
+      };
+
+      // L46: once the hits reach the trigger count, the first histogram bin edge that holds K hits bounds the
+      // K-th smallest cost from above, so T_work can shrink to it.
+      auto l46_tighten = [&](int base_idx, int ptot, float& T_work_ref) __attribute__((always_inline)) {
+        int do_ret = 0;
+        if (lane == 0) {
+          const int trig = atomicAdd(&F->sci[12], 0);
+          if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
+        }
+        if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+          int acc = 0, eb = NBIN - 1;
+          for (int b0 = 0; b0 < NBIN; b0 += 32) {
+            int inc = atomicAdd(&F->hist[b0 + lane], 0);
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+              const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+              if (lane >= off) inc += y;
+            }
+            const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+            if (hb) {
+              eb = b0 + __ffs(hb) - 1;
+              break;
+            }
+            acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+          }
+          if (lane == 0) {
+            if (eb < NBIN - 1) {
+              const uint32_t u_new = u_base_step + ((uint32_t)(eb + 1) << sh_l46);
+              if (u_new > u_base_step && u_new < u_T0) {
+                atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
+              }
+            }
+            atomicAdd(&F->sci[12], max(128, K >> 2));
+            atomicExch(&F->sci[13], 0);
+          }
+          uint32_t uw = 0;
+          if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
+          T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+        }
+      };
+
       auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
                              bool hit_b, float cst_b, uint32_t u_b,
                              float& T_work_ref) __attribute__((always_inline)) {
@@ -1365,73 +1424,114 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
         if (!(ma | mb)) return;
         const int pa = __popc(ma);
-        const int pb = __popc(mb);
-        const int ptot = pa + pb;
+        const int ptot = pa + __popc(mb);
         int base_idx = 0;
         if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
         base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
-        if (hit_a) {
-          const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
-          const uint32_t uc = __float_as_uint(cst_a);
-          const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_a;
-          if (idx < BUF) buf[idx] = key;
-          else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
-          if (use_l46) {
-            const uint32_t d = (uc > u_base_step) ? (uc - u_base_step) : 0u;
-            atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
-          }
-        }
-        if (hit_b) {
-          const int idx = base_idx + pa + __popc(mb & ((1u << lane) - 1u));
-          const uint32_t uc = __float_as_uint(cst_b);
-          const unsigned long long key = ((unsigned long long)uc << 32) | (unsigned long long)u_b;
-          if (idx < BUF) buf[idx] = key;
-          else if (have_spill && idx < BUF + SPN) my_spill[idx - BUF] = key;
-          if (use_l46) {
-            const uint32_t d = (uc > u_base_step) ? (uc - u_base_step) : 0u;
-            atomicAdd(&F->hist[min(NBIN - 1, (int)(d >> sh_l46))], 1);
-          }
-        }
-        if (use_l46) {
-          int do_ret = 0;
-          if (lane == 0) {
-            const int trig = atomicAdd(&F->sci[12], 0);
-            if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
-          }
-          if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
-            int acc = 0, eb = NBIN - 1;
-            for (int b0 = 0; b0 < NBIN; b0 += 32) {
-              int inc = atomicAdd(&F->hist[b0 + lane], 0);
-              #pragma unroll
-              for (int off = 1; off < 32; off <<= 1) {
-                const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
-                if (lane >= off) inc += y;
-              }
-              const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
-              if (hb) {
-                eb = b0 + __ffs(hb) - 1;
-                break;
-              }
-              acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
-            }
-            if (lane == 0) {
-              if (eb < NBIN - 1) {
-                const uint32_t u_new = u_base_step + ((uint32_t)(eb + 1) << sh_l46);
-                if (u_new > u_base_step && u_new < u_T0) {
-                  atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
-                }
-              }
-              atomicAdd(&F->sci[12], max(128, K >> 2));
-              atomicExch(&F->sci[13], 0);
-            }
-            uint32_t uw = 0;
-            if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-            T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
-          }
-        }
+        const unsigned lt = (1u << lane) - 1u;
+        if (hit_a) store_hit(base_idx + __popc(ma & lt), cst_a, u_a);
+        if (hit_b) store_hit(base_idx + pa + __popc(mb & lt), cst_b, u_b);
+        if (use_l46) l46_tighten(base_idx, ptot, T_work_ref);
       };
 
-      while (true) {
+      // Lane-major collection (KSC = 8, no end filter): a work item is 32 consecutive beam ranks (one per lane)
+      // x 64 symbols in ascending-e0 order. Uniform symbol data is read by broadcast, every lane carries its own
+      // beam entry in registers, and 4 symbols per iteration give 4 independent cost chains. Pruning stays
+      // conservative (M + e0lb >= T_work implies cost >= T_work), and a hit is decided by the exact cost alone.
+      bool lane_major = false;
+      if constexpr (!REF && KSC == 8) {
+        lane_major = no_end_filter && (Kcur >= 64);
+      }
+      if constexpr (!REF && KSC == 8) {
+        if (lane_major) {
+          const int n_items = ((Kcur + 31) >> 5) << 2;
+          while (true) {
+            int w = 0;
+            uint32_t u_tw = u_T0;
+            if (lane == 0) {
+              w = atomicAdd(&F->sci[3], 1);
+              if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
+            }
+            w = __shfl_sync(0xFFFFFFFFu, w, 0);
+            if (w >= n_items) break;
+            float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+            const int g0 = (w >> 2) << 5;
+            const int i_lo = (w & 3) << 6;
+            if (bM[g0] + F->e0lb[i_lo] >= T_work) {
+              if (i_lo == 0) break;
+              continue;
+            }
+            const int j = g0 + lane;
+            const int s = (j < Kcur) ? (int)j_slot[j] : -1;
+            bool act = (s >= 0);
+            float M = QINF;
+            uint32_t sA = 0u, sB = 0u, bk8 = 0u;
+            int m0 = 0, m1 = 0;
+            if (act) {
+              M = bM[j];
+              m0 = (int)sst[s];
+              m1 = (int)sst[s + 1];
+              sA = slotA[m0];
+              if constexpr (!IS_Q2) sB = slotB[m0];
+              bk8 = (uint32_t)sbk[s] << 8;
+            }
+            // Members of one slot share the low 24 bits of x, so bytes 0..2 of x * K0 / x * K1 (the coarse values
+            // c0..c2) are the leader's: only c3 differs per member, and cost_m = M_m + (((e0 + e1) + e2) + e3_m)
+            // is the same fp32 sum as step_err_tail3.
+            for (int i = i_lo; i < i_lo + 64; i += 4) {
+              const float4 lb4 = *reinterpret_cast<const float4*>(&F->e0lb[i]);
+              act = act && (M + lb4.x < T_work);
+              if (!__any_sync(0xFFFFFFFFu, act)) break;
+              const uint4 k01 = *reinterpret_cast<const uint4*>(&F->symK[i]);
+              const uint4 k23 = *reinterpret_cast<const uint4*>(&F->symK[i + 2]);
+              const float4 e04 = *reinterpret_cast<const float4*>(&F->e0s[i]);
+              float c0 = QINF, c1 = QINF, c2 = QINF, c3 = QINF;
+              if (act) {
+                const uint32_t w0 = coarse_word_t<IS_Q2>(sA + k01.x, IS_Q2 ? 0u : (sB + k01.y));
+                const uint32_t w1 = coarse_word_t<IS_Q2>(sA + k01.z, IS_Q2 ? 0u : (sB + k01.w));
+                const uint32_t w2 = coarse_word_t<IS_Q2>(sA + k23.x, IS_Q2 ? 0u : (sB + k23.y));
+                const uint32_t w3 = coarse_word_t<IS_Q2>(sA + k23.z, IS_Q2 ? 0u : (sB + k23.w));
+                const float p0 = (e04.x + F->tab_err[64u + ((w0 >> 8) & 0xFFu)]) + F->tab_err[128u + ((w0 >> 16) & 0xFFu)];
+                const float p1 = (e04.y + F->tab_err[64u + ((w1 >> 8) & 0xFFu)]) + F->tab_err[128u + ((w1 >> 16) & 0xFFu)];
+                const float p2 = (e04.z + F->tab_err[64u + ((w2 >> 8) & 0xFFu)]) + F->tab_err[128u + ((w2 >> 16) & 0xFFu)];
+                const float p3 = (e04.w + F->tab_err[64u + ((w3 >> 8) & 0xFFu)]) + F->tab_err[128u + ((w3 >> 16) & 0xFFu)];
+                c0 = M + (p0 + F->tab_err[192u + (w0 >> 24)]);
+                c1 = M + (p1 + F->tab_err[192u + (w1 >> 24)]);
+                c2 = M + (p2 + F->tab_err[192u + (w2 >> 24)]);
+                c3 = M + (p3 + F->tab_err[192u + (w3 >> 24)]);
+                for (int m = m0 + 1; m < m1; m++) {
+                  const float Mm = bM[mem[m]];
+                  if (Mm + lb4.x >= T_work) break;
+                  const uint32_t a = slotA[m];
+                  const uint32_t bb = IS_Q2 ? 0u : slotB[m];
+                  c0 = fminf(c0, Mm + (p0 + F->tab_err[192u + coarse_byte3_t<IS_Q2>(a + k01.x, IS_Q2 ? 0u : (bb + k01.y))]));
+                  c1 = fminf(c1, Mm + (p1 + F->tab_err[192u + coarse_byte3_t<IS_Q2>(a + k01.z, IS_Q2 ? 0u : (bb + k01.w))]));
+                  c2 = fminf(c2, Mm + (p2 + F->tab_err[192u + coarse_byte3_t<IS_Q2>(a + k23.x, IS_Q2 ? 0u : (bb + k23.y))]));
+                  c3 = fminf(c3, Mm + (p3 + F->tab_err[192u + coarse_byte3_t<IS_Q2>(a + k23.z, IS_Q2 ? 0u : (bb + k23.w))]));
+                }
+              }
+              const bool h0 = c0 < T_work, h1 = c1 < T_work, h2 = c2 < T_work, h3 = c3 < T_work;
+              if (__any_sync(0xFFFFFFFFu, h0 || h1 || h2 || h3)) {
+                const uint2 r4 = *reinterpret_cast<const uint2*>(&F->ro[i]);
+                const unsigned q0 = __ballot_sync(0xFFFFFFFFu, h0), q1 = __ballot_sync(0xFFFFFFFFu, h1);
+                const unsigned q2 = __ballot_sync(0xFFFFFFFFu, h2), q3 = __ballot_sync(0xFFFFFFFFu, h3);
+                const int p0 = __popc(q0), p01 = p0 + __popc(q1), p012 = p01 + __popc(q2);
+                const int ptot = p012 + __popc(q3);
+                int base_idx = 0;
+                if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
+                base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+                const unsigned lt = (1u << lane) - 1u;
+                if (h0) store_hit(base_idx + __popc(q0 & lt), c0, bk8 | (r4.x & 0xFFFFu));
+                if (h1) store_hit(base_idx + p0 + __popc(q1 & lt), c1, bk8 | (r4.x >> 16));
+                if (h2) store_hit(base_idx + p01 + __popc(q2 & lt), c2, bk8 | (r4.y & 0xFFFFu));
+                if (h3) store_hit(base_idx + p012 + __popc(q3 & lt), c3, bk8 | (r4.y >> 16));
+                if (use_l46) l46_tighten(base_idx, ptot, T_work);
+              }
+            }
+          }
+        }
+      }
+      while (!lane_major) {
         int j0 = 0;
         uint32_t u_tw = u_T0;
         if (lane == 0) {
