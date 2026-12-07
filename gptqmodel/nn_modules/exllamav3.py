@@ -213,12 +213,30 @@ class ExllamaV3Linear(nn.Module):
             if tensor is not None and tensor.is_floating_point() and tensor.dtype != torch.half:
                 setattr(self, buffer_name, tensor.half())
 
+    def _validate_fitq(self) -> Optional[int]:
+        """K of a valid MC-FITQ buffer set, None when the module stores no FITQ tensor.
+
+        Either `fitq` or `fitq_srow` selects FITQ, so a set that lost its marker is refused by the central
+        validator instead of being decoded with another codebook."""
+        if getattr(self, "fitq", None) is None and getattr(self, "fitq_srow", None) is None:
+            return None
+        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+
+        tensors = {key: getattr(self, key, None) for key in _EXL3_BUFFER_NAMES}
+        return validate_fitq_tensors(tensors, name=self.name)
+
     def _ensure_inner(self) -> "LinearEXL3":
         trellis = getattr(self, "trellis", None)
         if trellis is None:
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
         if trellis.device.type == "meta":
             raise RuntimeError(f"EXL3 module `{self.name}` has not been materialized from checkpoint tensors yet.")
+        # Checked on the stored tensors, before any device refusal or dtype coercion.
+        if self._validate_fitq() is not None:
+            raise NotImplementedError(
+                f"EXL3 module `{self.name}` uses the FITQ codebook, which the native EXL3 GEMM kernels do not "
+                "decode; load it with the torch EXL3 backend."
+            )
         self.validate_device(trellis.device)
         self._coerce_buffer_dtypes()
 
@@ -235,11 +253,6 @@ class ExllamaV3Linear(nn.Module):
             if tuple(bias.shape) != (self.out_features,):
                 raise ValueError(f"EXL3 module `{self.name}` has invalid logical bias geometry")
             bias = torch.nn.functional.pad(bias, (0, stored_outputs - self.out_features))
-        if getattr(self, "fitq", None) is not None:
-            raise NotImplementedError(
-                f"EXL3 module `{self.name}` uses the FITQ codebook, which the native EXL3 GEMM kernels do not "
-                "decode; load it with the torch EXL3 backend."
-            )
         self._inner = LinearEXL3(
             config=None,
             in_features=stored_inputs,
@@ -352,10 +365,8 @@ class ExllamaV3Linear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        if getattr(self, "fitq", None) is not None:
-            from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
-
-            tensors = {key: getattr(self, key, None) for key in _EXL3_BUFFER_NAMES}
-            entry["codebook"] = _FITQ_CODEBOOKS[validate_fitq_tensors(tensors, name=self.name)]
+        fitq_bits = self._validate_fitq()
+        if fitq_bits is not None:
+            entry["codebook"] = _FITQ_CODEBOOKS[fitq_bits]
 
         return entry

@@ -308,6 +308,7 @@ def _malformed():
 
 @pytest.mark.parametrize("case", sorted(_malformed()))
 def test_malformed_fitq_tensors_fail_closed_everywhere(case):
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
@@ -320,16 +321,31 @@ def test_malformed_fitq_tensors_fail_closed_everywhere(case):
         F.reconstruct_fitq_tensors(tensors)
     with pytest.raises(ValueError):
         validate_core_tensors(tensors, [128, 128], codebook="fitq")
-    if tensors.get("fitq") is not None:
-        with pytest.raises(ValueError):
-            reconstruct_exl3_tensors(tensors, device="cpu")
-        layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
-        with pytest.raises(ValueError):
-            layer.get_weight_tensor(torch.float32)
-        with pytest.raises(ValueError):
-            layer(torch.randn(2, 128))
-        with pytest.raises(ValueError):
-            layer.tensor_storage_entry()
+    # Either FITQ tensor selects FITQ in every loader, so a set that lost its marker (or its row scales) is
+    # refused rather than decoded with another codebook.
+    with pytest.raises(ValueError):
+        reconstruct_exl3_tensors(tensors, device="cpu")
+    layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    with pytest.raises(ValueError):
+        layer.get_weight_tensor(torch.float32)
+    with pytest.raises(ValueError):
+        layer(torch.randn(2, 128))
+    with pytest.raises(ValueError):
+        layer.tensor_storage_entry()
+    native = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    with pytest.raises(ValueError):
+        native._ensure_inner()
+    with pytest.raises(ValueError):
+        native.tensor_storage_entry()
+
+
+def test_native_linear_refuses_valid_fitq():
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+
+    native = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=_packed(4))
+    assert native.tensor_storage_entry()["codebook"] == "fitq_t4"
+    with pytest.raises(NotImplementedError, match="FITQ"):
+        native._ensure_inner()
 
 
 def test_quantizer_rejects_conflicting_codebooks():

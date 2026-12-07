@@ -1163,8 +1163,9 @@ def reconstruct_exl3_tensors(
     required = {"trellis", "suh", "svh"}
     if not required.issubset(tensors):
         raise ValueError("EXL3 reconstruction is missing trellis/suh/svh tensors")
-    if tensors.get("fitq") is not None:
-        # validate_fitq_tensors (inside) also refuses a set that carries a second codebook marker.
+    if tensors.get("fitq") is not None or tensors.get("fitq_srow") is not None:
+        # Either FITQ tensor selects the FITQ path; validate_fitq_tensors (inside) then refuses a set without
+        # the marker, or one that carries a second codebook marker.
         from .fitq import reconstruct_fitq_tensors
 
         return reconstruct_fitq_tensors(tensors, device=device, dtype=dtype)

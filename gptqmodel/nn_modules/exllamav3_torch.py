@@ -353,7 +353,11 @@ class ExllamaV3TorchLinear(nn.Module):
         """EXL3 has no runtime cache to initialize."""
 
     def _codebook_name(self) -> str:
-        stored = [name for name in ("mcg", "mul1", "fitq") if getattr(self, name, None) is not None]
+        if getattr(self, "fitq", None) is not None or getattr(self, "fitq_srow", None) is not None:
+            # Either FITQ tensor selects FITQ; the validator refuses a missing or second marker.
+            self._validate_fitq()
+            return "fitq"
+        stored = [name for name in ("mcg", "mul1") if getattr(self, name, None) is not None]
         if len(stored) > 1:
             raise ValueError(f"EXL3 module `{self.name}` stores conflicting codebook markers: {stored}")
         return stored[0] if stored else "3inst"
