@@ -68,7 +68,9 @@ From any checkout at the bench commit (the bench and golden are always the organ
 (about 1 minute; `maxq-build` lock on maxq), runs the bench under
 `peerswarm resource exec --locks <host>` (`--exclusive` on the Sparks) and copies `results.json` and
 `results.md` back to `--out` (default `peerswarm.state/work/data/2026/12/08/fitq-enc-duel-452/runs/<label>-<host>`).
-Speedups are against `fitq-enc-duel-452/baseline/<host>/results.json` when it exists (`--baseline none` to skip).
+Speedups are against `fitq-enc-duel-452/baseline/<host>/results.json` (kakapo and cassowary share one GB10
+baseline; `--baseline none` to skip). run.sh executes from a private copy of itself, so editing the checkout never
+disturbs a run in flight.
 Bench arguments go after `--`, e.g. `-- --quick --cases exp_down` (`--quick`: 3 kernel reps, 1 e2e rep;
 `--cases`: comma-separated substrings of case ids; `--skip-e2e`, `--skip-kernel`). Wrap it in
 `peerswarm job run` for a durable run. A full run is about 10 to 15 minutes on GB10.
