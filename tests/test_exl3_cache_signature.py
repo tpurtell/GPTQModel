@@ -4,11 +4,12 @@
 import pytest
 import torch
 
-from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear, exl3_buffer_names
 
 
 def test_exllamav3_cache_signature_tracks_in_place_buffer_updates():
     module = object.__new__(ExllamaV3Linear)
+    module._exl3_buffer_names = exl3_buffer_names()
     module.trellis = torch.zeros((1, 1, 32), dtype=torch.int16)
     module.suh = torch.ones(16, dtype=torch.float16)
     module.svh = torch.ones(16, dtype=torch.float16)

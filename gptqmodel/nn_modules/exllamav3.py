@@ -21,7 +21,13 @@ if TYPE_CHECKING:
     from ..exllamav3.modules.quant.exl3 import LinearEXL3
 
 
-_EXL3_BUFFER_NAMES = ("trellis", "suh", "svh", "su", "sv", "bias", *codebook_tensor_suffixes())
+def exl3_buffer_names() -> tuple[str, ...]:
+    """Every tensor an EXL3 module may hold, for the codebooks registered now.
+
+    A module resolves this once, when it is built, and uses that one set to
+    load, export and rebuild its state.
+    """
+    return ("trellis", "suh", "svh", "su", "sv", "bias", *codebook_tensor_suffixes())
 
 
 def _torch_dtype(value: Any) -> torch.dtype:
@@ -67,8 +73,9 @@ class ExllamaV3Linear(nn.Module):
         self._torch_inner = None
         self._torch_inner_signature: Optional[tuple[Any, ...]] = None
 
+        self._exl3_buffer_names = exl3_buffer_names()
         if tensors is not None:
-            for buffer_name in _EXL3_BUFFER_NAMES:
+            for buffer_name in self._exl3_buffer_names:
                 tensor = tensors.get(buffer_name)
                 if tensor is None:
                     setattr(self, buffer_name, None)
@@ -77,7 +84,7 @@ class ExllamaV3Linear(nn.Module):
             return
 
         stored_tensors = (self.tensor_storage or {}).get("stored_tensors", {})
-        for buffer_name in _EXL3_BUFFER_NAMES:
+        for buffer_name in self._exl3_buffer_names:
             metadata = stored_tensors.get(f"{name}.{buffer_name}")
             if metadata is None:
                 setattr(self, buffer_name, None)
@@ -133,7 +140,9 @@ class ExllamaV3Linear(nn.Module):
         the packed trellis remains aliased by the native handle and is never
         duplicated here.
         """
-        for name in ("suh", "svh", "su", "sv", "mcg", "mul1"):
+        for name in self._exl3_buffer_names:
+            if name in ("trellis", "bias"):
+                continue
             tensor = getattr(self, name, None)
             if tensor is not None and tensor.device.type != "meta" and tensor.is_inference():
                 with torch.inference_mode(False), torch.no_grad():
@@ -147,7 +156,7 @@ class ExllamaV3Linear(nn.Module):
         self._normalize_inference_metadata()
         bias_version = self._bias_version()
         signature: list[Any] = [str(trellis.device)]
-        for buffer_name in _EXL3_BUFFER_NAMES:
+        for buffer_name in self._exl3_buffer_names:
             tensor = getattr(self, buffer_name, None)
             if tensor is None:
                 signature.append(None)
@@ -268,7 +277,7 @@ class ExllamaV3Linear(nn.Module):
 
         tensors = {
             name: getattr(self, name, None)
-            for name in _EXL3_BUFFER_NAMES
+            for name in self._exl3_buffer_names
         }
         torch_inner = ExllamaV3TorchLinear(
             in_features=self.in_features,
@@ -322,7 +331,7 @@ class ExllamaV3Linear(nn.Module):
 
     def tensor_storage_entry(self) -> Dict[str, Any]:
         stored_tensors: Dict[str, Dict[str, Any]] = {}
-        for buffer_name in _EXL3_BUFFER_NAMES:
+        for buffer_name in self._exl3_buffer_names:
             tensor = getattr(self, buffer_name, None)
             if tensor is None:
                 continue

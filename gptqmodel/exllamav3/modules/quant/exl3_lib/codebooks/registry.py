@@ -22,6 +22,9 @@ def register(codebook: Codebook) -> Codebook:
         raise ValueError("EXL3 codebook needs a non-empty name")
     if name in _CODEBOOKS:
         raise ValueError(f"EXL3 codebook `{name}` is already registered")
+    own = _suffixes(codebook)
+    if len(set(own)) != len(own):
+        raise ValueError(f"EXL3 codebook `{name}` lists a tensor suffix twice: {sorted(own)}")
     taken = {"trellis", "suh", "svh", "su", "sv", "bias"}
     for other in _CODEBOOKS.values():
         if other.marker_suffix == codebook.marker_suffix:
@@ -29,7 +32,7 @@ def register(codebook: Codebook) -> Codebook:
                 f"EXL3 codebooks `{other.name}` and `{name}` share the marker `{codebook.marker_suffix}`"
             )
         taken.update(_suffixes(other))
-    clash = taken.intersection(_suffixes(codebook))
+    clash = taken.intersection(own)
     if clash:
         raise ValueError(f"EXL3 codebook `{name}` reuses tensor suffixes {sorted(clash)}")
     _CODEBOOKS[name] = codebook

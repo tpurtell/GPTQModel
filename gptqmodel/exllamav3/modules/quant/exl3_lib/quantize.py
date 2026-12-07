@@ -1647,8 +1647,12 @@ def regularize(
     H_diag: torch.Tensor | None,
     pb: ProgressBar | None,
     skip_g_scale: bool = False,
-    q_fallback: bool = False
+    q_fallback: bool = False,
+    fixed_out_scales: bool | None = None
 ):
+    """``fixed_out_scales`` is a codebook's fixed policy (``ScalePlan.out_scales``):
+    when it is not ``None`` it decides, over the caller's request, the skew
+    heuristic, the fallback default and the all-zero-matrix rule."""
     force_out_scales = quant_args["apply_out_scales"]
 
     # Decide whether output-channel scaling is beneficial from the true input
@@ -1695,6 +1699,9 @@ def regularize(
         quant_args["zeros"] = True
         if force_out_scales is not None:
             apply_out_scales = True
+
+    if fixed_out_scales is not None:
+        apply_out_scales = fixed_out_scales
 
     if apply_out_scales:
         out_channel_scales = out_channel_scales.clamp(min=EXL3_OUT_SCALE_MIN)
@@ -1929,8 +1936,6 @@ def _quantize_exl3_body(
 
         # Phase 2: Regularize weights -> compute channel scales su, sv and search-space W_r
         scale_plan = codebook.scales(weight_r, quant_args["K"])
-        if scale_plan.out_scales is not None:
-            quant_args["apply_out_scales"] = scale_plan.out_scales
         apply_out_scales, weight_r, g_scale, scale_search_mse, su, sv = regularize(
             weight_r,
             su_signs,
@@ -1940,7 +1945,8 @@ def _quantize_exl3_body(
             H_diag_skew,
             pb,
             skip_g_scale = not scale_plan.global_scale_search,
-            q_fallback = q_fallback
+            q_fallback = q_fallback,
+            fixed_out_scales = scale_plan.out_scales
         )
 
         # Phase 3: Build D_u-conjugated H_t and block-LDL L using unit-RMS su_norm

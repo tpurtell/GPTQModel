@@ -33,7 +33,8 @@ class ScalePlan:
 
     ``out_scales``: ``None`` leaves the per-output scale decision to the
     caller's ``apply_out_scales`` request (auto by input-energy skew when that
-    is ``None`` too); ``True`` / ``False`` fixes it for this codebook.
+    is ``None`` too); ``True`` / ``False`` fixes it for this codebook on every
+    path, including the uncalibrated fallback and an all-zero matrix.
     ``global_scale_search``: run the golden-section global scale search.
     """
 

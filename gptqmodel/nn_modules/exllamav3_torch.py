@@ -20,7 +20,7 @@ from ..utils.cpu_features import has_avx512_bf16
 from ..utils.env import env_flag
 from ..utils.logger import setup_logger
 from ..utils.torch import TORCH_HAS_COMPILE, torch_compile
-from .exllamav3 import _EXL3_BUFFER_NAMES, _torch_dtype
+from .exllamav3 import _torch_dtype, exl3_buffer_names
 
 
 log = setup_logger()
@@ -313,8 +313,9 @@ class ExllamaV3TorchLinear(nn.Module):
 
         self.weight = torch.zeros((1,), dtype=torch.float16, device="meta")
 
+        self._exl3_buffer_names = exl3_buffer_names()
         if tensors is not None:
-            for buffer_name in _EXL3_BUFFER_NAMES:
+            for buffer_name in self._exl3_buffer_names:
                 tensor = tensors.get(buffer_name)
                 if tensor is None:
                     setattr(self, buffer_name, None)
@@ -323,7 +324,7 @@ class ExllamaV3TorchLinear(nn.Module):
             return
 
         stored_tensors = (self.tensor_storage or {}).get("stored_tensors", {})
-        for buffer_name in _EXL3_BUFFER_NAMES:
+        for buffer_name in self._exl3_buffer_names:
             metadata = stored_tensors.get(f"{name}.{buffer_name}")
             if metadata is None:
                 setattr(self, buffer_name, None)
@@ -627,7 +628,7 @@ class ExllamaV3TorchLinear(nn.Module):
 
     def tensor_storage_entry(self) -> Dict[str, Any]:
         stored_tensors: Dict[str, Dict[str, Any]] = {}
-        for buffer_name in _EXL3_BUFFER_NAMES:
+        for buffer_name in self._exl3_buffer_names:
             tensor = getattr(self, buffer_name, None)
             if tensor is None:
                 continue

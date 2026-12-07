@@ -166,6 +166,8 @@ def test_register_rejects_name_marker_and_suffix_clashes():
         Probe("probe", "probe", ("suh",)),  # reuses a base tensor suffix
         Probe("probe", "probe", ("mcg",)),  # reuses another codebook's suffix
         Probe("", "probe"),
+        Probe("probe", "probe", ("probe",)),              # its own marker listed as an extra tensor
+        Probe("probe", "probe", ("probe_a", "probe_a")),  # an extra tensor listed twice
     ):
         with pytest.raises(ValueError):
             cb.register(probe)
@@ -227,6 +229,83 @@ def test_plugin_codebook_owns_quantize_reconstruct_and_extra_tensors(monkeypatch
     tensors = {"trellis": weight, "suh": weight, "svh": weight, "probe_split": packed["probe_split"]}
     assert quantize.reconstruct_exl3_tensors(tensors, device="cpu") is weight
     assert calls[-1] == ("reconstruct", "cpu", torch.float32)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("requested", [None, False, True])
+@pytest.mark.parametrize("zero_weight", [False, True])
+@pytest.mark.parametrize("q_fallback", [False, True])
+def test_fixed_out_scale_policy_wins_on_every_regularize_path(fixed, requested, zero_weight, q_fallback):
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import regularize
+
+    def run(fixed_out_scales):
+        weight = torch.zeros(128, 128) if zero_weight else torch.randn(
+            (128, 128), generator=torch.Generator().manual_seed(449)
+        )
+        applied, _, _, _, _, sv = regularize(
+            weight, torch.ones(128, 1), torch.ones(1, 128), {"apply_out_scales": requested}, False,
+            torch.ones(128), None, skip_g_scale=True, q_fallback=q_fallback, fixed_out_scales=fixed_out_scales,
+        )
+        return applied, sv
+
+    applied, sv = run(fixed)
+    assert applied is fixed
+    if not fixed and not zero_weight:
+        assert bool((sv.abs() == 1).all())  # signs only: no per-output scale was folded in
+
+    # Without a fixed policy the established rules stand, including the all-zero one.
+    applied, _ = run(None)
+    if zero_weight and requested is not None:
+        assert applied is True
+    elif q_fallback:
+        assert applied is bool(requested)
+    elif requested is not None:
+        assert applied is requested
+
+
+def test_wrappers_resolve_buffer_names_from_the_registry_when_built(monkeypatch):
+    """A codebook registered after the wrapper modules were imported is seen by
+    config validation, by the processor's packed names and by a wrapper built
+    afterwards, which keeps and exports the plugin's marker and extra tensor."""
+
+    cb = _codebooks()
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.codebooks import registry
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear, exl3_buffer_names
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    class Late(cb.Codebook):
+        name = "probe_late"
+        marker_suffix = "probe_late"
+        extra_suffixes = ("probe_late_srow",)
+
+    tensors = {
+        "trellis": torch.zeros((8, 8, 64), dtype=torch.int16),
+        "suh": torch.ones(128, dtype=torch.float16),
+        "svh": torch.ones(128, dtype=torch.float16),
+        "probe_late": torch.tensor(4, dtype=torch.int32),
+        "probe_late_srow": torch.ones(128, dtype=torch.float16),
+    }
+    before = ExllamaV3TorchLinear(in_features=128, out_features=128, name="proj", tensors=tensors)
+    assert "probe_late" not in before._exl3_buffer_names
+
+    monkeypatch.setattr(registry, "_CODEBOOKS", dict(registry._CODEBOOKS))
+    cb.register(Late())
+    assert exl3_buffer_names()[-2:] == ("probe_late", "probe_late_srow")
+    assert before._exl3_buffer_names == ("trellis", "suh", "svh", "su", "sv", "bias", "mcg", "mul1")
+
+    for wrapper in (ExllamaV3TorchLinear, ExllamaV3Linear):
+        module = wrapper(in_features=128, out_features=128, name="proj", tensors=tensors)
+        assert module._exl3_buffer_names == exl3_buffer_names()
+        assert module.probe_late is tensors["probe_late"] and module.probe_late_srow is tensors["probe_late_srow"]
+        assert {"probe_late", "probe_late_srow"} <= set(module.state_dict())
+        stored = module.tensor_storage_entry()["stored_tensors"]
+        assert stored["proj.probe_late"] == {"shape": [], "torch_dtype": "int32"}
+        assert stored["proj.probe_late_srow"] == {"shape": [128], "torch_dtype": "float16"}
+
+        rebuilt = wrapper(
+            in_features=128, out_features=128, name="proj", tensor_storage={"stored_tensors": stored}
+        )
+        assert rebuilt.probe_late.shape == () and rebuilt.probe_late_srow.shape == (128,)
 
 
 class _FakeStream:
