@@ -36,7 +36,9 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         raise ValueError("invalid native EXL3 weight shape")
     outputs, inputs = logical_shape
     stored_outputs = math.ceil(outputs / 128) * 128
-    if codebook not in _MULTIPLIERS or inputs % 128 or set(packed) != {"trellis", "suh", "svh", codebook}:
+    fitq = codebook == "fitq"
+    names = {"trellis", "suh", "svh", codebook} | ({"fitq_srow"} if fitq else set())
+    if (codebook not in _MULTIPLIERS and not fitq) or inputs % 128 or set(packed) != names:
         raise ValueError(f"expected 128-aligned input and standard EXL3 {codebook.upper()} tensors")
     trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", codebook))
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
@@ -46,7 +48,15 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             or svh.dtype != torch.float16 or tuple(svh.shape) != (stored_outputs,)
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
-    if int(marker.reshape(()).view(torch.uint32).item()) != _MULTIPLIERS[codebook]:
+    if fitq:
+        # docs/exl3-fitq-layout.md: marker = K (4 t4, 6 t6, 8 plain8), signs only in suh / svh, fp16 row scales.
+        srow = packed["fitq_srow"]
+        if (int(marker.reshape(()).item()) != trellis.shape[2] // 16 or trellis.shape[2] not in (64, 96, 128)
+                or srow.dtype != torch.float16 or tuple(srow.shape) != (stored_outputs,)
+                or not bool((torch.isfinite(srow) & (srow > 0)).all())
+                or not bool((suh.abs() == 1).all()) or not bool(((svh.abs() == 1) | (svh == 0)).all())):
+            raise ValueError("invalid MC-FITQ marker, row scales or signs")
+    elif int(marker.reshape(()).view(torch.uint32).item()) != _MULTIPLIERS[codebook]:
         raise ValueError(f"unsupported EXL3 {codebook.upper()} multiplier")
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")

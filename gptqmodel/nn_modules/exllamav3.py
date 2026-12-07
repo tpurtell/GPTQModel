@@ -20,7 +20,8 @@ if TYPE_CHECKING:
     from ..exllamav3.modules.quant.exl3 import LinearEXL3
 
 
-_EXL3_BUFFER_NAMES = ("trellis", "suh", "svh", "su", "sv", "bias", "mcg", "mul1")
+_EXL3_BUFFER_NAMES = ("trellis", "suh", "svh", "su", "sv", "bias", "mcg", "mul1", "fitq", "fitq_srow")
+_FITQ_CODEBOOKS = {4: "fitq_t4", 6: "fitq_t6", 8: "fitq_plain8"}
 
 
 def _torch_dtype(value: Any) -> torch.dtype:
@@ -234,6 +235,11 @@ class ExllamaV3Linear(nn.Module):
             if tuple(bias.shape) != (self.out_features,):
                 raise ValueError(f"EXL3 module `{self.name}` has invalid logical bias geometry")
             bias = torch.nn.functional.pad(bias, (0, stored_outputs - self.out_features))
+        if getattr(self, "fitq", None) is not None:
+            raise NotImplementedError(
+                f"EXL3 module `{self.name}` uses the FITQ codebook, which the native EXL3 GEMM kernels do not "
+                "decode; load it with the torch EXL3 backend."
+            )
         self._inner = LinearEXL3(
             config=None,
             in_features=stored_inputs,
@@ -345,5 +351,9 @@ class ExllamaV3Linear(nn.Module):
         mul1_multiplier = self._multiplier_value("mul1")
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
+
+        fitq = getattr(self, "fitq", None)
+        if fitq is not None:
+            entry["codebook"] = _FITQ_CODEBOOKS[int(fitq.item())]
 
         return entry

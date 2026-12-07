@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MC-FITQ: FITQ t4 / t6 / plain8 as an EXL3 codebook (docs/exl3-fitq-layout.md).
+
+Bit-exact checks against FITQ's own references:
+  - decode: the normative test vectors of FITQ FORMAT.md 6.8 (t4, t6) and the value arithmetic of 6.7 / 5.2;
+  - encode t4 / t6: states of the FITQ pmsplit reference kernel (tests/data/fitq/mc_fitq_golden.json, made by
+    tests/data/fitq/make_golden.py on a GB10), reproduced by the CPU encoder and, with CUDA, by both kernels;
+  - encode plain8: codes and row scales of FITQ's Plain8Quantizer with and without its LDLQ.
+Plus the tile layout against an independent scalar decoder written from the spec, and a round trip of the
+whole quantizer on a random 256 x 256 matrix with a synthetic Hessian.
+"""
+import base64
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
+
+
+GOLD = json.loads((Path(__file__).parent / "data" / "fitq" / "mc_fitq_golden.json").read_text())
+M32 = 0xFFFFFFFF
+K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
+K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
+
+# FITQ FORMAT.md 6.8 (stream = xorshift32 from 0x12345678; unit bits; s_row bits 0x3555).
+SPEC_VECTORS = {
+    4: dict(unit=0x3DF62ACF, total=7444, check=0x000E8E63,
+            q64=[32, 31, 20, 36, 16, 31, 45, 43, 21, 28, 22, 14, 34, 26, 31, 39,
+                 36, 29, 31, 33, 37, 17, 30, 40, 17, 39, 31, 23, 26, 39, 26, 25,
+                 25, 39, 42, 34, 14, 12, 24, 22, 22, 26, 25, 23, 48, 36, 36, 47,
+                 17, 25, 20, 27, 18, 30, 11, 20, 31, 52, 29, 33, 36, 39, 31, 13],
+            w8=[0x3E0F8FFF, 0x3DCD16DA, 0xBEAE536D, 0x3E99D124, 0xBF002E49, 0x3DCD16DA, 0x3F2932DA, 0x3F14B092]),
+    6: dict(unit=0x3D16A4F8, total=29236, check=0x0038D490,
+            q64=[102, 110, 116, 167, 91, 120, 156, 160, 107, 121, 118, 98, 131, 118, 119, 150,
+                 155, 77, 98, 121, 136, 92, 124, 154, 64, 154, 120, 60, 99, 169, 108, 64,
+                 129, 150, 148, 127, 57, 81, 111, 78, 130, 140, 109, 90, 153, 133, 138, 182,
+                 104, 113, 113, 135, 56, 94, 73, 86, 111, 187, 149, 177, 118, 138, 88, 72],
+            w8=[0xBE03C81C, 0xBCFB0341, 0x3D2FB57B, 0x3F2B009E, 0xBE86EB59, 0x3DBC4270, 0x3F087CF8, 0x3F1509EF]),
+}
+
+
+def _xorshift(n):
+    x, out = 0x12345678, []
+    for _ in range(n):
+        x ^= (x << 13) & M32
+        x ^= x >> 17
+        x ^= (x << 5) & M32
+        out.append(x)
+    return out
+
+
+def _arr(b64, dtype, shape=None):
+    a = torch.from_numpy(np.frombuffer(base64.b64decode(b64), dtype=dtype).copy())
+    return a if shape is None else a.reshape(shape)
+
+
+def _spec_decode_tile(T, bits):
+    """Scalar decoder written from docs/exl3-fitq-layout.md section 3.2 (MC word order)."""
+    q = []
+    step = 2 if bits == 4 else 3
+    for t in range(64):
+        j, i = t >> 2, t & 3
+        C, P = T[step * j], T[step * ((j - 1) & 15)]
+        x = (((P << 32) | C) >> (8 * (3 - i))) & M32
+        A, B = (x * K0[i]) & M32, (x * K1[i]) & M32
+        c = (A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F) + (B & 0x0F0F0F0F)
+        if bits == 4:
+            r = c + 4 * ((T[2 * j + 1] >> (2 * i)) & 0x03030303)
+        else:
+            r = 4 * c + 3 * ((T[3 * j + 1 + (i >> 1)] >> (4 * (i & 1))) & 0x0F0F0F0F)
+        q += [(r >> (8 * v)) & 255 for v in range(4)]
+    return q
+
+
+@pytest.mark.parametrize("bits", [4, 6])
+def test_decode_matches_fitq_spec_vectors(bits):
+    vec, code = SPEC_VECTORS[bits], F.CODES[bits]
+    words = torch.tensor(_xorshift(8 * bits), dtype=torch.int64)
+    q = F.decode_fitq_words(words, code).tolist()
+    assert q[:64] == vec["q64"]
+    assert sum(q) == vec["total"]
+    assert sum((p + 1) * v for p, v in enumerate(q)) & M32 == vec["check"]
+    assert code.unit_bits == vec["unit"]
+    assert struct.unpack("<I", struct.pack("<f", code.unit))[0] == vec["unit"]
+    # 6.7 value arithmetic with the vector's fp16 row scale, bit for bit
+    s = torch.tensor([0x3555], dtype=torch.int16).view(torch.float16).float()
+    w = F.qbytes_to_values(torch.tensor(q[:8], dtype=torch.uint8), code) * s
+    assert [b & M32 for b in w.view(torch.int32).tolist()] == vec["w8"]
+
+
+@pytest.mark.parametrize("bits", [4, 6])
+def test_mc_tile_layout_matches_spec_decoder(bits):
+    gold = GOLD["decode"][F.CODEBOOK_NAMES[bits]]
+    tile = _arr(gold["tile_int16_b64"], np.int16)
+    assert tile.numel() == 16 * bits
+    words = [int(w, 16) for w in gold["fitq_words_hex"]]
+    assert words == _xorshift(8 * bits)
+    T = [w & M32 for w in tile.view(torch.int32).to(torch.int64).tolist()]
+    # interleave: t4 T[2j]=C[j], T[2j+1]=F[j]; t6 T[3j]=C[j], T[3j+1]=F[2j], T[3j+2]=F[2j+1]
+    for j in range(16):
+        if bits == 4:
+            assert (T[2 * j], T[2 * j + 1]) == (words[j], words[16 + j])
+        else:
+            assert (T[3 * j], T[3 * j + 1], T[3 * j + 2]) == (words[j], words[16 + 2 * j], words[17 + 2 * j])
+    expected = _arr(gold["q_u8_b64"], np.uint8).tolist()
+    assert _spec_decode_tile(T, bits) == expected
+    assert F.decode_tiles(tile).tolist() == expected
+    g = torch.Generator().manual_seed(bits)
+    rnd = torch.randint(-32768, 32768, (3, 5, 16 * bits), generator=g).to(torch.int16)
+    dec = F.decode_tiles(rnd)
+    for a in range(3):
+        for b in range(5):
+            Tr = [w & M32 for w in rnd[a, b].view(torch.int32).to(torch.int64).tolist()]
+            assert dec[a, b].tolist() == _spec_decode_tile(Tr, bits)
+
+
+def test_plain8_tile_and_value_arithmetic():
+    gold = GOLD["decode"]["fitq_plain8"]
+    tile = _arr(gold["tile_int16_b64"], np.int16)
+    q = F.decode_tiles(tile)
+    assert q.tolist() == _arr(gold["q_i16_b64"], np.int16).tolist()
+    assert q.tolist() == [b - 128 for b in tile.numpy().tobytes()]   # byte p of the tile is value p
+    srow = torch.tensor([0x3555] * 16, dtype=torch.int16).view(torch.float16)
+    w = F.reconstruct_rotated(tile.reshape(1, 1, 128), srow)
+    s = float(srow[0])
+    perm = F._untile(torch.arange(256).reshape(1, 1, 256))
+    expect = torch.tensor([np.float32(s) * np.float32(v) for v in q.tolist()], dtype=torch.float32)[perm]
+    assert torch.equal(w.view(torch.int32), expect.view(torch.int32))
+
+
+def test_tile_order_is_tensor_core_perm():
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import tensor_core_perm, tile_core_permute
+
+    rows = torch.arange(16 * 48, dtype=torch.float32).reshape(16, 48)
+    tiles = F._tile(rows)
+    assert torch.equal(tiles[0], tile_core_permute(rows, 3))
+    assert torch.equal(tiles[0, 0], rows[:, :16].reshape(-1)[tensor_core_perm("cpu").long()])
+    assert torch.equal(F._untile(tiles), rows)
+    for p in range(256):  # docs/exl3-fitq-layout.md 3.1
+        b, a, qq, nn, m = p >> 5, (p >> 3) & 3, (p >> 2) & 1, (p >> 1) & 1, p & 1
+        assert tiles[0, 1, p] == rows[8 * nn + 2 * a + m, 16 + 8 * qq + b]
+
+
+@pytest.mark.parametrize("bits", [4, 6])
+@pytest.mark.parametrize("keep", [64, 1024])
+def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
+    code = F.CODES[bits]
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
+    gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
+    states = F.encode_tiles(X, code, keep)
+    assert torch.equal(states, gold)
+    assert F.check_tailbiting(states)
+    # states -> FITQ stream -> FITQ reference decode == the encoder's own values
+    words = F.states_to_fitq_words(states, code)
+    assert torch.equal(F.decode_fitq_words(words, code).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
+    tile = F._words_to_trellis(F.interleave_words(words, bits))
+    assert torch.equal(F.decode_tiles(tile).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bits", [4, 6])
+def test_cuda_encoder_fast_equals_reference_and_golden(bits):
+    code = F.CODES[bits]
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
+    for keep in (64, 1024):
+        gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
+        assert torch.equal(F.encode_tiles(X, code, keep).cpu(), gold)
+        assert torch.equal(F.encode_tiles(X, code, keep, reference=True).cpu(), gold)
+    g = torch.Generator().manual_seed(20261201)
+    stress = torch.cat([torch.randn(16, 64, 4, generator=g), torch.zeros(4, 64, 4),
+                        torch.full((2, 64, 4), -2.5), torch.randn(4, 64, 4, generator=g) * 1e-6,
+                        torch.randn(4, 64, 4, generator=g) * 1e4,
+                        torch.randint(-2, 3, (4, 64, 4), generator=g).float() * 0.25]).cuda()
+    for keep in (512, 2048):
+        fast = F.encode_tiles(stress, code, keep)
+        assert torch.equal(fast, F.encode_tiles(stress, code, keep, reference=True))
+        assert F.check_tailbiting(fast)
+    bad = stress.clone()
+    bad[3, 7, 1] = float("nan")
+    with pytest.raises(RuntimeError):
+        F.encode_tiles(bad, code, 512)
+
+
+def test_plain8_matches_fitq_quantizer():
+    g = GOLD["plain8"]
+    n_out, n_in = g["shape"]
+    W = _arr(g["w_f32_b64"], np.float32, (n_out, n_in))
+    H = _arr(g["h_f32_b64"], np.float32, (n_in, n_in))
+    # plain rounding (Plain8Quantizer.fit_group + quantize)
+    q, u, s = F.ldlq_plain8(W.T.contiguous(), None)
+    assert torch.equal(u.T, _arr(g["round_u8_b64"], np.uint8, (n_out, n_in)))
+    assert torch.equal(s.half(), _arr(g["round_s_f16_b64"], np.float16))
+    assert torch.equal(q.T, _arr(g["round_q_f32_b64"], np.float32, (n_out, n_in)))
+    assert int(u.min()) >= 1
+    # LDLQ + row-scale refit (rounding.ldlq): FITQ damps with damp * mean(diag) in fp64 and refits on the raw H
+    Hd = H.double()
+    Hd = 0.5 * (Hd + Hd.T)
+    Hd.diagonal().add_(g["damp"] * torch.diagonal(Hd).mean())
+    q, u, s = F.ldlq_plain8(W.T.contiguous(), Hd, H_refit=H)
+    assert torch.equal(u.T, _arr(g["ldlq_u8_b64"], np.uint8, (n_out, n_in)))
+    assert torch.equal(s.half(), _arr(g["ldlq_s_f16_b64"], np.float16))
+    assert torch.equal(q.T, _arr(g["ldlq_q_f32_b64"], np.float32, (n_out, n_in)))
+    assert float(s[5]) == F.SCALE_FLOOR and bool((u.T[5] == 128).all())   # all-zero row: floor scale, code 0
+
+
+def _synthetic(seed=0, n=256, rows=4096):
+    g = torch.Generator().manual_seed(seed)
+    W = torch.randn(n, n, generator=g) * (0.02 + 0.03 * torch.rand(n, 1, generator=g))
+    mix = torch.randn(n, n, generator=g) * torch.logspace(-1.5, 0.5, n)
+    acts = torch.randn(rows, n, generator=g) @ mix / n ** 0.5
+    return W, {"H": acts.T @ acts, "count": rows}
+
+
+# Hessian-weighted relative error tr(dW H dW^T) / tr(W H W^T) and plain NMSE of the whole quantizer on this
+# matrix, measured on a GB10 at keep 1024: t4 1.61e-3 / 1.29e-2, t6 1.10e-4 / 8.9e-4, plain8 1.58e-5 / 1.4e-4.
+# The MUL1 codebook on the same matrix and Hessian gives 1.65e-3 (K4), 1.39e-4 (K6) and 3.97e-5 (K8). For
+# scale, FITQ's codes alone reach an MSE of 4.5e-3 (t4) and 3.1e-4 (t6) per unit-variance Gaussian weight.
+ROUND_TRIP_BARS = {4: (2.5e-3, 2e-2), 6: (2e-4, 1.5e-3), 8: (4e-5, 3e-4)}
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_round_trip_random_matrix_with_synthetic_hessian(bits):
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    W, raw = _synthetic()
+    keep = 1024 if device != "cpu" else 256
+    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, device=device, keep=keep)
+    assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
+    assert int(tensors["fitq"]) == bits and tensors["fitq"].dtype == torch.int32
+    assert tensors["fitq_srow"].dtype == torch.float16 and tensors["fitq_srow"].shape == (256,)
+    assert bool((tensors["suh"].abs() == 1).all()) and bool((tensors["svh"].abs() == 1).all())
+    m = metrics["proj"]
+    assert m["codebook"] == F.CODEBOOK_NAMES[bits] and m["hessian_metric_status"] == "ok"
+
+    # the packed tensors alone reproduce the quantizer's reported error
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+
+    Wq = reconstruct_exl3_tensors(tensors, device="cpu").T.double()
+    H = (raw["H"] / raw["count"]).double()
+    dW = Wq - W.double()
+    rel = float(((dW @ H) * dW).sum() / ((W.double() @ H) * W.double()).sum())
+    assert rel == pytest.approx(m["hessian_weighted_relative_error"], rel=2e-2)
+    nmse = float(dW.square().sum() / W.double().square().sum())
+    assert rel < ROUND_TRIP_BARS[bits][0] and nmse < ROUND_TRIP_BARS[bits][1]
+
+
+def test_torch_linear_decodes_fitq():
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+
+    W, raw = _synthetic(seed=3, n=128, rows=1024)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, device="cpu")
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    assert layer.tensor_storage_entry()["codebook"] == "fitq_plain8"
+    ref = reconstruct_exl3_tensors(tensors, device="cpu")
+    assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
+    x = torch.randn(3, 128)
+    assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)

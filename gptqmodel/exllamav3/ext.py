@@ -93,6 +93,7 @@ def _source_files() -> list[str]:
         "quant/exl3_devctx.cu",
         "quant/exl3_gemm.cu",
         "quant/exl3_kernel_map.cu",
+        "quant/fitq_pmsplit.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
         "quant/quantize.cu",
@@ -167,6 +168,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "reconstruct",
         "had_r_128",
         "hgemm",
+        "fitq_encode_pass",
         "bc_linear_exl3_run",
     ),
     sources=_source_files,
@@ -310,6 +312,31 @@ class _ExllamaV3TorchOpsFacade:
         scale: float,
     ) -> None:
         _runtime_op("had_r_128")(input, output, pre_scale, post_scale, float(scale))
+
+    def fitq_encode_pass(
+        self,
+        X: torch.Tensor,
+        cstart: torch.Tensor,
+        cend: torch.Tensor,
+        L: int,
+        kS_c: int,
+        f_bits: int,
+        is_q2: int,
+        sc: int,
+        delta: int,
+        K: int,
+        par0: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+        reference: bool = False,
+    ):
+        """One FITQ split-trellis beam pass (vendored pmsplit kernel): returns (states, status)."""
+        states, status = _runtime_op("fitq_encode_pass")(
+            X, cstart, cend, int(L), int(kS_c), int(f_bits), int(is_q2), int(sc), int(delta), int(K), int(par0),
+            fv, float(centre), float(unit), bool(reference),
+        )
+        return states, status
 
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)

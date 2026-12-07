@@ -2321,6 +2321,9 @@ class EXL3Processor(LoopProcessor):
             quant_args["mcg"] = True
         elif module_qcfg.codebook == "mul1":
             quant_args["mul1"] = True
+        elif module_qcfg.codebook == "fitq":
+            # K selects the code: 4 -> fitq_t4, 6 -> fitq_t6, 8 -> fitq_plain8.
+            quant_args["fitq"] = True
 
         return quant_args
 
@@ -2417,7 +2420,7 @@ class EXL3Processor(LoopProcessor):
             )
 
         module.stream_sync()
-        packed_names = ("trellis", "suh", "svh", "su", "sv", "mcg", "mul1")
+        packed_names = ("trellis", "suh", "svh", "su", "sv", "mcg", "mul1", "fitq", "fitq_srow")
         packed = {
             name: module.state[name]
             for name in packed_names
@@ -3304,6 +3307,8 @@ class EXL3Processor(LoopProcessor):
                 "bias",
                 "mcg",
                 "mul1",
+                "fitq",
+                "fitq_srow",
             ):
                 tensor = module.state.pop(tensor_name, None)
                 if tensor is not None:

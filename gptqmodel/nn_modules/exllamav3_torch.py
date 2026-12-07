@@ -20,7 +20,7 @@ from ..utils.cpu_features import has_avx512_bf16
 from ..utils.env import env_flag
 from ..utils.logger import setup_logger
 from ..utils.torch import TORCH_HAS_COMPILE, torch_compile
-from .exllamav3 import _EXL3_BUFFER_NAMES, _torch_dtype
+from .exllamav3 import _EXL3_BUFFER_NAMES, _FITQ_CODEBOOKS, _torch_dtype
 
 
 log = setup_logger()
@@ -357,6 +357,8 @@ class ExllamaV3TorchLinear(nn.Module):
             return "mcg"
         if getattr(self, "mul1", None) is not None:
             return "mul1"
+        if getattr(self, "fitq", None) is not None:
+            return "fitq"
         return "3inst"
 
     def _bits_per_weight(self) -> int:
@@ -478,6 +480,19 @@ class ExllamaV3TorchLinear(nn.Module):
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
         if trellis.device.type == "meta":
             raise RuntimeError(f"EXL3 module `{self.name}` has not been materialized from checkpoint tensors yet.")
+
+        if self._codebook_name() == "fitq":
+            # FITQ tiles decode straight to the rotated weight (docs/exl3-fitq-layout.md): no 16-bit state LUT.
+            from ..exllamav3.modules.quant.exl3_lib.fitq import reconstruct_rotated
+
+            self._stored_features()
+            srow = getattr(self, "fitq_srow", None)
+            if srow is None or srow.numel() != trellis.shape[1] * 16:
+                raise RuntimeError(f"EXL3 module `{self.name}` is missing a valid `fitq_srow`.")
+            end = int(trellis.shape[1]) if tile_n_end is None else tile_n_end
+            return reconstruct_rotated(
+                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16]
+            ).contiguous()
 
         encoded = self._unpack_indices(tile_n_start, tile_n_end)
         lut = _codebook_lut(self._codebook_name(), trellis.device.type, trellis.device.index)
@@ -649,6 +664,10 @@ class ExllamaV3TorchLinear(nn.Module):
         mul1_multiplier = self._multiplier_value("mul1")
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
+
+        fitq = getattr(self, "fitq", None)
+        if fitq is not None:
+            entry["codebook"] = _FITQ_CODEBOOKS[int(fitq.item())]
 
         return entry
 

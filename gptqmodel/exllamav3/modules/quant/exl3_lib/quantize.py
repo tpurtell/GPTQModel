@@ -456,8 +456,9 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
             _ensure_cuda_linalg_initialized(H.device)
         L = torch.linalg.cholesky(H)
         # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
-        # free up that VRAM as the tensor is referenced by the parent frame
-        H_cpu = H.cpu()
+        # free up that VRAM as the tensor is referenced by the parent frame. A CPU input keeps its own copy:
+        # ``H.cpu()`` would alias it and the overwrite below would return L as H.
+        H_cpu = H.cpu() if H.is_cuda else H.clone()
         H.copy_(L)  # VRAM copy, tiny overhead
         L = H
         H = H_cpu
@@ -1162,6 +1163,10 @@ def reconstruct_exl3_tensors(
     required = {"trellis", "suh", "svh"}
     if not required.issubset(tensors):
         raise ValueError("EXL3 reconstruction is missing trellis/suh/svh tensors")
+    if "fitq" in tensors:
+        from .fitq import reconstruct_fitq_tensors
+
+        return reconstruct_fitq_tensors(tensors, device=device, dtype=dtype)
     trellis = tensors["trellis"]
     suh = tensors["suh"]
     svh = tensors["svh"]
@@ -1894,6 +1899,15 @@ def _quantize_exl3_body(
     save_reg: str | None = None
 ):
     """Runs the EXL3 quantization body; see :func:`quantize_exl3`."""
+
+    if quant_args.get("fitq"):
+        # FITQ codebook (t4 / t6 / plain8 by K): its own rotation scales, row scale and tile encoder,
+        # the same Hessian capture, signs and block LDLQ feedback. See docs/exl3-fitq-layout.md.
+        from .fitq import quantize_fitq
+
+        progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
+        with ProgressBar(progress_text, weight.shape[0] // 16) as pb:
+            return quantize_fitq(weight, H_data, quant_args, return_weight_q, verbose=verbose, pb=pb)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with (ProgressBar(progress_text, 100) as pb):

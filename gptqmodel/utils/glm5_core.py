@@ -36,8 +36,10 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     its declared ``identity_rows`` count is retained in the returned evidence.
     Dense callers omit that key and therefore declare zero synthetic rows.
     """
-    if codebook not in ("mcg", "mul1"):
+    if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("unsupported EXL3 codebook")
+    if codebook == "fitq" and bits not in (4, 6, 8):
+        raise ValueError("the FITQ codebook supports 4 (t4), 6 (t6) and 8 (plain8) bits")
     if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
     if (isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 8
