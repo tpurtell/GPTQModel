@@ -29,7 +29,7 @@ def _quantizer():
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
@@ -75,6 +75,10 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     target = torch.device(device)
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], codebook: True, "apply_out_scales": apply_out_scales}
+    if fitq_keep is not None:
+        if codebook != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
+            raise ValueError("fitq_keep is the FITQ beam width, an integer in 1..4096")
+        args["fitq_keep"] = fitq_keep
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})
     required = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok",
