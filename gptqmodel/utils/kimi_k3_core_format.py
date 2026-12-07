@@ -26,6 +26,11 @@ def _quantizer():
     return quantize
 
 
+def _quantizer_fitq():
+    from ..exllamav3.modules.quant.exl3_lib import fitq
+    return fitq
+
+
 _MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
 
 
@@ -49,13 +54,7 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
     if fitq:
-        # docs/exl3-fitq-layout.md: marker = K (4 t4, 6 t6, 8 plain8), signs only in suh / svh, fp16 row scales.
-        srow = packed["fitq_srow"]
-        if (int(marker.reshape(()).item()) != trellis.shape[2] // 16 or trellis.shape[2] not in (64, 96, 128)
-                or srow.dtype != torch.float16 or tuple(srow.shape) != (stored_outputs,)
-                or not bool((torch.isfinite(srow) & (srow > 0)).all())
-                or not bool((suh.abs() == 1).all()) or not bool(((svh.abs() == 1) | (svh == 0)).all())):
-            raise ValueError("invalid MC-FITQ marker, row scales or signs")
+        _quantizer_fitq().validate_fitq_tensors(packed)
     elif int(marker.reshape(()).view(torch.uint32).item()) != _MULTIPLIERS[codebook]:
         raise ValueError(f"unsupported EXL3 {codebook.upper()} multiplier")
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):

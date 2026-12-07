@@ -1163,7 +1163,8 @@ def reconstruct_exl3_tensors(
     required = {"trellis", "suh", "svh"}
     if not required.issubset(tensors):
         raise ValueError("EXL3 reconstruction is missing trellis/suh/svh tensors")
-    if "fitq" in tensors:
+    if tensors.get("fitq") is not None:
+        # validate_fitq_tensors (inside) also refuses a set that carries a second codebook marker.
         from .fitq import reconstruct_fitq_tensors
 
         return reconstruct_fitq_tensors(tensors, device=device, dtype=dtype)
@@ -1900,6 +1901,9 @@ def _quantize_exl3_body(
 ):
     """Runs the EXL3 quantization body; see :func:`quantize_exl3`."""
 
+    selected = [name for name in ("mcg", "mul1", "fitq") if quant_args.get(name)]
+    if len(selected) > 1:
+        raise ValueError(f"EXL3 quantizer received conflicting codebooks: {selected}")
     if quant_args.get("fitq"):
         # FITQ codebook (t4 / t6 / plain8 by K): its own rotation scales, row scale and tile encoder,
         # the same Hessian capture, signs and block LDLQ feedback. See docs/exl3-fitq-layout.md.

@@ -7,6 +7,7 @@
 //   - <torch/extension.h> replaced by <torch/torch.h> (this extension registers torch.ops, not a pybind module);
 //   - the host entry points are renamed fitq_pmsplit_* and declared in fitq_pmsplit.cuh, everything else is in an
 //     anonymous namespace;
+//   - fitq_pmsplit_encode_pass checks the device, type and size of every operand before the launch;
 //   - the PYBIND11_MODULE block and the host `decode` wrapper are removed (bindings.cpp registers the ops; decoding
 //     is done in gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py).
 //
@@ -2124,6 +2125,18 @@ std::vector<torch::Tensor> fitq_pmsplit_encode_pass(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
     int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
     int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit, bool reference) {
+  // Every device operand is checked here, before any launch: the kernels index cstart / cend by sequence and
+  // read X as [B, n, 4] on X's device.
+  TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4 && X.size(0) > 0,
+              "fitq_encode_pass: X must be a non-empty CUDA float32 [B, n, 4]");
+  TORCH_CHECK(cstart.is_cuda() && cstart.device() == X.device() && cstart.dtype() == torch::kInt32
+                  && cstart.numel() == X.size(0),
+              "fitq_encode_pass: cstart must be int32 [B] on the device of X");
+  TORCH_CHECK(cend.numel() == 0 || (cend.is_cuda() && cend.device() == X.device()
+                                    && cend.dtype() == torch::kInt32 && cend.numel() == X.size(0)),
+              "fitq_encode_pass: cend must be empty or int32 [B] on the device of X");
+  TORCH_CHECK(fv.numel() == 8 && fv.dtype() == torch::kInt64,
+              "fitq_encode_pass: fv must hold 8 int64 constants (K0[0..3], K1[0..3])");
   const at::cuda::OptionalCUDAGuard device_guard(X.device());
   if (reference)
     return run_encode<true>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);

@@ -352,8 +352,10 @@ class ExllamaV3Linear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        fitq = getattr(self, "fitq", None)
-        if fitq is not None:
-            entry["codebook"] = _FITQ_CODEBOOKS[int(fitq.item())]
+        if getattr(self, "fitq", None) is not None:
+            from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+
+            tensors = {key: getattr(self, key, None) for key in _EXL3_BUFFER_NAMES}
+            entry["codebook"] = _FITQ_CODEBOOKS[validate_fitq_tensors(tensors, name=self.name)]
 
         return entry

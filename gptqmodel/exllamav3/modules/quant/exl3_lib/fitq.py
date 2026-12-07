@@ -195,18 +195,64 @@ def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor) -> torch.Tens
     return ((codes - code.centre) * unit) * s
 
 
+CODEBOOK_MARKERS = ("mcg", "mul1", "fitq")
+
+
+def validate_fitq_tensors(tensors, *, name: str = "tensor") -> int:
+    """The one fail-closed check of a packed MC-FITQ tensor set (docs/exl3-fitq-layout.md); returns K.
+
+    `tensors` maps EXL3 suffixes to tensors (absent or None = not stored). Every loader and reconstruction
+    path calls this before decoding. It needs nothing but the tensors, so it holds for any caller:
+      - exactly one codebook marker is stored, and it is `fitq`;
+      - `trellis` is int16 [in/16, out/16, 16*K] with K in (4, 6, 8) and 128-aligned in / out;
+      - `fitq` is one int32 equal to K;
+      - `suh` is fp16 [in] of exactly +-1; `svh` is fp16 [out] of exactly +-1 or 0;
+      - `fitq_srow` is fp16 [out], finite and > 0;
+      - all of them are materialized on one device."""
+    def fail(why):
+        raise ValueError(f"invalid MC-FITQ tensors for `{name}`: {why}")
+
+    stored = [m for m in CODEBOOK_MARKERS if tensors.get(m) is not None]
+    if stored != ["fitq"]:
+        fail(f"expected exactly the `fitq` codebook marker, found {stored or 'none'}")
+    parts = {}
+    for key in ("trellis", "suh", "svh", "fitq", "fitq_srow"):
+        t = tensors.get(key)
+        if not isinstance(t, torch.Tensor):
+            fail(f"`{key}` is missing")
+        if t.device.type == "meta":
+            fail(f"`{key}` is not materialized")
+        parts[key] = t
+    trellis, suh, svh, marker, srow = (parts[k] for k in ("trellis", "suh", "svh", "fitq", "fitq_srow"))
+    if len({t.device for t in parts.values()}) != 1:
+        fail("tensors are on different devices")
+    if trellis.dtype != torch.int16 or trellis.ndim != 3 or trellis.shape[-1] not in (64, 96, 128):
+        fail("`trellis` must be int16 [in/16, out/16, 16*K] with K in (4, 6, 8)")
+    bits = int(trellis.shape[-1]) // 16
+    inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
+    if inputs <= 0 or outputs <= 0 or inputs % 128 or outputs % 128:
+        fail("stored dimensions must be positive multiples of 128")
+    if marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,)):
+        fail("`fitq` must be one int32")
+    if int(marker.reshape(()).item()) != bits:
+        fail(f"`fitq` marker {int(marker.reshape(()).item())} does not match the packed width K={bits}")
+    if suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,) or not bool((suh.abs() == 1).all()):
+        fail("`suh` must be fp16 [in] of +-1")
+    if (svh.dtype != torch.float16 or tuple(svh.shape) != (outputs,)
+            or not bool(((svh.abs() == 1) | (svh == 0)).all())):
+        fail("`svh` must be fp16 [out] of +-1 or 0")
+    if (srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,)
+            or not bool((torch.isfinite(srow) & (srow > 0)).all())):
+        fail("`fitq_srow` must be fp16 [out], finite and positive")
+    return bits
+
+
 def reconstruct_fitq_tensors(tensors: dict, *, device="cpu", dtype=torch.float32) -> torch.Tensor:
     """Reference reconstruction [in, out] of a packed MC-FITQ tensor set (trellis, suh, svh, fitq, fitq_srow)."""
     from .quantize import had_k, had_n, preapply_had_l, preapply_had_r
 
+    validate_fitq_tensors(tensors)
     trellis, suh, svh, srow = (tensors[k] for k in ("trellis", "suh", "svh", "fitq_srow"))
-    bits = int(trellis.shape[-1]) // 16
-    marker = int(tensors["fitq"].reshape(()).item())
-    if marker != bits or bits not in CODEBOOK_NAMES:
-        raise ValueError("FITQ marker does not match the trellis width")
-    if (trellis.dtype != torch.int16 or trellis.ndim != 3 or suh.numel() != trellis.shape[0] * 16
-            or svh.numel() != trellis.shape[1] * 16 or srow.numel() != svh.numel() or srow.dtype != torch.float16):
-        raise ValueError("FITQ reconstruction received inconsistent tensor geometry")
     target = torch.device(device)
     w = reconstruct_rotated(trellis.to(target), srow.to(target))
     w = preapply_had_l(w, had_k)

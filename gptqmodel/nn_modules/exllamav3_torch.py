@@ -353,13 +353,25 @@ class ExllamaV3TorchLinear(nn.Module):
         """EXL3 has no runtime cache to initialize."""
 
     def _codebook_name(self) -> str:
-        if getattr(self, "mcg", None) is not None:
-            return "mcg"
-        if getattr(self, "mul1", None) is not None:
-            return "mul1"
-        if getattr(self, "fitq", None) is not None:
-            return "fitq"
-        return "3inst"
+        stored = [name for name in ("mcg", "mul1", "fitq") if getattr(self, name, None) is not None]
+        if len(stored) > 1:
+            raise ValueError(f"EXL3 module `{self.name}` stores conflicting codebook markers: {stored}")
+        return stored[0] if stored else "3inst"
+
+    def _validate_fitq(self) -> int:
+        """Run the central MC-FITQ validator on the current buffers (once per buffer set); returns K."""
+        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+
+        tensors = {key: getattr(self, key, None) for key in _EXL3_BUFFER_NAMES}
+        signature = tuple(
+            (id(value), None if value is None or value.is_inference() else value._version)
+            for value in tensors.values()
+        )
+        cached = getattr(self, "_fitq_validated", None)
+        if cached is None or cached[0] != signature:
+            cached = (signature, validate_fitq_tensors(tensors, name=self.name))
+            self._fitq_validated = cached
+        return cached[1]
 
     def _bits_per_weight(self) -> int:
         trellis = getattr(self, "trellis", None)
@@ -485,10 +497,9 @@ class ExllamaV3TorchLinear(nn.Module):
             # FITQ tiles decode straight to the rotated weight (docs/exl3-fitq-layout.md): no 16-bit state LUT.
             from ..exllamav3.modules.quant.exl3_lib.fitq import reconstruct_rotated
 
+            self._validate_fitq()
             self._stored_features()
-            srow = getattr(self, "fitq_srow", None)
-            if srow is None or srow.numel() != trellis.shape[1] * 16:
-                raise RuntimeError(f"EXL3 module `{self.name}` is missing a valid `fitq_srow`.")
+            srow = getattr(self, "fitq_srow")
             end = int(trellis.shape[1]) if tile_n_end is None else tile_n_end
             return reconstruct_rotated(
                 trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16]
@@ -665,9 +676,8 @@ class ExllamaV3TorchLinear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        fitq = getattr(self, "fitq", None)
-        if fitq is not None:
-            entry["codebook"] = _FITQ_CODEBOOKS[int(fitq.item())]
+        if self._codebook_name() == "fitq":
+            entry["codebook"] = _FITQ_CODEBOOKS[self._validate_fitq()]
 
         return entry
 

@@ -249,16 +249,119 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     assert rel < ROUND_TRIP_BARS[bits][0] and nmse < ROUND_TRIP_BARS[bits][1]
 
 
-def test_torch_linear_decodes_fitq():
+def _packed(bits, seed=3):
+    W, raw = _synthetic(seed=seed, n=128, rows=1024)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, device="cpu", keep=64)
+    return {k.split(".", 1)[1]: v for k, v in packed.items()}
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_torch_linear_decodes_fitq(bits):
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
 
-    W, raw = _synthetic(seed=3, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, device="cpu")
-    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    tensors = _packed(bits)
+    assert F.validate_fitq_tensors(tensors) == bits
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
-    assert layer.tensor_storage_entry()["codebook"] == "fitq_plain8"
+    assert layer.tensor_storage_entry()["codebook"] == F.CODEBOOK_NAMES[bits]
     ref = reconstruct_exl3_tensors(tensors, device="cpu")
     assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
     x = torch.randn(3, 128)
     assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
+
+
+def _malformed():
+    half = lambda v: torch.tensor(v, dtype=torch.float16)
+    def edit(key, fn):
+        def apply(t):
+            t[key] = fn(t[key].clone())
+        return apply
+    def poke(index, value):
+        def fn(x):
+            x[index] = value
+            return x
+        return fn
+    return {
+        "marker value": edit("fitq", lambda x: x + 2),
+        "marker dtype": edit("fitq", lambda x: x.to(torch.int64)),
+        "marker shape": edit("fitq", lambda x: x.reshape(1).repeat(2)),
+        "marker missing": lambda t: t.pop("fitq"),
+        "second marker mul1": lambda t: t.update(mul1=torch.tensor(0x03DCD12D, dtype=torch.int32)),
+        "second marker mcg": lambda t: t.update(mcg=torch.tensor(0x4BAC1FED, dtype=torch.int32)),
+        "srow zero": edit("fitq_srow", poke(5, 0.0)),
+        "srow negative": edit("fitq_srow", poke(5, -1.0)),
+        "srow nan": edit("fitq_srow", poke(5, float("nan"))),
+        "srow inf": edit("fitq_srow", poke(5, float("inf"))),
+        "srow dtype": edit("fitq_srow", lambda x: x.float()),
+        "srow shape": edit("fitq_srow", lambda x: x[:-1]),
+        "srow missing": lambda t: t.pop("fitq_srow"),
+        "suh scale": edit("suh", poke(0, 0.5)),
+        "suh zero": edit("suh", poke(0, 0.0)),
+        "suh shape": edit("suh", lambda x: x[:-16]),
+        "svh scale": edit("svh", poke(0, 2.0)),
+        "svh dtype": edit("svh", lambda x: x.float()),
+        "trellis dtype": edit("trellis", lambda x: x.to(torch.int32)),
+        "trellis width": edit("trellis", lambda x: x[..., :48]),
+        "trellis alignment": edit("trellis", lambda x: x[:, :7]),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_malformed()))
+def test_malformed_fitq_tensors_fail_closed_everywhere(case):
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+    from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
+
+    tensors = _packed(4)
+    _malformed()[case](tensors)
+    with pytest.raises(ValueError):
+        F.validate_fitq_tensors(tensors)
+    with pytest.raises(ValueError):
+        F.reconstruct_fitq_tensors(tensors)
+    with pytest.raises(ValueError):
+        validate_core_tensors(tensors, [128, 128], codebook="fitq")
+    if tensors.get("fitq") is not None:
+        with pytest.raises(ValueError):
+            reconstruct_exl3_tensors(tensors, device="cpu")
+        layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+        with pytest.raises(ValueError):
+            layer.get_weight_tensor(torch.float32)
+        with pytest.raises(ValueError):
+            layer(torch.randn(2, 128))
+        with pytest.raises(ValueError):
+            layer.tensor_storage_entry()
+
+
+def test_quantizer_rejects_conflicting_codebooks():
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import _quantize_exl3_body
+
+    for flags in ({"fitq": True, "mul1": True}, {"fitq": True, "mcg": True}, {"mcg": True, "mul1": True}):
+        with pytest.raises(ValueError, match="conflicting codebooks"):
+            _quantize_exl3_body(torch.zeros(128, 128), {}, {"K": 4, "devices": ["cpu"], **flags}, False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_operands_are_checked_before_launch():
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    code = F.CODES[4]
+    X = torch.randn(4, 64, 4, device="cuda")
+    z = torch.zeros(4, dtype=torch.int32, device="cuda")
+    e = torch.empty(0, dtype=torch.int32, device="cuda")
+    fv = torch.tensor(F.FITQ_K0 + F.FITQ_K1, dtype=torch.int64)
+    def run(X=X, cstart=z, cend=e, fv=fv):
+        return ext.fitq_encode_pass(X, cstart, cend, 32, 8, code.f_bits, 0, code.sc, code.delta, 64, 0, fv,
+                                    code.centre, code.unit, False)
+    states, status = run()
+    assert states.shape == (4, 64) and int(status.abs().sum()) == 0
+    bad = [dict(cstart=z.cpu()), dict(cstart=z.long()), dict(cstart=z[:3]), dict(cstart=torch.zeros(5, dtype=torch.int32, device="cuda")),
+           dict(cend=z.cpu()), dict(cend=z.long()), dict(cend=z[:2]), dict(X=X.double()), dict(X=X[..., :3]),
+           dict(X=X.reshape(4, 256)), dict(fv=fv[:7]), dict(fv=fv.int())]
+    for kwargs in bad:
+        with pytest.raises(RuntimeError):
+            run(**kwargs)
+    # a tensor set split across devices is refused by the validator
+    tensors = _packed(4)
+    tensors["fitq_srow"] = tensors["fitq_srow"].cuda()
+    with pytest.raises(ValueError, match="different devices"):
+        F.validate_fitq_tensors(tensors)
