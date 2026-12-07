@@ -1461,6 +1461,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
               if (i_lo == 0) break;
               continue;
             }
+            const float em3 = F->scf[3];
             const int j = g0 + lane;
             const int s = (j < Kcur) ? (int)j_slot[j] : -1;
             bool act = (s >= 0);
@@ -1499,9 +1500,15 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 c1 = M + (p1 + F->tab_err[192u + (w1 >> 24)]);
                 c2 = M + (p2 + F->tab_err[192u + (w2 >> 24)]);
                 c3 = M + (p3 + F->tab_err[192u + (w3 >> 24)]);
+                // Members come in ascending M: once Mm + (min p + emin3) reaches the largest value any of the 4
+                // costs could still improve on (its current min, or T_work if that is lower), no later member
+                // changes a hit.
+                const float pmin = fminf(fminf(p0, p1), fminf(p2, p3));
                 for (int m = m0 + 1; m < m1; m++) {
                   const float Mm = bM[mem[m]];
-                  if (Mm + lb4.x >= T_work) break;
+                  const float thr = fmaxf(fmaxf(fminf(c0, T_work), fminf(c1, T_work)),
+                                          fmaxf(fminf(c2, T_work), fminf(c3, T_work)));
+                  if (Mm + (pmin + em3) >= thr) break;
                   const uint32_t a = slotA[m];
                   const uint32_t bb = IS_Q2 ? 0u : slotB[m];
                   c0 = fminf(c0, Mm + (p0 + F->tab_err[192u + coarse_byte3_t<IS_Q2>(a + k01.x, IS_Q2 ? 0u : (bb + k01.y))]));
