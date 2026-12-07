@@ -150,6 +150,8 @@ not part of this format.
   Hadamard-conjugated calibration Hessian with our `sigma_reg`), unchanged from MCG / MUL1. The tile encoder is
   FITQ's split-trellis beam Viterbi (vendored `pmsplit.cu`, Apache-2.0; `keep` = 1024 by default, tail-biting in
   two passes).
+- Encoder speed and bit-exactness against the base kernel are measured by `tests/bench_fitq_encode.py`
+  ([fitq-encode-bench.md](fitq-encode-bench.md)).
 - Rounding for `plain8`: FITQ's rule, `u = clamp(round(w / s) + 128, 1, 255)` with GPTQ feedback one input
   feature at a time through the Cholesky factor of the inverse of the same Hessian, run from the last input
   feature to the first (the direction of our block LDLQ).
