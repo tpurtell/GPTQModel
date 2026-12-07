@@ -1361,7 +1361,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         F->sci[3] = 0;
         F->sci[16] = 0; F->sci[17] = 0; F->sci[18] = 0; F->sci[19] = 0;
         F->sci[11] = (int)u_T0;
-        F->sci[12] = K + (K >> 3);
+        F->sci[12] = K;
         F->sci[13] = 0;
       }
       if (use_l46 && tid < NBIN) F->hist[tid] = 0;
@@ -1409,7 +1409,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
               }
             }
-            atomicAdd(&F->sci[12], max(128, K >> 2));
+            atomicAdd(&F->sci[12], max(64, K >> 3));
             atomicExch(&F->sci[13], 0);
           }
           uint32_t uw = 0;
