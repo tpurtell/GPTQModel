@@ -1359,6 +1359,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       if (tid == 0) {
         F->sci[2] = 0;
         F->sci[3] = 0;
+        F->sci[16] = 0; F->sci[17] = 0; F->sci[18] = 0; F->sci[19] = 0;
         F->sci[11] = (int)u_T0;
         F->sci[12] = K + (K >> 3);
         F->sci[13] = 0;
@@ -1444,23 +1445,39 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       }
       if constexpr (!REF && KSC == 8) {
         if (lane_major) {
-          const int n_items = ((Kcur + 31) >> 5) << 2;
+          // Items are dispatched best-first: one counter per 64-symbol chunk (sci[16..19], free during collection)
+          // walks the 32-rank groups in ascending M, and a warp takes the chunk whose next item has the lowest
+          // bound M_group + e0lb[chunk]. Good hits land first, so L46 tightens T_work early. A counter only grows,
+          // so a stale read gives a lower bound: when all four next items are at or above T_work, every item
+          // left is empty.
+          const int n_groups = (Kcur + 31) >> 5;
           while (true) {
-            int w = 0;
             uint32_t u_tw = u_T0;
-            if (lane == 0) {
-              w = atomicAdd(&F->sci[3], 1);
-              if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
-            }
-            w = __shfl_sync(0xFFFFFFFFu, w, 0);
-            if (w >= n_items) break;
+            if (lane == 0 && use_l46) u_tw = *reinterpret_cast<volatile uint32_t*>(&F->sci[11]);
             float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
-            const int g0 = (w >> 2) << 5;
-            const int i_lo = (w & 3) << 6;
-            if (bM[g0] + F->e0lb[i_lo] >= T_work) {
-              if (i_lo == 0) break;
-              continue;
+            float lbn = QINF;
+            if (lane < 4) {
+              const int gn = *reinterpret_cast<volatile int*>(&F->sci[16 + lane]);
+              if (gn < n_groups) lbn = bM[gn << 5] + F->e0lb[lane << 6];
             }
+            float lbm = lbn;
+            int ch = lane;
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+              const float lo = __shfl_xor_sync(0xFFFFFFFFu, lbm, off);
+              const int co = __shfl_xor_sync(0xFFFFFFFFu, ch, off);
+              if (lo < lbm || (lo == lbm && co < ch)) { lbm = lo; ch = co; }
+            }
+            lbm = __shfl_sync(0xFFFFFFFFu, lbm, 0);
+            ch = __shfl_sync(0xFFFFFFFFu, ch, 0);
+            if (!(lbm < T_work)) break;
+            int gi = 0;
+            if (lane == 0) gi = atomicAdd(&F->sci[16 + ch], 1);
+            gi = __shfl_sync(0xFFFFFFFFu, gi, 0);
+            if (gi >= n_groups) continue;
+            const int g0 = gi << 5;
+            const int i_lo = ch << 6;
+            if (bM[g0] + F->e0lb[i_lo] >= T_work) continue;
             const float em3 = F->scf[3];
             const int j = g0 + lane;
             const int s = (j < Kcur) ? (int)j_slot[j] : -1;
@@ -1480,6 +1497,8 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
             // c0..c2) are the leader's: only c3 differs per member, and cost_m = M_m + (((e0 + e1) + e2) + e3_m)
             // is the same fp32 sum as step_err_tail3.
             for (int i = i_lo; i < i_lo + 64; i += 4) {
+              // T_work only shrinks (atomicMin in L46); pick up other warps' tightening every iteration.
+              if (use_l46) T_work = __uint_as_float(*reinterpret_cast<volatile uint32_t*>(&F->sci[11]));
               const float4 lb4 = *reinterpret_cast<const float4*>(&F->e0lb[i]);
               act = act && (M + lb4.x < T_work);
               if (!__any_sync(0xFFFFFFFFu, act)) break;
