@@ -7,6 +7,10 @@ Measures, on one CUDA device, for fixed deterministic inputs:
 * kernel: ``fitq.encode_tiles(X, code, keep)`` (both tail-biting beam passes of the vendored
   ``fitq_pmsplit.cu`` kernel plus their glue) on one LDLQ block's worth of tiles of each projection shape,
   CUDA events, warmup + N repeats, median and min ms, tiles/s;
+* batch: one LDLQ step of every routed expert of a layer in one encoder call (gate + up of all 288 experts, or
+  all 288 down projections): ``fitq.encode_tiles_batch(X, code, keep, segments=...)`` when the tree has it, else
+  ``encode_tiles`` looped per projection (the base); MUL1's ``quantize_tiles`` looped per projection is the
+  reference line;
 * e2e: ``gptqmodel.utils.glm5_core.quantize_projection`` (the quantizer entry, which dispatches to
   ``fitq.quantize_fitq``) on a whole projection, seconds per projection, with MUL1 on the same weight and
   Hessian as the reference line.
@@ -17,7 +21,9 @@ Inputs are generated from integer hashing (splitmix64 + Irwin-Hall, exact in fp6
 on every host; their hashes are part of the golden too.
 
 The contract with entrants: keep ``fitq.encode_tiles(X, code, keep)`` and
-``glm5_core.quantize_projection(..., codebook="fitq", fitq_keep=keep)`` callable as at 5583e1768.
+``glm5_core.quantize_projection(..., codebook="fitq", fitq_keep=keep)`` callable as at 5583e1768; optionally add
+``fitq.encode_tiles_batch(X, code, keep, *, segments)`` (reference: GPTQModel work/claude/fitq-enc-bench), whose
+output must equal ``torch.cat`` of ``encode_tiles`` over the segments.
 """
 from __future__ import annotations
 
@@ -52,6 +58,13 @@ SHAPES = {
     "core_q_b": dict(shape=(16384, 1536), code=6, what="self_attn.q_b_proj"),
 }
 KEEPS = (1024, 2048)
+N_ROUTED_EXPERTS = 288  # GLM-5.3-Flash text_config.n_routed_experts (per MoE layer)
+BATCHES = {  # one LDLQ step (16 input rows) of every routed expert projection of one layer, one encoder call
+    "layer_gate_up": dict(proj=(2048, 4096), n_proj=2 * N_ROUTED_EXPERTS, code=4,
+                          what="gate_proj + up_proj of all 288 routed experts"),
+    "layer_down": dict(proj=(4096, 2048), n_proj=N_ROUTED_EXPERTS, code=4,
+                       what="down_proj of all 288 routed experts"),
+}
 REAL = {  # fixture key prefix -> (weight key, hessian key)
     "real_e241_gate": ("gate_proj.weight", "gate_up"),
     "real_e241_down": ("down_proj.weight", "down"),
@@ -227,6 +240,8 @@ def main():
     ap.add_argument("--cases", default="", help="comma-separated substrings; a case runs if any matches")
     ap.add_argument("--skip-e2e", action="store_true")
     ap.add_argument("--skip-kernel", action="store_true")
+    ap.add_argument("--skip-batch", action="store_true")
+    ap.add_argument("--batch-reps", type=int, default=3)
     ap.add_argument("--kernel-warmup", type=int, default=2)
     ap.add_argument("--kernel-reps", type=int, default=10)
     ap.add_argument("--e2e-reps", type=int, default=3)
@@ -243,7 +258,7 @@ def main():
               f"in {time.perf_counter() - t:.0f}s (build root {os.environ.get('GPTQMODEL_EXLLAMAV3_BUILD_ROOT')})")
         sys.exit(0 if ok else 1)
     if a.quick:
-        a.kernel_reps, a.e2e_reps, a.mul1_reps, a.kernel_warmup = 3, 1, 1, 1
+        a.kernel_reps, a.e2e_reps, a.mul1_reps, a.kernel_warmup, a.batch_reps = 3, 1, 1, 1, 1
     pats = [p for p in a.cases.split(",") if p]
     selected = (lambda cid: any(p in cid for p in pats)) if pats else (lambda cid: True)
 
@@ -318,6 +333,65 @@ def main():
             del X, st
         samples.append(dict(at="after-kernel", gpu=gpu_sample()))
 
+    if not a.skip_batch:
+        Q = importlib.import_module("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
+        batch_api = getattr(F, "encode_tiles_batch", None)
+        api = "encode_tiles_batch" if batch_api is not None else "loop:encode_tiles"
+        for bi, (name, spec) in enumerate(BATCHES.items()):
+            code = spec["code"]
+            ids = [f"batch/{name}/t{code}/k{keep}" for keep in KEEPS]
+            if not any(selected(cid) for cid in ids):
+                continue
+            out_f, in_f = spec["proj"]
+            per = out_f // 16
+            segs = [per] * spec["n_proj"]
+            B = sum(segs)
+            X = tiles_input(B, 90001 + 1000 * bi).to(dev)
+            in_h = xxh(X)
+            c = F.CODES[code]
+            X2 = X.reshape(B, 256)
+            qa = {"K": code, "mul1": True}
+
+            def mul1_loop():
+                return torch.cat([Q.quantize_tiles(X2[o:o + per], qa)[1] for o in range(0, B, per)])
+
+            mms, midx = time_cuda(mul1_loop, 0, a.mul1_reps)
+            m_s = stats([x / 1e3 for x in mms])
+            m_h = xxh(midx)
+            del midx
+            for keep, cid in zip(KEEPS, ids):
+                if not selected(cid):
+                    continue
+                if batch_api is not None:
+                    fn = lambda: batch_api(X, c, keep, segments=segs)  # noqa: E731
+                else:
+                    fn = lambda: torch.cat([F.encode_tiles(X[o:o + per], c, keep)  # noqa: E731
+                                            for o in range(0, B, per)])
+                ms, st = time_cuda(fn, 0, a.batch_reps)
+                ok_tb = bool(F.check_tailbiting(st))
+                out_h = xxh(st)
+                del st
+                s_ = stats([x / 1e3 for x in ms])
+                row = dict(id=cid, kind="batch", shape_name=name, what=spec["what"], shape=[out_f, in_f],
+                           projections=spec["n_proj"], code=f"t{code}", keep=keep, tiles=B, api=api,
+                           batch_s=s_, tiles_per_s=B / s_["median"], tiles_per_s_best=B / s_["min"],
+                           ldlq_steps_per_layer=in_f // 16, layer_est_s=s_["median"] * (in_f // 16),
+                           mul1_batch_s=m_s, mul1_api="loop:quantize_tiles", mul1_xxh=m_h,
+                           fitq_over_mul1=s_["median"] / m_s["median"], tailbiting=ok_tb,
+                           input_xxh=in_h, output_xxh=out_h, **verdict(cid, in_h, out_h))
+                if not ok_tb:
+                    row["exact"] = "FAIL-tailbiting"
+                b = base.get(cid)
+                if b:
+                    row["speedup_vs_base"] = b["batch_s"]["median"] / s_["median"]
+                cases.append(row)
+                print(f"[batch]  {cid:30s} {spec['n_proj']}x{per} = {B} tiles  median {s_['median']:7.2f} s  "
+                      f"min {s_['min']:7.2f} s  {row['tiles_per_s']:8.0f} tiles/s  MUL1 {m_s['median']:6.2f} s  "
+                      f"layer est {row['layer_est_s']:7.0f} s  {api}  exact={row['exact']}", flush=True)
+            del X, X2
+            torch.cuda.empty_cache()
+        samples.append(dict(at="after-batch", gpu=gpu_sample()))
+
     if not a.skip_e2e:
         mul1 = {}
         for cid, name, shape, code, keep, fx in e2e_cases(selected, fixture):
@@ -380,7 +454,7 @@ def main():
     result = dict(schema=SCHEMA, label=a.label or a.sha, tool=a.tool, env=env, base_sha=BASE_SHA,
                   golden=str(a.golden), baseline=str(a.baseline) if a.baseline else None,
                   settings=dict(kernel_warmup=a.kernel_warmup, kernel_reps=a.kernel_reps, e2e_reps=a.e2e_reps,
-                                mul1_reps=a.mul1_reps, cases=a.cases, fixture=str(a.fixture) if a.fixture else None),
+                                mul1_reps=a.mul1_reps, batch_reps=a.batch_reps, cases=a.cases, fixture=str(a.fixture) if a.fixture else None),
                   gpu_samples=samples, cases=cases, exact_all=not fails, hard_fail=hard,
                   not_exact_or_unchecked=fails)
     (a.out / "results.json").write_text(json.dumps(result, indent=1))
@@ -420,6 +494,8 @@ def markdown(r) -> str:
 
     for c in r["cases"]:
         sp = f(c.get("speedup_vs_base"), 3) + ("x" if c.get("speedup_vs_base") else "")
+        if c["kind"] == "batch":
+            continue
         if c["kind"] == "kernel":
             L.append(f"| {c['id']} | {c['tiles']} | {f(c['kernel_ms']['median'])} / {f(c['kernel_ms']['min'])} "
                      f"| {c['tiles_per_s']:.0f} | - | - | - | - | - | {sp} | {c['exact']} |")
@@ -427,6 +503,20 @@ def markdown(r) -> str:
             L.append(f"| {c['id']} | {c['tiles']} | - | - | {f(c['e2e_s']['median'])} / {f(c['e2e_s']['min'])} "
                      f"| {c['tiles_per_s']:.0f} | {f(c['mul1_s']['median'])} | {f(c['fitq_over_mul1'], 1)}x "
                      f"| {f(c.get('kernel_share_est'))} | {sp} | {c['exact']} |")
+    bt = [c for c in r["cases"] if c["kind"] == "batch"]
+    if bt:
+        L += ["", "Batch = one LDLQ step (16 input rows) of every routed expert projection of one layer in one encoder "
+              "call (`encode_tiles_batch`, or `encode_tiles` looped per projection when the tree lacks it); layer est = "
+              "batch s x LDLQ steps per projection; MUL1 = `quantize_tiles` looped per projection on the same tiles.", "",
+              "| case | projections x tiles | encoder | batch s (med / min) | tiles/s | layer est s | MUL1 batch s "
+              "| FITQ/MUL1 | speedup vs base | exact |",
+              "|---|---|---|---:|---:|---:|---:|---:|---:|---|"]
+        for c in bt:
+            sp = f(c.get("speedup_vs_base"), 3) + ("x" if c.get("speedup_vs_base") else "")
+            L.append(f"| {c['id']} | {c['projections']} x {c['tiles'] // c['projections']} | {c['api']} "
+                     f"| {f(c['batch_s']['median'])} / {f(c['batch_s']['min'])} | {c['tiles_per_s']:.0f} "
+                     f"| {c['layer_est_s']:.0f} | {f(c['mul1_batch_s']['median'])} | {f(c['fitq_over_mul1'], 1)}x "
+                     f"| {sp} | {c['exact']} |")
     return "\n".join(L) + "\n"
 
 

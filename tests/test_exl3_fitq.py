@@ -161,6 +161,21 @@ def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
     assert torch.equal(F.decode_tiles(tile).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_encode_tiles_batch_equals_per_projection_encodes(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    code = F.CODES[4]
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).to(device)
+    B = X.shape[0]
+    segments = [B // 2, 0, B - B // 2]
+    looped = torch.cat([F.encode_tiles(X[:B // 2], code, 64), F.encode_tiles(X[B // 2:], code, 64)])
+    assert torch.equal(F.encode_tiles_batch(X, code, 64, segments=segments), looped)
+    assert torch.equal(F.encode_tiles_batch(X, code, 64), F.encode_tiles(X, code, 64))
+    with pytest.raises(ValueError):
+        F.encode_tiles_batch(X, code, 64, segments=[B - 1])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_encoder_fast_equals_reference_and_golden(bits):

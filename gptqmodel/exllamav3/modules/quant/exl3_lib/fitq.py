@@ -428,6 +428,31 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
     return torch.cat(out) if len(out) > 1 else out[0]
 
 
+def encode_tiles_batch(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *,
+                       segments: list[int] | tuple[int, ...] | None = None) -> torch.Tensor:
+    """Encode one LDLQ step of several projections at once: X [B, 64, 4] is the concatenation of each projection's
+    tiles (segments = tile count per projection, summing to B). Returns states [B, 64] int64, bit-identical to
+    concatenating `encode_tiles` of every segment (tiles are independent sequences, so a batched kernel may
+    group them freely).
+
+    This is the multi-projection entry point a batched quantizer (several experts per launch) calls. The
+    reference here loops per projection; a faster encoder may replace it with fewer, larger launches, as long as
+    the result stays bit-identical."""
+    if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
+        raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
+    segments = [X.shape[0]] if segments is None else [int(s) for s in segments]
+    if any(s < 0 for s in segments) or sum(segments) != X.shape[0]:
+        raise ValueError("segments must be non-negative tile counts summing to X.shape[0]")
+    out, o = [], 0
+    for s in segments:
+        if s:
+            out.append(encode_tiles(X[o:o + s], code, keep))
+        o += s
+    if not out:
+        return torch.empty(0, X.shape[1], dtype=torch.int64, device=X.device)
+    return torch.cat(out) if len(out) > 1 else out[0]
+
+
 def check_tailbiting(states: torch.Tensor) -> bool:
     s = states & M32
     return bool(((s >> _KSC) == (torch.roll(s, 1, dims=1) & _MASKG)).all())
