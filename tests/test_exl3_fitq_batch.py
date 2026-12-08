@@ -77,14 +77,15 @@ def test_batch_ldlq_matches_per_matrix_and_hands_unsettled_tiles_back():
     Ls = []
     for _ in weights:
         A = torch.randn(256, 256, generator=g) / 64
-        Ls.append(torch.tril(A, diagonal=-1).T.contiguous().cuda())    # strictly upper, as the block LDL factor
+        Ls.append(torch.tril(A, diagonal=-1).contiguous().cuda())      # zero diagonal: later rows feed earlier
     batched = F._ldlq_split_batch(weights, Ls, code, 512)
     for w, L, (wq, tr, sr) in zip(weights, Ls, batched):
         wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(w, L, code, 512, direct_trellis=True)
         assert torch.equal(wq.view(torch.int32), wq_ref.view(torch.int32))
         assert torch.equal(tr, tr_ref) and torch.equal(sr.view(torch.int32), sr_ref.view(torch.int32))
-    # A tile the beam kernel cannot settle sends the whole batch back for the per-matrix (pmsplit) retry.
-    weights[1][37, 5] = 2e15
+    # A tile the beam kernel cannot settle (a target near 1e18 row scales, fed back from a later row) sends the
+    # whole batch back for the per-matrix (pmsplit) retry.
+    Ls[1][200, 100] = 1e18
     assert F._ldlq_split_batch(weights, Ls, code, 512) is None
 
 
