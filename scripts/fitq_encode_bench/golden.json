@@ -1,5 +1,126 @@
 {
  "arch": {
+  "sm120": {
+   "cases": {
+    "e2e/core_q_a/t6/k1024": {
+     "input": "1431619c5367f74273bac3ea0c0b6667:4096:0",
+     "output": "94a61dbe7b71d8b14b4b0294c7319506"
+    },
+    "e2e/core_q_a/t6/k2048": {
+     "input": "1431619c5367f74273bac3ea0c0b6667:4096:0",
+     "output": "f1053dc3a49764e2340fdc80eb03a644"
+    },
+    "e2e/core_q_b/t6/k1024": {
+     "input": "369ddd4354aa023ba258e1f5bd62ba0a:4096:0",
+     "output": "87437e0cc62aa34214edb70146ac2154"
+    },
+    "e2e/core_q_b/t6/k2048": {
+     "input": "369ddd4354aa023ba258e1f5bd62ba0a:4096:0",
+     "output": "3333e72600d7b0fe8aa7c86739e18f98"
+    },
+    "e2e/exp_down/t4/k1024": {
+     "input": "7b8665faa3754adb248b389d9193459c:4096:0",
+     "output": "8053cf313a2659e1a2ece94f40a7243b"
+    },
+    "e2e/exp_down/t4/k2048": {
+     "input": "7b8665faa3754adb248b389d9193459c:4096:0",
+     "output": "930dbeb7c4d3f937e184abcc5c9811ab"
+    },
+    "e2e/exp_gate_up/t4/k1024": {
+     "input": "e287263dc20e422dffe054e517002d28:4096:0",
+     "output": "4022c5889dbd5d0fc81acce5e036f0d1"
+    },
+    "e2e/exp_gate_up/t4/k2048": {
+     "input": "e287263dc20e422dffe054e517002d28:4096:0",
+     "output": "221cb6d93ef8bf8556c6d984ce398682"
+    },
+    "e2e/real_e241_down/t4/k1024": {
+     "input": "170b60b8fb8c1788ded3656a815ef423:1024:718",
+     "output": "0188f322232afdd6a453be61f3539114"
+    },
+    "e2e/real_e241_down/t4/k2048": {
+     "input": "170b60b8fb8c1788ded3656a815ef423:1024:718",
+     "output": "bb05a83914cff1fb8b233f39b2568968"
+    },
+    "e2e/real_e241_gate/t4/k1024": {
+     "input": "1885619849ab1458be981301f138c7e4:1024:718",
+     "output": "00dbdbb420e8a3222a3eb1fc5c8f85aa"
+    },
+    "e2e/real_e241_gate/t4/k2048": {
+     "input": "1885619849ab1458be981301f138c7e4:1024:718",
+     "output": "c849d93ef5da5334edb090bbe1b662f5"
+    },
+    "kernel/core_q_a/t4/k1024": {
+     "input": "7c3eb746c10e6f000c1e4abc6961ec43",
+     "output": "dd153eb953d62649bfdf722dd2447f99"
+    },
+    "kernel/core_q_a/t4/k2048": {
+     "input": "7c3eb746c10e6f000c1e4abc6961ec43",
+     "output": "a576713b6774755e8fed05e4dd81718b"
+    },
+    "kernel/core_q_a/t6/k1024": {
+     "input": "7c3eb746c10e6f000c1e4abc6961ec43",
+     "output": "5f496a477aa5a8ac13c8883f0ad7c082"
+    },
+    "kernel/core_q_a/t6/k2048": {
+     "input": "7c3eb746c10e6f000c1e4abc6961ec43",
+     "output": "3f6fd9c405e8036019c039244d8d4532"
+    },
+    "kernel/core_q_b/t4/k1024": {
+     "input": "6ce3ca567070027c14e13b3c6bca5834",
+     "output": "be1c32e4da147409812764e1060ee202"
+    },
+    "kernel/core_q_b/t4/k2048": {
+     "input": "6ce3ca567070027c14e13b3c6bca5834",
+     "output": "ebe797c712106933eb13d1cd2f8cde93"
+    },
+    "kernel/core_q_b/t6/k1024": {
+     "input": "6ce3ca567070027c14e13b3c6bca5834",
+     "output": "b0516bde21f51208a6a0ca23ed681984"
+    },
+    "kernel/core_q_b/t6/k2048": {
+     "input": "6ce3ca567070027c14e13b3c6bca5834",
+     "output": "22440336ad5143eb0dce47c54a112375"
+    },
+    "kernel/exp_down/t4/k1024": {
+     "input": "2be0cdaa9a13431e7b77d2841a9f4b5f",
+     "output": "080a26f185d4f8461f86efba187d7ccf"
+    },
+    "kernel/exp_down/t4/k2048": {
+     "input": "2be0cdaa9a13431e7b77d2841a9f4b5f",
+     "output": "c4db65448a41eab860a67c93a1feffc6"
+    },
+    "kernel/exp_down/t6/k1024": {
+     "input": "2be0cdaa9a13431e7b77d2841a9f4b5f",
+     "output": "9ed0dbeffdc321fed7587fa8e1e65222"
+    },
+    "kernel/exp_down/t6/k2048": {
+     "input": "2be0cdaa9a13431e7b77d2841a9f4b5f",
+     "output": "6ba2896f6c7faca5865df533d78991fa"
+    },
+    "kernel/exp_gate_up/t4/k1024": {
+     "input": "42b30ba1bbaba9cdda1ec30c19dc82b4",
+     "output": "2f55d8e3ede9ced824ccee2159d64c3d"
+    },
+    "kernel/exp_gate_up/t4/k2048": {
+     "input": "42b30ba1bbaba9cdda1ec30c19dc82b4",
+     "output": "e8ab64d74d5e4f8407aa43e3a6a2b26a"
+    },
+    "kernel/exp_gate_up/t6/k1024": {
+     "input": "42b30ba1bbaba9cdda1ec30c19dc82b4",
+     "output": "cfafcbc2190a8a1aba4e7c840e103dd2"
+    },
+    "kernel/exp_gate_up/t6/k2048": {
+     "input": "42b30ba1bbaba9cdda1ec30c19dc82b4",
+     "output": "689a9c0101994347440ea8a7eb61c5ed"
+    }
+   },
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+   "hash": "xxh3_128",
+   "host": "maxq",
+   "sha": "5583e1768be2",
+   "torch": "2.15.0+cu132"
+  },
   "sm121": {
    "cases": {
     "e2e/core_q_a/t6/k1024": {
