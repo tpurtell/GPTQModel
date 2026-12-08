@@ -237,7 +237,7 @@ def _codebook_markers() -> list[str]:
     return [m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None]
 
 
-def validate_fitq_tensors(tensors, *, name: str = "tensor") -> int:
+def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False) -> int:
     """The one fail-closed check of a packed MC-FITQ tensor set (docs/exl3-fitq-layout.md); returns K.
 
     `tensors` maps EXL3 suffixes to tensors (absent or None = not stored). Every loader and reconstruction
@@ -247,7 +247,12 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor") -> int:
       - `fitq` is one int32 equal to K;
       - `suh` is fp16 [in] of exactly +-1; `svh` is fp16 [out] of exactly +-1 or 0;
       - `fitq_srow` is fp16 [out], finite and > 0;
-      - all of them are materialized on one device."""
+      - all of them are materialized on one device.
+
+    Only storage metadata callers may pass allow_meta=True. If any required
+    tensor is meta, validate the layout and infer K from the packed width;
+    actual values must be validated again after materialization before decoding.
+    Fully materialized sets always undergo the complete validation."""
     def fail(why):
         raise ValueError(f"invalid MC-FITQ tensors for `{name}`: {why}")
 
@@ -259,11 +264,12 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor") -> int:
         t = tensors.get(key)
         if not isinstance(t, torch.Tensor):
             fail(f"`{key}` is missing")
-        if t.device.type == "meta":
+        if not allow_meta and t.device.type == "meta":
             fail(f"`{key}` is not materialized")
         parts[key] = t
     trellis, suh, svh, marker, srow = (parts[k] for k in ("trellis", "suh", "svh", "fitq", "fitq_srow"))
-    if len({t.device for t in parts.values()}) != 1:
+    metadata_only = allow_meta and any(t.device.type == "meta" for t in parts.values())
+    if not metadata_only and len({t.device for t in parts.values()}) != 1:
         fail("tensors are on different devices")
     if trellis.dtype != torch.int16 or trellis.ndim != 3 or trellis.shape[-1] not in (64, 96, 128):
         fail("`trellis` must be int16 [in/16, out/16, 16*K] with K in (4, 6, 8)")
@@ -273,15 +279,21 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor") -> int:
         fail("stored dimensions must be positive multiples of 128")
     if marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,)):
         fail("`fitq` must be one int32")
+    if suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,):
+        fail("`suh` must be fp16 [in] of +-1")
+    if svh.dtype != torch.float16 or tuple(svh.shape) != (outputs,):
+        fail("`svh` must be fp16 [out] of +-1 or 0")
+    if srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,):
+        fail("`fitq_srow` must be fp16 [out], finite and positive")
+    if metadata_only:
+        return bits
     if int(marker.reshape(()).item()) != bits:
         fail(f"`fitq` marker {int(marker.reshape(()).item())} does not match the packed width K={bits}")
-    if suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,) or not bool((suh.abs() == 1).all()):
+    if not bool((suh.abs() == 1).all()):
         fail("`suh` must be fp16 [in] of +-1")
-    if (svh.dtype != torch.float16 or tuple(svh.shape) != (outputs,)
-            or not bool(((svh.abs() == 1) | (svh == 0)).all())):
+    if not bool(((svh.abs() == 1) | (svh == 0)).all()):
         fail("`svh` must be fp16 [out] of +-1 or 0")
-    if (srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,)
-            or not bool((torch.isfinite(srow) & (srow > 0)).all())):
+    if not bool((torch.isfinite(srow) & (srow > 0)).all()):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
     return bits
 

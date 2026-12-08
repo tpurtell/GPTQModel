@@ -361,11 +361,16 @@ class ExllamaV3TorchLinear(nn.Module):
             self._validate_fitq()
         return name
 
-    def _validate_fitq(self) -> int:
-        """Run the central MC-FITQ validator on the current buffers (once per buffer set); returns K."""
+    def _validate_fitq(self, *, allow_meta: bool = False) -> int:
+        """Return K after validating the current buffers; cache only complete value checks."""
         from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
+        # Metadata-only validation is intentionally uncached: materialization
+        # must run the full check, not reuse a successful shape check.
+        if allow_meta and any(value is not None and value.device.type == "meta"
+                              for value in tensors.values()):
+            return validate_fitq_tensors(tensors, name=self.name, allow_meta=True)
         signature = tuple(
             (id(value), None if value is None or value.is_inference() else value._version)
             for value in tensors.values()
@@ -679,8 +684,8 @@ class ExllamaV3TorchLinear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        if self._codebook_name() == "fitq":
-            entry["codebook"] = get_codebook("fitq").code(self._validate_fitq())
+        if stored_codebook(self).name == "fitq":
+            entry["codebook"] = get_codebook("fitq").code(self._validate_fitq(allow_meta=True))
 
         return entry
 

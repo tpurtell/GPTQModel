@@ -271,6 +271,57 @@ def test_torch_linear_decodes_fitq(bits):
     assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
 
 
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_fitq_storage_entry_meta_shell(bits):
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    # Metadata-only shells have no storage values; use the documented layout,
+    # not fabricated materialized quantized values.
+    stored_tensors = {
+        "p.trellis": {"shape": [8, 8, 16 * bits], "torch_dtype": "int16"},
+        "p.suh": {"shape": [128], "torch_dtype": "float16"},
+        "p.svh": {"shape": [128], "torch_dtype": "float16"},
+        "p.fitq": {"shape": [], "torch_dtype": "int32"},
+        "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
+    }
+    for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
+        layer = cls(in_features=128, out_features=128, name="p",
+                    tensor_storage={"stored_tensors": stored_tensors})
+        entry = layer.tensor_storage_entry()
+        assert entry["stored_tensors"] == stored_tensors
+        assert entry["bits_per_weight"] == bits
+        assert entry["codebook"] == F.CODEBOOK_NAMES[bits]
+        with pytest.raises(ValueError, match="not materialized"):
+            F.validate_fitq_tensors(dict(layer.named_buffers()))
+        # Even metadata must have the correct structural FITQ layout.
+        layer.fitq_srow = layer.fitq_srow[:-1]
+        with pytest.raises(ValueError, match="fitq_srow"):
+            layer.tensor_storage_entry()
+
+
+def test_fitq_meta_storage_validation_is_not_materialized_validation():
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    packed = _packed(4)
+    for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
+        materialized = cls.from_tensors(in_features=128, out_features=128, name="p", tensors=packed)
+        entry = materialized.tensor_storage_entry()
+        shell = cls(in_features=128, out_features=128, name="p", tensor_storage=entry)
+        assert shell.tensor_storage_entry() == entry
+        # Partially materialized shells also preserve the checkpoint geometry.
+        shell.fitq = packed["fitq"].clone()
+        assert shell.tensor_storage_entry() == entry
+        for name, value in packed.items():
+            setattr(shell, name, value.clone())
+        assert shell.tensor_storage_entry() == entry
+        # A metadata lookup must not cache a successful check of values.
+        shell.fitq = packed["fitq"] + 2
+        with pytest.raises(ValueError, match="does not match the packed width"):
+            shell.tensor_storage_entry()
+
+
 def _malformed():
     half = lambda v: torch.tensor(v, dtype=torch.float16)
     def edit(key, fn):

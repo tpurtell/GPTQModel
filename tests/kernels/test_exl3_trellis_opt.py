@@ -104,6 +104,16 @@ def test_quantize_cu_shared_stream_pair_and_poison_guards():
     assert text.count("out_idx[ri] = 0;") >= 3
 
 
+def test_quantize_tile_operand_device_preflight_contract():
+    """All raw launch operands are validated before the device guard."""
+    text = (Path(__file__).resolve().parents[2] / "gptqmodel_ext" / "exllamav3" /
+            "quant" / "quantize.cu").read_text(encoding="utf-8")
+    preflight = text.split("void quantize_tiles\n", 1)[1].split("OptionalCUDAGuard", 1)[0]
+    assert "TORCH_CHECK(input_tiles.is_cuda()" in preflight
+    for operand in ("output_tiles", "output_indices", "temp_costs", "temp_edges"):
+        assert f"TORCH_CHECK({operand}.device() == input_tiles.device()" in preflight
+
+
 def test_exl3_allocator_and_concurrency_hardening_contracts():
     """Verify CPU-side source contracts for Item #305 / #287 hardening:
     1. StreamStatusCache uses PyTorch caching-allocator Tensor (no raw cudaMalloc/cudaFree).
@@ -337,10 +347,9 @@ def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: fl
     with pytest.raises(RuntimeError, match="non-finite"):
         exl3_q.quantize_tiles(bad_src, {"K": K, "codebook": "mul1"})
 
-    # Direct async C++ op boundary must fail closed by poisoning every non-finite
-    # (and unresolved saturated) tile with all-qNaN weights and zeroed indices
-    # (never leaking pre-filled sentinels or stale finite values) and clearing
-    # stream status cleanly.
+    # Direct async C++ op boundary must poison each non-finite tile without
+    # affecting the finite saturated tile's rescaled retry. The finite subset
+    # must match an isolated launch, independent of the poisoned tile.
     bad_mixed = bad_src.clone()
     bad_mixed[2].fill_(500.0)
     edges = 65536 >> K
@@ -352,8 +361,11 @@ def test_quantize_tiles_nonfinite_inputs_fail_closed_cleanly(K: int, bad_val: fl
     torch.cuda.synchronize()
     assert torch.isnan(out[1]).all(), f"Expected all-NaN fail-closed output on bad tile K={K}"
     assert (idx[1] == 0).all(), f"Expected zeroed indices on bad tile K={K}"
-    assert torch.isnan(out[2]).all(), f"Expected all-NaN fail-closed output on saturated tile in bad batch K={K}"
-    assert (idx[2] == 0).all(), f"Expected zeroed indices on saturated tile in bad batch K={K}"
+    finite_out, finite_idx = exl3_q.quantize_tiles(bad_mixed[[0, 2]], {"K": K, "codebook": "mul1"})
+    torch.cuda.synchronize()
+    assert torch.equal(out[[0, 2]], finite_out)
+    assert torch.equal(idx[[0, 2]], finite_idx)
+    _assert_tail_biting_and_packed_consistency(out[[0, 2]], idx[[0, 2]], K, "mul1")
 
     # Subsequent valid launch in the same process must succeed cleanly.
     ok_out, ok_idx = exl3_q.quantize_tiles(src, {"K": K, "codebook": "mul1"})

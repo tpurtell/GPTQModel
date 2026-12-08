@@ -1232,29 +1232,8 @@ void quantize_tiles_rescaled_kernel
     __syncthreads();
 
     const int thread = threadIdx.x;
-    // If any tile in the batch had non-finite (NaN/Inf) inputs, poison every
-    // non-finite tile with qNaN weights and zeroed indices (fail-closed)
-    // and clear the stream flag for the next call.
-    if ((flags & EXL3_STATUS_NONFINITE) != 0)
-    {
-        for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx)
-        {
-            const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
-            const int bad = (thread < 256) ? (!isfinite(input_tile[thread])) : 0;
-            if (__syncthreads_or(bad))
-            {
-                if (thread < 256)
-                {
-                    const size_t out_off = (size_t) 256 * tile_idx + thread;
-                    output_tiles_ptr[out_off] = __int_as_float(0x7fc00000);
-                    output_indices_ptr[out_off] = 0;
-                }
-                __syncthreads();
-            }
-        }
-        if (thread == 0) *status_flags = 0;
-        return;
-    }
+    // The fast kernel already poisoned non-finite tiles. A non-finite tile
+    // must not suppress the bounded retry of another, finite saturated tile.
     if ((flags & EXL3_STATUS_SATURATED) == 0)
     {
         if (thread == 0) *status_flags = 0;
@@ -1282,6 +1261,14 @@ void quantize_tiles_rescaled_kernel
 
         const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
         uint16_t* output_indices = output_indices_ptr + (size_t) 256 * tile_idx;
+
+        // Both failure modes produce a NaN sentinel. Keep the non-finite
+        // tile poisoned, and retry only finite tiles that saturated.
+        if ((flags & EXL3_STATUS_NONFINITE) != 0)
+        {
+            const int bad = (thread < 256) ? (!isfinite(input_tile[thread])) : 0;
+            if (__syncthreads_or(bad)) continue;
+        }
 
         double m_val = 0.0;
         if (thread < 256)
@@ -1545,6 +1532,12 @@ void quantize_tiles
     bool mul1
 )
 {
+    TORCH_CHECK(input_tiles.is_cuda(), "input_tiles must be CUDA/HIP");
+    TORCH_CHECK(output_tiles.device() == input_tiles.device(), "output_tiles must be on input_tiles' device");
+    TORCH_CHECK(output_indices.device() == input_tiles.device(), "output_indices must be on input_tiles' device");
+    TORCH_CHECK(temp_costs.device() == input_tiles.device(), "temp_costs must be on input_tiles' device");
+    TORCH_CHECK(temp_edges.device() == input_tiles.device(), "temp_edges must be on input_tiles' device");
+
     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
     const c10::cuda::CUDAStream cuda_stream = at::cuda::getCurrentCUDAStream();
     cudaStream_t stream = cuda_stream.stream();

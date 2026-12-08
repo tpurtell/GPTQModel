@@ -236,17 +236,18 @@ class ExllamaV3Linear(nn.Module):
             if tensor is not None and tensor.is_floating_point() and tensor.dtype != torch.half:
                 setattr(self, buffer_name, tensor.half())
 
-    def _validate_fitq(self) -> Optional[int]:
+    def _validate_fitq(self, *, allow_meta: bool = False) -> Optional[int]:
         """K of a valid MC-FITQ buffer set, None when the buffers belong to another codebook.
 
         Either `fitq` or `fitq_srow` selects FITQ (``stored_codebook``), so a set that lost its marker is
-        refused by the central validator instead of being decoded with another codebook."""
+        refused by the central validator instead of being decoded with another codebook.
+        Metadata export may explicitly allow meta buffers; runtime validation may not."""
         if stored_codebook(self).name != "fitq":
             return None
         from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
-        return validate_fitq_tensors(tensors, name=self.name)
+        return validate_fitq_tensors(tensors, name=self.name, allow_meta=allow_meta)
 
     def _ensure_inner(self) -> "LinearEXL3":
         trellis = getattr(self, "trellis", None)
@@ -388,7 +389,7 @@ class ExllamaV3Linear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        fitq_bits = self._validate_fitq()
+        fitq_bits = self._validate_fitq(allow_meta=True)
         if fitq_bits is not None:
             entry["codebook"] = get_codebook("fitq").code(fitq_bits)
 
