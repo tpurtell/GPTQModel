@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Profile and bit-compare the k128 Hessian accumulator paths on one CUDA device.
 
-python tests/benchmark_exl3_hessian_accumulator.py [--quick] [--sections order,digest,profile,sweep]
+python tests/benchmark_exl3_hessian_accumulator.py [--quick] [--sections order,digest,sweep,profile]
+
+Set TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0 and NVIDIA_TF32_OVERRIDE=0: some containers enable TF32.
 
 Prints one JSON object per line. Shapes are GLM-5.3-Flash's: dense KDA layers
 (4096 attention/MLP inputs, 8192 o_proj, 12288 down_proj; BF16 rows), the routed
@@ -83,7 +85,7 @@ def section_order(quick):
                  asymmetric=asymmetric[:20], asymmetric_count=len(asymmetric))
 
 
-def accumulate(kernel, width, chunks, max_rows=128, fail_stop=True, **launch):
+def accumulate(kernel, width, chunks, max_rows=128, fail_stop=True):
     acc = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=fail_stop, kernel=kernel)
     for chunk in chunks:
         acc.add(chunk)
@@ -135,7 +137,7 @@ def section_digest(quick):
     emit(section="digest", case="zero-row", identical=digest(empty_fused) == digest(empty_torch))
 
 
-def section_profile(quick, shapes, fused_launch):
+def section_profile(shapes):
     for name, width, dtype, chunk_rows, hessians_per_layer, total_rows in shapes:
         chunk = rows_for(chunk_rows, width, dtype, seed=width)
         adds = max(1, min(8, (1 << 30) // (chunk_rows * width * 64)))
@@ -160,7 +162,7 @@ def section_profile(quick, shapes, fused_launch):
         torch.cuda.empty_cache()
 
 
-def section_sweep(quick):
+def section_sweep():
     configs = []
     for block in (32, 64):
         for block_k in (16, 32):
@@ -212,7 +214,7 @@ def main():
     if "digest" in sections:
         section_digest(args.quick)
     if "sweep" in sections:
-        section_sweep(args.quick)
+        section_sweep()
     if "profile" in sections:
         # name, width, dtype, rows per add, Hessians of this shape per layer, rows per Hessian
         shapes = [
@@ -224,7 +226,7 @@ def main():
             ("expert-in", 4096, torch.float32, 2048, 288, EXPERT_ROWS),
             ("expert-down", 2048, torch.float32, 2048, 288, EXPERT_ROWS),
         ]
-        section_profile(args.quick, shapes, None)
+        section_profile(shapes)
 
 
 if __name__ == "__main__":
