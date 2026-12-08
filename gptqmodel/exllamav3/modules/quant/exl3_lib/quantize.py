@@ -1860,7 +1860,8 @@ def quantize_exl3(
                 outer_stream.wait_stream(quant_stream)
 
 
-def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bool = False) -> list:
+def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
+                       swap_to_device: torch.device | None = None, save_reg: str | None = None) -> list:
     """``quantize_exl3`` of several matrices that share one device and codebook, in one call.
 
     entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them; a batched codebook clears the
@@ -1868,6 +1869,8 @@ def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bo
     ``quantize_many`` (FITQ: one fused encoder launch per LDLQ block for all matrices) gets the whole list on
     this thread's quantization stream; any other codebook quantizes each entry in order. Either way the packed
     tensors and every ``quant_args`` are bit-identical to calling ``quantize_exl3`` on each entry in order.
+    ``swap_to_device`` and ``save_reg`` are ``quantize_exl3``'s; when either is given, no entry is batched:
+    each goes through ``quantize_exl3`` with them, in order.
     Returns ``[(weight_q or None, proxy_err, packed tensors)]`` in entry order.
     """
     if not isinstance(entries, list):
@@ -1877,12 +1880,14 @@ def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bo
     codebooks = {codebook_for_quant_args(args).name for _, _, args in entries}
     devices = {str(torch.device(args["devices"][0])) for _, _, args in entries}
     codebook = codebook_for_quant_args(entries[0][2])
-    if len(codebooks) != 1 or len(devices) != 1 or not hasattr(codebook, "quantize_many"):
+    if (len(codebooks) != 1 or len(devices) != 1 or not hasattr(codebook, "quantize_many")
+            or swap_to_device is not None or save_reg):
         out = []
         for index in range(len(entries)):
             weight, H_data, args = entries[index]
             entries[index] = None
-            out.append(quantize_exl3(weight, H_data, args, return_weight_q, verbose=verbose))
+            out.append(quantize_exl3(weight, H_data, args, return_weight_q, verbose=verbose,
+                                     swap_to_device=swap_to_device, save_reg=save_reg))
             del weight, H_data, args
         return out
     unsupported = [args["K"] for _, _, args in entries if not codebook.supports(args["K"])]

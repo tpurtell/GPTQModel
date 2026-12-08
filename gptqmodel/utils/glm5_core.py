@@ -7,6 +7,7 @@ Calibration orchestration and recovery policy remain with the caller.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from pathlib import Path
@@ -125,27 +126,36 @@ PROJECTIONS_MAX_BATCH = 16           # projections staged on the device per batc
 def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, max_batch=PROJECTIONS_MAX_BATCH):
     """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
 
-    Bit-identical to calling ``quantize_projection`` on each pair in order. A codebook with
-    a batched quantizer (FITQ) gets at most ``max_batch`` staged projections per call, each
-    released once validated; any other codebook stages and quantizes one projection at a
-    time. Returns a list of ``(packed, metrics, evidence)`` in input order.
+    Bit-identical to calling ``quantize_projection`` on each pair in order. ``items`` is
+    consumed lazily, at most ``max_batch`` pairs at a time, so a caller's tensors can be
+    freed as their chunk finishes. A codebook with a batched quantizer (FITQ) gets each
+    chunk of two or more pairs in one call, each staged copy released once validated; any
+    other codebook, and a lone pair, is quantized one projection at a time. Returns a list
+    of ``(packed, metrics, evidence)`` in input order.
     """
-    arguments = dict(bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
-                     apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
-    items = list(items)
-    marked = marked_codebook(codebook)
-    if marked is None or not hasattr(marked, "quantize_many") or len(items) < 2:
-        return [quantize_projection(weight, raw_hessian, **arguments) for weight, raw_hessian in items]
     if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
         raise ValueError("max_batch must be a positive integer")
-    results = []
-    for start in range(0, len(items), max_batch):
+    arguments = dict(bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
+                     apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
+    marked = marked_codebook(codebook)
+    size = max_batch if marked is not None and hasattr(marked, "quantize_many") else 1
+    items, results = iter(items), []
+    while True:
+        chunk = list(itertools.islice(items, size))
+        if not chunk:
+            return results
+        if len(chunk) == 1:
+            weight, raw_hessian = chunk.pop()
+            results.append(quantize_projection(weight, raw_hessian, **arguments))
+            del weight, raw_hessian
+            continue
         entries, staged = [], []
-        for weight, raw_hessian in items[start:start + max_batch]:
+        while chunk:
+            weight, raw_hessian = chunk.pop(0)
             working, raw, args, *meta = _projection_inputs(weight, raw_hessian, **arguments)
             entries.append((working, raw, args))
             staged.append((args, *meta))
-            del working, raw
+            del weight, raw_hessian, working, raw
         # The quantizer clears ``entries`` as it takes each one: no staged copy outlives its turn.
         quantized = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
         for index, (_, _, packed) in enumerate(quantized):
@@ -154,7 +164,6 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
             results.append(_projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook))
             del packed, args
         del entries, staged, quantized
-    return results
 
 
 reconstruct_projection = reconstruct_core_projection

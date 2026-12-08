@@ -178,3 +178,44 @@ def test_the_fitq_codebook_honours_swap_to_device_and_save_reg(monkeypatch):
                                               swap_to_device=torch.device("cuda:0"), save_reg="reg.png")
     assert saved == [((256, 256), "reg.png")]
     assert err == err_b and all(torch.equal(packed[k], packed_b[k].to(packed[k].device)) for k in packed)
+
+
+def test_quantize_projections_consumes_items_in_bounded_chunks(monkeypatch):
+    pulled, calls = [], []
+    pairs = [(_weight(256, 256, 800 + i), _raw(256, 850 + i)) for i in range(5)]
+    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq") for w, r in pairs]
+    def lazy():
+        for pair in pairs:
+            pulled.append(1)
+            yield pair
+    real = Q.quantize_exl3_many
+    def recording(entries, **kwargs):
+        calls.append((len(entries), len(pulled)))
+        return real(entries, **kwargs)
+    monkeypatch.setattr(Q, "quantize_exl3_many", recording)
+    batched = glm5_core.quantize_projections(lazy(), bits=4, device="cuda:0", codebook="fitq", max_batch=2)
+    assert calls == [(2, 2), (2, 4)]                       # never more than one chunk pulled ahead; the tail runs alone
+    for a, b in zip(alone, batched):
+        _same(a, b)
+
+
+@pytest.mark.parametrize("codebook", ["fitq", "mul1"])
+def test_max_batch_is_validated_on_every_path(codebook):
+    one = [(_weight(256, 256, 1), _raw(256, 2))]
+    for bad in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="max_batch"):
+            glm5_core.quantize_projections(one, bits=4, device="cuda:0", codebook=codebook, max_batch=bad)
+
+
+def test_placement_or_image_options_take_the_single_entry_path(monkeypatch):
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.codebooks import fitq as plugin
+    monkeypatch.setattr(plugin.FitqCodebook, "quantize_many",
+                        lambda *a, **k: pytest.fail("options given: no entry may be batched"))
+    saved = []
+    monkeypatch.setattr(Q, "save_tensor_image", lambda tensor, path: saved.append(path))
+    expected = [F.quantize_fitq(w, r, a)[2] for w, r, a in _fitq_entries((4, 4), seed=950)]
+    got = Q.quantize_exl3_many(_fitq_entries((4, 4), seed=950), save_reg="reg.png",
+                               swap_to_device=torch.device("cuda:0"))
+    assert saved == ["reg.png", "reg.png"]
+    for packed, (_, _, b) in zip(expected, got):
+        assert all(torch.equal(packed[k], b[k]) for k in packed)
