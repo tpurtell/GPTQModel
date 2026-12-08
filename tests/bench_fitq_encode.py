@@ -373,7 +373,7 @@ def main():
                         return F.encode_tiles(X[lo:hi], c, keep)
                     if var == "fitq_batch_api":
                         return batch_api(X[lo:hi], c, keep, segments=[per] * ((hi - lo) // per))
-                    return Q.quantize_tiles(X2[lo:hi], {"K": code, "mul1": True})[1]
+                    return Q.quantize_tiles(X2[lo:hi], {"K": code, "codebook": "mul1"})[1]
 
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
@@ -419,7 +419,7 @@ def main():
             in_h = xxh(X)
             c = F.CODES[code]
             X2 = X.reshape(B, 256)
-            qa = {"K": code, "mul1": True}
+            qa = {"K": code, "codebook": "mul1"}
 
             def mul1_loop():
                 return torch.cat([Q.quantize_tiles(X2[o:o + per], qa)[1] for o in range(0, B, per)])
