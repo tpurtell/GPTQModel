@@ -190,15 +190,15 @@ def test_fused_kernel_is_bit_identical_to_cublas_products(ieee_fp32, width, dtyp
     if width >= 1536:
         # cuBLAS SIMT SGEMM full products are sequential FMA chains on SM80+.
         assert fused.kernel == "fused"
-    # Strided views and CPU rows take the same products.
-    strided = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
-    for chunk in chunks:
-        strided.add(torch.stack((chunk, chunk), dim=-1)[..., 0])
-    assert torch.equal(_bits(strided), _bits(reference))
-    hosted = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
-    for chunk in chunks:
-        hosted.add(chunk.cpu())
-    assert torch.equal(_bits(hosted), _bits(reference))
+    # Strided views and host rows. cuBLAS picks its kernel from the operand
+    # layout too, so the reference sees the same layout.
+    for layout in (lambda chunk: torch.stack((chunk, chunk), dim=-1)[..., 0], torch.Tensor.cpu):
+        laid = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
+        expected = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="torch")
+        for chunk in chunks:
+            laid.add(layout(chunk))
+            expected.add(layout(chunk))
+        assert torch.equal(_bits(laid), _bits(expected))
 
 
 @cuda
@@ -226,7 +226,7 @@ def test_auto_kernel_self_checks_and_falls_back(ieee_fp32, monkeypatch):
 
     def skewed(rows, total, status, max_rows, **kw):
         launch(rows, total, status, max_rows, **kw)
-        total.view(torch.int64)[0, 1] += 1
+        total[0, 1] = 2 * total[0, 1] + 1
 
     monkeypatch.setattr(module, "_launch_fused", skewed)
     module._SELF_CHECK.pop((torch.device("cuda", 0), width, 128), None)
