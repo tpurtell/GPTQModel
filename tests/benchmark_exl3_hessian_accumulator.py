@@ -193,8 +193,10 @@ def main():
             torch.mm(value.T, value)
             torch.mm(value[:77].T, value[:77])
         torch.cuda.synchronize()
-    emit(section="cublas-kernels", kernels=sorted({e.name for e in prof.events() if "gemm" in e.name.lower()
-                                                   or "sgemm" in e.name.lower() or "kernel" in e.name.lower()}))
+    emit(section="cublas-kernels", tf32_override=os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"),
+         nvidia_tf32_override=os.environ.get("NVIDIA_TF32_OVERRIDE"),
+         kernels=sorted({e.name[:160] for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+                         and "distribution" not in e.name}))
     sections = args.sections.split(",")
     if "order" in sections:
         section_order(args.quick)

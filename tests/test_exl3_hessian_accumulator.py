@@ -141,3 +141,130 @@ def test_fail_stop_matches_standard_and_reads_one_status(monkeypatch):
         state.add(rows)
     with pytest.raises(RuntimeError, match="failed partial"):
         state.snapshot()
+
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available() or module.triton is None,
+                          reason="the fused k128 kernel needs CUDA and Triton")
+
+
+def _rows(count, width, dtype, seed, spread=6):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    value = torch.randn((count, width), generator=generator)
+    value *= torch.exp2(torch.randint(-spread, spread + 1, (count, width), generator=generator).float())
+    return value.to(dtype).cuda()
+
+
+def _bits(accumulator):
+    return accumulator.snapshot().view(torch.int32)
+
+
+@pytest.fixture
+def ieee_fp32():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@cuda
+@pytest.mark.parametrize("width,dtype,counts,max_rows", [
+    (4096, torch.bfloat16, [4096, 1000, 1], 128),
+    (2048, torch.float32, [2048, 2048, 37], 128),
+    (1536, torch.bfloat16, [129, 128, 127, 3000], 128),
+    (1000, torch.float32, [300, 5], 128),
+    (100, torch.float16, [1, 2, 3, 500], 128),
+    (17, torch.float32, [256, 1], 128),
+    (333, torch.bfloat16, [700, 99], 100),
+    (64, torch.float32, [50, 7], 1),
+])
+def test_fused_kernel_is_bit_identical_to_cublas_products(ieee_fp32, width, dtype, counts, max_rows):
+    chunks = [_rows(n, width, dtype, seed=width + i) for i, n in enumerate(counts)]
+    fused = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
+    reference = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="torch")
+    for chunk in chunks:
+        assert fused.add(chunk) == reference.add(chunk) == len(chunk)
+    assert fused.count == reference.count == sum(counts)
+    assert torch.equal(_bits(fused), _bits(reference))
+    # Strided views and CPU rows take the same products.
+    strided = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
+    for chunk in chunks:
+        strided.add(torch.stack((chunk, chunk), dim=-1)[..., 0])
+    assert torch.equal(_bits(strided), _bits(reference))
+    hosted = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
+    hosted.add(chunks[-1].cpu())
+    alone = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="torch")
+    alone.add(chunks[-1])
+    assert torch.equal(_bits(hosted), _bits(alone))
+
+
+@cuda
+def test_fused_snapshot_is_symmetric_and_zero_rows_match(ieee_fp32):
+    assert torch.equal(Accumulator(96, device="cuda", kernel="fused").snapshot(),
+                       Accumulator(96, device="cuda", kernel="torch").snapshot())
+    state = Accumulator(96, device="cuda", kernel="fused")
+    state.add(_rows(300, 96, torch.float32, seed=5))
+    result = state.snapshot()
+    assert torch.equal(result, result.T)
+    with torch.inference_mode():
+        result.zero_()
+    assert torch.count_nonzero(state.snapshot()) > 0
+
+
+@cuda
+def test_auto_kernel_self_checks_and_falls_back(ieee_fp32, monkeypatch):
+    width = 80
+    module._SELF_CHECK.pop((torch.device("cuda", 0), width, 128), None)
+    state = Accumulator(width, device="cuda:0")
+    state.add(_rows(10, width, torch.float32, seed=1))
+    assert state.kernel == "fused"
+
+    launch = module._launch_fused
+
+    def skewed(rows, total, status, max_rows, **kw):
+        launch(rows, total, status, max_rows, **kw)
+        total.view(torch.int64)[0, 1] += 1
+
+    monkeypatch.setattr(module, "_launch_fused", skewed)
+    module._SELF_CHECK.pop((torch.device("cuda", 0), width, 128), None)
+    with pytest.warns(RuntimeWarning, match="differs from cuBLAS"):
+        fallback = Accumulator(width, device="cuda:0")
+        fallback.add(_rows(10, width, torch.float32, seed=1))
+    assert fallback.kernel == "torch"
+    module._SELF_CHECK.pop((torch.device("cuda", 0), width, 128), None)
+
+
+@cuda
+def test_fused_nonfinite_products_poison_with_one_status(ieee_fp32, monkeypatch):
+    state = Accumulator(4, device="cuda", fail_stop=True, kernel="fused")
+    rows = _rows(200, 4, torch.float32, seed=3)
+    with monkeypatch.context() as patch:
+        original = torch.Tensor.item
+        transfers = []
+
+        def item(tensor):
+            transfers.append(tensor.numel())
+            return original(tensor)
+
+        patch.setattr(torch.Tensor, "item", item)
+        state.add(rows)
+        assert transfers == [1]
+    rows[150, 2] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite FP32"):
+        state.add(rows)
+    assert state.count == 200
+    with pytest.raises(RuntimeError, match="failed partial"):
+        state.snapshot()
+    overflow = Accumulator(2, device="cuda", kernel="fused")
+    with pytest.raises(ValueError, match="nonfinite FP32"):
+        overflow.add(torch.full((2, 2), 1e30, device="cuda"))
+    assert overflow.count == 0
+    with pytest.raises(ValueError, match="nonempty and finite"):
+        Accumulator(2, device="cuda", kernel="fused").add(torch.full((2, 2), float("inf"), device="cuda"))
+
+
+def test_fused_kernel_requires_cuda():
+    with pytest.raises(ValueError, match="CUDA and Triton"):
+        Accumulator(8, device="cpu", kernel="fused")
+    with pytest.raises(ValueError, match="kernel must be"):
+        Accumulator(8, device="cpu", kernel="other")
+    assert Accumulator(8, device="cpu").kernel == "torch"
