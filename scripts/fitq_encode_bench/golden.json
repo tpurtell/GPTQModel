@@ -123,6 +123,22 @@
   },
   "sm121": {
    "cases": {
+    "batch/layer_down/t4/k1024": {
+     "input": "aa10160808e15888e6b84aa3aedba317",
+     "output": "3dc4ab437b1456762298103e92713cd8"
+    },
+    "batch/layer_down/t4/k2048": {
+     "input": "aa10160808e15888e6b84aa3aedba317",
+     "output": "fb8144bee1cc9d5b94d8acc5274a0603"
+    },
+    "batch/layer_gate_up/t4/k1024": {
+     "input": "777d5c4b08856c738e7fba173ca600d0",
+     "output": "b83c746fecc3762a20e185b2e9243e95"
+    },
+    "batch/layer_gate_up/t4/k2048": {
+     "input": "777d5c4b08856c738e7fba173ca600d0",
+     "output": "1d10703210bac06f02db2fbbd122643d"
+    },
     "e2e/core_q_a/t6/k1024": {
      "input": "1431619c5367f74273bac3ea0c0b6667:4096:0",
      "output": "94a61dbe7b71d8b14b4b0294c7319506"

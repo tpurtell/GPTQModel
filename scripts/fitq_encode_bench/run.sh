@@ -86,12 +86,15 @@ fi
 
 log "venv + build (no GPU lock)"
 ssh "$host" "bash $stage_rel/bench/host.sh venv"
-if [ ${#build_locks[@]} -gt 0 ]; then
+if ssh "$host" "test -f $stage_rel/src/$short/.built"; then
+  log "extension of $short already built on $host (src is immutable): no build step"
+elif [ ${#build_locks[@]} -gt 0 ]; then
   "$PS" --root "$PS_ROOT" resource exec "${build_locks[@]}" --nice 19 --task fitq-enc-452-build --sha "$full" -- \
     ssh "$host" "MAX_JOBS=8 bash $stage_rel/bench/host.sh build $short"
 else
   ssh "$host" "bash $stage_rel/bench/host.sh build $short"
 fi
+ssh "$host" "touch $stage_rel/src/$short/.built"
 
 remote_out=\$HOME/$stage_rel/out/$label-$host
 cmd="bash $stage_rel/bench/host.sh bench $short $remote_out ${bench_args[*]} $*"
