@@ -32,6 +32,16 @@ Block LDLQ encodes one 16-row block at a time, so each encoder call gets `out / 
   `fitq.quantize_fitq`) on the whole projection with a synthetic Hessian, 3 timed runs, wall seconds with
   `cuda.synchronize`. MUL1 (`codebook="mul1"`, same weight, Hessian and bits) is the reference line.
   `kernel share` = calls per projection x kernel median / e2e median.
+- **batch** cases (`batch/layer_gate_up|layer_down/t4/k1024|k2048`): one LDLQ step of every routed expert
+  projection of one layer in a single encoder call, the launch a batched quantizer would make so the encoder sees
+  enough tiles to fill a big GPU (one projection gives only 96-1024 tiles; maxq has 188 SMs). GLM-5.3-Flash has 288
+  routed experts per MoE layer: `layer_gate_up` = gate + up of all 288 (576 x 128 = 73,728 tiles), `layer_down` =
+  288 down projections (288 x 256 = 73,728 tiles), seeded synthetic tiles. The call is
+  `fitq.encode_tiles_batch(X, code, keep, segments=[tiles per projection, ...])` when the measured tree has it,
+  otherwise `encode_tiles` looped per projection (the base number is that loop). Reported: seconds per batch
+  (3 runs, median / min), tiles/s, `layer est` = batch seconds x LDLQ steps per projection (in/16: 256 for
+  gate/up, 128 for down), and MUL1's tile encoder (`quantize.quantize_tiles`, looped per projection) on the same
+  tiles. The whole projection cannot be one call: LDLQ feeds each step's quantization error into the next.
 - **real expert**: `real_e241_*` are GLM-5.3-Flash layer 23 routed expert 241 with the exact raw Hessians of the
   #443 pilot (the fixture `real_expert_l23.safetensors`, 134 MB, made by `scripts/fitq_encode_bench/dump_real_expert.py`;
   kept in the duel data directory, not in the repo). Runs only when `--fixture` is given (run.sh passes it
@@ -82,5 +92,8 @@ On a host with the venv and a built tree, the bench also runs directly:
 ## Contract for entrants
 
 Keep `fitq.encode_tiles(X, code, keep)` and `glm5_core.quantize_projection(..., codebook="fitq", fitq_keep=keep)`
-callable as at `5583e1768`; everything below them (kernel, launcher, binding, the two-pass glue) may change. The
+callable as at `5583e1768`. Optionally implement
+`fitq.encode_tiles_batch(X, code, keep, *, segments)` (reference loop in `fitq.py` on `work/claude/fitq-enc-bench`,
+e4645c8c5; segments = tile count per projection, summing to `X.shape[0]`); its output must equal `torch.cat` of
+`encode_tiles` over the segments. Everything below them (kernel, launcher, binding, the two-pass glue) may change. The
 encoded states must stay bit-identical at the same keep.
