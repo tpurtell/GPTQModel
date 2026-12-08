@@ -395,36 +395,63 @@ def _beam_pass(X, start, end, code: SplitCode, keep: int, reference: bool, fma: 
     return _beam_pass_torch(X, start, end, code, keep, fma), None
 
 
+_BEAM_RETRY = -777777     # fitq_beam.cu: tile left to the vendored kernel
+_BEAM_MAX_KEEP = 2048
+
+
+def _encode_two_pass(Xc, code: SplitCode, keep: int, reference: bool, fma: bool, first_seq: int = 0):
+    """The two beam passes of the tail-biting rule, one kernel launch (or torch pass) each."""
+    h = Xc.shape[1] // 2
+    z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=Xc.device)
+    st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
+    o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
+    st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
+    if s1 is not None:
+        bad = (s1 != 0) | (s2 != 0)
+        if bool(bad.any()):
+            first = int(bad.nonzero()[0, 0])
+            raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
+                               f"{first_seq + first} (non-finite targets or a truncated candidate buffer)")
+    return st
+
+
+def _encode_fused(Xc, code: SplitCode, keep: int, fma: bool, first_seq: int = 0):
+    """Both passes in one launch of the class-list kernel (fitq_beam.cu); the tiles it does not settle (heavy
+    cost ties, extreme targets) are encoded by the vendored kernel, which returns the same states."""
+    fv = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
+    st, status = _ext().fitq_encode_tiles(Xc, code.f_bits, code.sc, code.delta, keep, fv, code.centre, code.unit)
+    left = (status != 0).nonzero().flatten()
+    if left.numel():
+        hard = status[left] != _BEAM_RETRY
+        if bool(hard.any()):
+            first = int(left[hard.nonzero()[0, 0]])
+            raise RuntimeError(f"FITQ encoder: kernel status {int(status[first])} for sequence "
+                               f"{first_seq + first} (non-finite targets)")
+        st[left] = _encode_two_pass(Xc[left].contiguous(), code, keep, False, fma, first_seq)
+    return st
+
+
 def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, reference: bool = False,
                  fma: bool = True, chunk: int | None = None) -> torch.Tensor:
     """Tail-biting encode of targets X [B, 64, 4] (fp32, in units of the row scale) -> states [B, 64] int64.
 
     QTIP two-pass rule as in FITQ pmvit.PMCode._encode: pass 1 on the sequence rolled by n/2 from group 0 with a
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
-    use the vendored pmsplit kernel (`reference` selects its unpruned reference pass); CPU tensors use the
-    torch implementation of the same rule."""
+    use the class-list kernel (both passes in one launch) up to keep 2048 and the vendored pmsplit kernel
+    otherwise (`reference` selects its unpruned reference pass); CPU tensors use the torch implementation of the
+    same rule. All of them return the same states."""
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
         raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
     B, n = X.shape[0], X.shape[1]
     if B == 0:
         return torch.empty(0, n, dtype=torch.int64, device=X.device)
-    h = n // 2
     if chunk is None:
         chunk = B if X.is_cuda else max(1, (1 << 16) // max(keep, 1))
+    fused = X.is_cuda and not reference and 1 <= keep <= _BEAM_MAX_KEEP
     out = []
     for i in range(0, B, chunk):
         Xc = X[i:i + chunk].contiguous()
-        z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=X.device)
-        st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
-        o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
-        st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
-        if s1 is not None:
-            bad = (s1 != 0) | (s2 != 0)
-            if bool(bad.any()):
-                first = int(bad.nonzero()[0, 0])
-                raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
-                                   f"{i + first} (non-finite targets or a truncated candidate buffer)")
-        out.append(st)
+        out.append(_encode_fused(Xc, code, keep, fma, i) if fused else _encode_two_pass(Xc, code, keep, reference, fma, i))
     return torch.cat(out) if len(out) > 1 else out[0]
 
 

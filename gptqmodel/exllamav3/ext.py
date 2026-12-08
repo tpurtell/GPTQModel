@@ -93,6 +93,7 @@ def _source_files() -> list[str]:
         "quant/exl3_devctx.cu",
         "quant/exl3_gemm.cu",
         "quant/exl3_kernel_map.cu",
+        "quant/fitq_beam.cu",
         "quant/fitq_pmsplit.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
@@ -169,6 +170,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "had_r_128",
         "hgemm",
         "fitq_encode_pass",
+        "fitq_encode_tiles",
         "bc_linear_exl3_run",
     ),
     sources=_source_files,
@@ -337,6 +339,24 @@ class _ExllamaV3TorchOpsFacade:
             fv, float(centre), float(unit), bool(reference),
         )
         return states, status
+
+    def fitq_encode_tiles(
+        self,
+        X: torch.Tensor,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+    ):
+        """Tail-biting FITQ Q3 split-trellis encode, both passes (class-list kernel): returns (states, status)."""
+        out = _runtime_op("fitq_encode_tiles")(
+            X, int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+        )
+        self.fitq_debug = out[2] if len(out) > 2 else None
+        return out[0], out[1]
 
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)
