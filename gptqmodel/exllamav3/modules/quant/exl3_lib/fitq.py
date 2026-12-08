@@ -6,7 +6,8 @@
 # refit, tail-biting two-pass beam rule) is ported from FITQ, https://github.com/Morrowmake/fitq
 # (Apache-2.0, Copyright 2026 Morrowmake): FORMAT.md sections 5.2, 6.3, 6.6, 6.7 and
 # fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu}.
-# The CUDA encoder is the vendored gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu.
+# The CUDA encoders are gptqmodel_ext/exllamav3/quant/fitq_beam.cu (class-list beam search, both passes in one
+# launch) and the vendored fitq_pmsplit.cu (reference passes and fallback); they return the same states.
 #
 # Layout contract: docs/exl3-fitq-layout.md.
 
@@ -388,14 +389,53 @@ def _ext():
     return exllamav3_ext
 
 
+_FV = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)  # CPU constants of the CUDA encoders
+_BEAM_RETRY = -777777     # fitq_beam.cu: tile left to the vendored kernel (|x| > 1e15 or no finite path)
+_BEAM_MAX_KEEP = 2048
+
+
 def _beam_pass(X, start, end, code: SplitCode, keep: int, reference: bool, fma: bool):
     if X.is_cuda:
-        fv = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
         e = end if end is not None else torch.empty(0, dtype=torch.int32, device=X.device)
         states, status = _ext().fitq_encode_pass(X, start, e, _L, _KSC, code.f_bits, 0, code.sc, code.delta,
-                                                 keep, 0, fv, code.centre, code.unit, reference)
+                                                 keep, 0, _FV, code.centre, code.unit, reference)
         return states, status
     return _beam_pass_torch(X, start, end, code, keep, fma), None
+
+
+def _encode_two_pass(Xc, code: SplitCode, keep: int, reference: bool, fma: bool, first_seq: int = 0):
+    """The two beam passes of the tail-biting rule, one vendored-kernel launch (or torch pass) each."""
+    h = Xc.shape[1] // 2
+    z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=Xc.device)
+    st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
+    o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
+    st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
+    if s1 is not None:
+        bad = (s1 != 0) | (s2 != 0)
+        if bool(bad.any()):
+            first = int(bad.nonzero()[0, 0])
+            raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
+                               f"{first_seq + first} (non-finite targets or a truncated candidate buffer)")
+    return st
+
+
+def _beam_ok(X: torch.Tensor, keep: int, reference: bool) -> bool:
+    return X.is_cuda and not reference and 1 <= keep <= _BEAM_MAX_KEEP
+
+
+def _encode_fused(Xc, code: SplitCode, keep: int, fma: bool, first_seq: int = 0):
+    """Both passes of every tile in one launch of the class-list kernel (fitq_beam.cu). Tiles it leaves (targets
+    beyond 1e15, no finite path) are encoded by the vendored kernel, which returns the same states."""
+    st, status = _ext().fitq_encode_tiles(Xc, code.f_bits, code.sc, code.delta, keep, _FV, code.centre, code.unit)
+    left = (status != 0).nonzero().flatten()
+    if left.numel():
+        hard = status[left] != _BEAM_RETRY
+        if bool(hard.any()):
+            first = int(left[hard.nonzero()[0, 0]])
+            raise RuntimeError(f"FITQ encoder: kernel status {int(status[first])} for sequence "
+                               f"{first_seq + first} (non-finite targets)")
+        st[left] = _encode_two_pass(Xc[left].contiguous(), code, keep, False, fma, first_seq)
+    return st
 
 
 def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, reference: bool = False,
@@ -404,30 +444,45 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
 
     QTIP two-pass rule as in FITQ pmvit.PMCode._encode: pass 1 on the sequence rolled by n/2 from group 0 with a
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
-    use the vendored pmsplit kernel (`reference` selects its unpruned reference pass); CPU tensors use the
-    torch implementation of the same rule."""
+    use the class-list kernel (both passes, all tiles in one launch) up to keep 2048 and the vendored pmsplit
+    kernel otherwise (`reference` selects its unpruned reference pass); CPU tensors use the torch implementation
+    of the same rule. All of them return the same states."""
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
         raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
     B, n = X.shape[0], X.shape[1]
     if B == 0:
         return torch.empty(0, n, dtype=torch.int64, device=X.device)
-    h = n // 2
+    fused = _beam_ok(X, keep, reference)
     if chunk is None:
         chunk = B if X.is_cuda else max(1, (1 << 16) // max(keep, 1))
     out = []
     for i in range(0, B, chunk):
         Xc = X[i:i + chunk].contiguous()
-        z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=X.device)
-        st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
-        o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
-        st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
-        if s1 is not None:
-            bad = (s1 != 0) | (s2 != 0)
-            if bool(bad.any()):
-                first = int(bad.nonzero()[0, 0])
-                raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
-                                   f"{i + first} (non-finite targets or a truncated candidate buffer)")
-        out.append(st)
+        out.append(_encode_fused(Xc, code, keep, fma, i) if fused else _encode_two_pass(Xc, code, keep, reference, fma, i))
+    return torch.cat(out) if len(out) > 1 else out[0]
+
+
+def encode_tiles_batch(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *,
+                       segments: list[int] | tuple[int, ...] | None = None) -> torch.Tensor:
+    """Encode one LDLQ step of several projections at once: X [B, 64, 4] is the concatenation of each projection's
+    tiles (segments = tile count per projection, summing to B). Returns states [B, 64] int64, bit-identical to
+    concatenating `encode_tiles` of every segment: tiles are independent sequences, and on CUDA the whole batch is
+    one launch of the class-list kernel, whose resident blocks take the tiles in turn (its backtrack scratch is
+    per resident block, so the batch size costs no extra memory beyond inputs and states)."""
+    if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
+        raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
+    segments = [X.shape[0]] if segments is None else [int(s) for s in segments]
+    if any(s < 0 for s in segments) or sum(segments) != X.shape[0]:
+        raise ValueError("segments must be non-negative tile counts summing to X.shape[0]")
+    if X.shape[0] == 0:
+        return torch.empty(0, X.shape[1], dtype=torch.int64, device=X.device)
+    if _beam_ok(X, keep, False):
+        return _encode_fused(X.contiguous(), code, keep, True)
+    out, o = [], 0
+    for s in segments:
+        if s:
+            out.append(encode_tiles(X[o:o + s], code, keep))
+        o += s
     return torch.cat(out) if len(out) > 1 else out[0]
 
 
@@ -452,12 +507,16 @@ def _row_scale(raw: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
-               *, reference: bool = False, fma: bool = True):
+               *, reference: bool = False, fma: bool = True, fused_rows: bool = True):
     """Block LDLQ (16 input features per block, last block first; same feedback as quantize.ldlq) with the FITQ
     split-trellis tile encoder and FITQ's per-output row scale.
 
     weight [k, n] rotated; L block-LDL factor of the conjugated Hessian with a zero diagonal, or None (no
-    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in MC order, srow fp32 [n])."""
+    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in MC order, srow fp32 [n]).
+
+    On CUDA each 16-row step is one launch of the class-list kernel straight from the rows (tiling, decoding and
+    word packing in the kernel) and the loop never syncs with the host: the kernel status is checked once at the
+    end, and a projection with a tile the kernel leaves (targets beyond 1e15) is redone with the per-step path."""
     device = weight.device
     k, n = weight.shape
     tn = n // 16
@@ -467,6 +526,39 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
     weight_q = torch.empty((k, n), dtype=torch.float32, device=device)
     words = torch.empty((k // 16, tn, code.words), dtype=torch.int64, device=device)
     done = 0
+    if fused_rows and _beam_ok(weight, keep, reference) and code.f_bits in (2, 4):
+        ext = _ext()
+        status = torch.zeros(1, dtype=torch.int32, device=device)
+        rows = torch.empty((16, n), dtype=torch.float32, device=device)
+        diff = torch.empty((buf_k, n), dtype=torch.float32, device=device) if L is not None else None
+        for j in range(k, 0, -buf_k):
+            i = j - buf_k
+            b_w, b_q, b_pc = weight[i:j], weight_q[i:j], prod_cache[i:j]
+            b_L = None if L is None else L[i:j]
+            for bj in range(buf_k, 0, -16):
+                bi = bj - 16
+                comp = b_pc[bi:bj]
+                if b_L is not None and bj < buf_k:
+                    comp.addmm_(b_L[bj:, i + bi:i + bj].T, diff[bj:], alpha=1.0, beta=1.0)
+                torch.add(b_w[bi:bj], comp, out=rows)
+                rows.div_(srow)
+                ext.fitq_encode_rows(rows, srow, b_q[bi:bj], words[(i + bi) // 16], status, code.f_bits, code.sc,
+                                     code.delta, keep, _FV, code.centre, code.unit)
+                if b_L is not None:
+                    torch.sub(b_w[bi:bj], b_q[bi:bj], out=diff[bi:bj])
+                done += 1
+                if pb:
+                    pb.update(done)
+            if b_L is not None and i > 0:
+                prod_cache[:i].addmm_(b_L[:, :i].T, diff, alpha=1.0, beta=1.0)
+        st = int(status.item())
+        if st == _BEAM_RETRY:
+            return ldlq_split(weight, L, code, keep, None, reference=reference, fma=fma, fused_rows=False)
+        if st != 0:
+            raise RuntimeError(f"FITQ encoder: kernel status {st} (non-finite targets)")
+        if not bool(torch.isfinite(weight_q).all()):
+            raise RuntimeError("FITQ ldlq produced non-finite weights")
+        return weight_q, words, srow
     for j in range(k, 0, -buf_k):
         i = j - buf_k
         b_w, b_q, b_pc = weight[i:j], weight_q[i:j], prod_cache[i:j]
