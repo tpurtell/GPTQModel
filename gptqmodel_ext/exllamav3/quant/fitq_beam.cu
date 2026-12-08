@@ -44,7 +44,14 @@
 #include <tuple>
 
 // #define FITQ_BEAM_STATS  // block 0 prints per-step work counters (development only)
+// #define FITQ_BEAM_PROF   // block 0 prints clock64 cycles per step phase (development only)
 namespace {
+
+#ifdef FITQ_BEAM_PROF
+#define PROF(i) do { if (threadIdx.x == 0 && blockIdx.x == 0) { const long long tt_ = clock64(); F->prof[i] += tt_ - F->tlast; F->tlast = tt_; } } while (0)
+#else
+#define PROF(i) do { } while (0)
+#endif
 
 #ifdef FITQ_BEAM_STATS
 #define STATW(i, v) do { if ((threadIdx.x & 31) == 0 && blockIdx.x == 0) atomicAdd(&F->stat[i], (unsigned long long)(v)); } while (0)
@@ -94,6 +101,10 @@ struct alignas(16) Fixed {
   int rcp[36];
 #ifdef FITQ_BEAM_STATS
   unsigned long long stat[16];
+#endif
+#ifdef FITQ_BEAM_PROF
+  long long prof[8];
+  long long tlast;
 #endif
 };
 
@@ -210,29 +221,43 @@ __device__ __forceinline__ uint32_t hit_u(const uint32_t* bG, uint32_t low) {
 
 // Warp 0: the first bin of F->hist where the running count reaches `need` -> F->eb, the count before it
 // (F->prev_acc) and its own count (F->m_eb).
+// Lane l holds bins 8 l .. 8 l + 7 (two 16-byte loads), so a 256-bin scan is one warp scan.
+__device__ __forceinline__ int warp_incl_scan(int v, int lane) {
+  #pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int y = __shfl_up_sync(FULL, v, off);
+    if (lane >= off) v += y;
+  }
+  return v;
+}
+
 __device__ __forceinline__ void scan_edge(Fixed* F, int need) {
   const int lane = threadIdx.x & 31;
   if ((threadIdx.x >> 5) != 0) return;
-  int acc = 0, ebl = NBIN - 1, prev = 0, meb = 0;
-  for (int b0 = 0; b0 < NBIN; b0 += 32) {
-    const int hv = F->hist[b0 + lane];
-    int inc = hv;
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-      const int y = __shfl_up_sync(FULL, inc, off);
-      if (lane >= off) inc += y;
-    }
-    const unsigned hb = __ballot_sync(FULL, acc + inc >= need);
+  const int4 qa = reinterpret_cast<const int4*>(F->hist)[2 * lane];
+  const int4 qb = reinterpret_cast<const int4*>(F->hist)[2 * lane + 1];
+  const int v[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+  int sum = 0;
+  #pragma unroll
+  for (int q = 0; q < 8; q++) sum += v[q];
+  const int inc = warp_incl_scan(sum, lane);
+  const unsigned hb = __ballot_sync(FULL, inc >= need);
+  const int lhit = hb ? (__ffs(hb) - 1) : 0;
+  if (lane == lhit) {
+    int ebl = NBIN - 1, prev = 0, meb = 0;
     if (hb) {
-      const int lhit = __ffs(hb) - 1;
-      ebl = b0 + lhit;
-      prev = acc + __shfl_sync(FULL, inc - hv, lhit);
-      meb = __shfl_sync(FULL, hv, lhit);
-      break;
+      int acc = inc - sum;
+      #pragma unroll
+      for (int q = 0; q < 8; q++) {
+        if (acc + v[q] >= need) {
+          ebl = 8 * lane + q;
+          prev = acc;
+          meb = v[q];
+          break;
+        }
+        acc += v[q];
+      }
     }
-    acc += __shfl_sync(FULL, inc, 31);
-  }
-  if (lane == 0) {
     F->eb = ebl;
     F->prev_acc = prev;
     F->m_eb = meb;
@@ -246,10 +271,12 @@ __device__ __forceinline__ void scan_edge(Fixed* F, int need) {
 // A heuristic only: every T that yields at least K distinct candidates gives the same beam.
 template <int NT>
 __device__ __forceinline__ void predict_T(const Ctx c, int Kcur, float target) {
+  constexpr int PARTS = NT / NPB;
+  constexpr int SPAN = NPB / PARTS;
   Fixed* const F = c.F;
   const int tid = threadIdx.x;
   float* const P = reinterpret_cast<float*>(F->hist + 192);
-  float* const Q = F->pq;
+  float* const part = c.lst_e;  // PARTS x NPB partial sums (the eval lists are free here)
   for (int tries = 0; tries < 12; tries++) {
     const float D = F->D;
     const float inv = (float)NPB / D;
@@ -272,26 +299,61 @@ __device__ __forceinline__ void predict_T(const Ctx c, int Kcur, float target) {
       if (fa < (float)NPB) atomicAdd(&F->hist[128 + (int)fa], 1);
     }
     __syncthreads();
+    // the two convolutions, each over all threads: thread (part, t) sums SPAN terms, then 64 threads add the parts
+    {
+      const int t = tid & (NPB - 1), pp = tid / NPB;
+      float s = 0.0f;
+      #pragma unroll
+      for (int q = 0; q < SPAN; q++) {
+        const int a = pp * SPAN + q;
+        if (a <= t) s += (float)F->hist[128 + a] * (float)(unsigned)F->hist[t - a];
+      }
+      part[pp * NPB + t] = s;
+    }
+    __syncthreads();
     if (tid < NPB) {
       float s = 0.0f;
-      for (int a = 0; a <= tid; a++) s += (float)F->hist[128 + a] * (float)(unsigned)F->hist[tid - a];
+      #pragma unroll
+      for (int pp = 0; pp < PARTS; pp++) s += part[pp * NPB + tid];
       P[tid] = s;
     }
     __syncthreads();
-    if (tid < NPB) {
+    {
+      const int t = tid & (NPB - 1), pp = tid / NPB;
       float s = 0.0f;
-      for (int a = 0; a <= tid; a++) s += P[a] * (float)(unsigned)F->hist[64 + tid - a];
-      Q[tid] = s;
+      #pragma unroll
+      for (int q = 0; q < SPAN; q++) {
+        const int a = pp * SPAN + q;
+        if (a <= t) s += P[a] * (float)(unsigned)F->hist[64 + t - a];
+      }
+      part[pp * NPB + t] = s;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      // Q[2 l], Q[2 l + 1] in lane l; first bin whose running sum reaches the target
+      const int lane = tid;
+      float q0 = 0.0f, q1 = 0.0f;
+      #pragma unroll
+      for (int pp = 0; pp < PARTS; pp++) {
+        q0 += part[pp * NPB + 2 * lane];
+        q1 += part[pp * NPB + 2 * lane + 1];
+      }
+      const float thr = target * 1099511627776.0f;  // 2^48 / 256
+      float inc = q0 + q1;
+      #pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const float y = __shfl_up_sync(FULL, inc, off);
+        if (lane >= off) inc += y;
+      }
+      const float ex = inc - (q0 + q1);
+      const unsigned hb = __ballot_sync(FULL, inc >= thr);
+      const int lh = hb ? (__ffs(hb) - 1) : 0;
+      const int kk = hb ? (2 * lh + ((__shfl_sync(FULL, ex + q0, lh) >= thr) ? 0 : 1)) : NPB;
+      if (lane == 0) F->flag = kk;
     }
     __syncthreads();
     if (tid == 0) {
-      const float thr = target * 1099511627776.0f;  // 2^48 / 256
-      float cum = 0.0f;
-      int k = NPB;
-      for (int i = 0; i < NPB; i++) {
-        cum += Q[i];
-        if (cum >= thr) { k = i; break; }
-      }
+      const int k = F->flag;
       const float d = D / (float)NPB;
       if (k >= NPB && tries < 11) {
         F->D = D * 8.0f;
@@ -472,8 +534,10 @@ __device__ __forceinline__ void eval_hits(const Ctx c, int Kcur, bool mate, uint
   }
   if (lane == 0 && nsup) atomicAdd(&F->nsup, nsup);
   STATW(4, n_run); STATW(5, n_chunk); STATW(6, n_list); STATW(7, n_pass); STATW(8, n_pairs);
+#ifdef FITQ_BEAM_STATS
   n_ps = __reduce_add_sync(FULL, n_ps); n_p2 = __reduce_add_sync(FULL, n_p2);
   STATW(13, n_ps); STATW(14, n_p2);
+#endif
   __syncthreads();
 }
 
@@ -804,6 +868,7 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
     F->cal = 1.0f;
   }
   __syncthreads();
+  PROF(7);
   for (int t = 0; t < n_loop; t++) {
     const int ph = t & 3;
     const uint32_t K0p = a.K0[ph], K1p = a.K1[ph];
@@ -894,18 +959,15 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
       F->e0lb[pos] = lb;
     }
     if (wid == 0) {
-      int acc = 0;
-      for (int b0 = 0; b0 < NBIN; b0 += 32) {
-        const int cc = F->ccur[b0 + lane];
-        int inc = cc;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-          const int y = __shfl_up_sync(FULL, inc, off);
-          if (lane >= off) inc += y;
-        }
-        F->ccur[b0 + lane] = acc + (inc - cc);
-        acc += __shfl_sync(FULL, inc, 31);
-      }
+      int4* const cq = reinterpret_cast<int4*>(F->ccur);
+      const int4 qa = cq[2 * lane], qb = cq[2 * lane + 1];
+      const int sum = ((qa.x + qa.y) + (qa.z + qa.w)) + ((qb.x + qb.y) + (qb.z + qb.w));
+      int r = warp_incl_scan(sum, lane) - sum;
+      int4 oa, ob;
+      oa.x = r; r += qa.x; oa.y = r; r += qa.y; oa.z = r; r += qa.z; oa.w = r; r += qa.w;
+      ob.x = r; r += qb.x; ob.y = r; r += qb.y; ob.z = r; r += qb.z; ob.w = r;
+      cq[2 * lane] = oa;
+      cq[2 * lane + 1] = ob;
     }
     __syncthreads();
     for (int j = tid; j < Kcur; j += NT) {
@@ -913,6 +975,7 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
       c.perm[pos] = (uint16_t)j;
     }
     __syncthreads();
+    PROF(0);
 
     // 3..5. threshold, hits, selection. The step wants `want` distinct candidates. The model of predict_T counts
     // hits (a candidate reached by several beam states has several), and it is only a model, so its target is
@@ -946,8 +1009,10 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
       }
       if (tid < NBIN) F->hist[tid] = 0;
       __syncthreads();
+      PROF(1);
       if (F->fail) break;
       eval_hits<KM, NT, false>(c, Kcur, mate, K0p, K1p);
+      PROF(2);
       cnt = F->cnt;
       const int raw = mate ? cnt + F->nsup : cnt;
       STAT(9, raw); STAT(10, mate ? 1 : 0);
@@ -967,6 +1032,7 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
       nu = cnt;
       if (!mate) {
         dedup_hits<KM, NT>(c, cnt);
+        PROF(3);
         nu = cnt - F->ndrop;
       }
       if (nu > 0) {
@@ -1021,7 +1087,9 @@ __device__ __forceinline__ bool beam_steps(const Ctx c, const BeamArgs a, int n,
     }
     STAT(11, nu); STAT(12, all_fit ? 1 : 0);
     if (!done || nu <= 0) return false;
+    PROF(5);
     if (!select_beam<KM, NT>(c, cnt, nu, bt_tile + (size_t)t * (size_t)K)) return false;
+    PROF(4);
     if (tid == 0) {
       F->Kcur = min(nu, K);
       F->Mmin = __uint_as_float(F->umin_sel);
@@ -1345,6 +1413,10 @@ __global__ void __launch_bounds__(NT, 1024 / NT) fitq_beam_kernel(
 #ifdef FITQ_BEAM_STATS
   if (tid < 16) F->stat[tid] = 0;
 #endif
+#ifdef FITQ_BEAM_PROF
+  if (tid < 8) F->prof[tid] = 0;
+  if (tid == 0) F->tlast = clock64();
+#endif
 
   uint32_t* const bt_tile = bt_tbl + (size_t)blockIdx.x * (size_t)n * (size_t)K;
   int b = blockIdx.x;
@@ -1366,6 +1438,17 @@ __global__ void __launch_bounds__(NT, 1024 / NT) fitq_beam_kernel(
       b += (int)gridDim.x;
     }
   }
+#ifdef FITQ_BEAM_PROF
+  __syncthreads();
+  if (tid == 0 && blockIdx.x == 0) {
+    long long tot = 0;
+    for (int i = 0; i < 8; i++) tot += F->prof[i];
+    printf("fitq_beam prof NT=%d K=%d cycles=%lld: tables %.1f%% predict %.1f%% eval %.1f%% dedup %.1f%% select %.1f%% "
+           "misc %.1f%% other %.1f%%\n", NT, K, tot, 100.0 * F->prof[0] / tot, 100.0 * F->prof[1] / tot,
+           100.0 * F->prof[2] / tot, 100.0 * F->prof[3] / tot, 100.0 * F->prof[4] / tot, 100.0 * F->prof[5] / tot,
+           100.0 * F->prof[7] / tot);
+  }
+#endif
 #ifdef FITQ_BEAM_STATS
   __syncthreads();
   if (tid == 0 && blockIdx.x == 0) {
