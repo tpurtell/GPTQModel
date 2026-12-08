@@ -8,22 +8,25 @@ when a full calibration stream contains thousands of bounded products.
 
 Contract, per ``add`` call: its rows split into consecutive products of at
 most ``max_rows`` rows, counted from the first row of that call. Each product
-is the FP32 ``X_b^T X_b`` that cuBLAS SGEMM returns (TF32 off): every element
-is a sequential FP32 FMA chain over the product's rows, in row order, starting
-from zero. The FP64 sum adds the products one at a time, in order, as exact
-FP32 to FP64 conversions. Snapshots round the FP64 sum to FP32.
+is the FP32 ``X_b^T X_b`` that cuBLAS SGEMM returns (TF32 off). The FP64 sum
+adds the products one at a time, in order, as exact FP32 to FP64 conversions.
+Snapshots round the FP64 sum to FP32.
 
-On CUDA the fused kernel computes the same FMA chains itself, keeps each FP64
-output tile in registers across all products of one call, and touches only the
-upper triangle (every product is exactly symmetric, since each FMA term is a
-commutative product). The FP64 sum is therefore read and written once per call
-instead of once per product, and the FP32 products are never stored. A
-per-device, per-width self check compares it bit for bit with the cuBLAS path
-before first use and falls back to cuBLAS on any difference.
+On CUDA a fused kernel produces the same bits faster. Each product element is
+a sequential FP32 FMA chain over the product's rows from zero, which is what
+cuBLAS's SIMT SGEMM computes for full products and most partial ones. Each
+64x64 output tile keeps its FP64 total in registers across all products of one
+call, so the FP64 sum is read and written once per call instead of once per
+product, and the FP32 products are never stored. Products are symmetric, so
+only the upper triangle is computed and snapshots mirror it. Before first use
+on a device and width, every row count 1..max_rows is compared bit for bit
+with cuBLAS; products with a row count that differs come from cuBLAS, and the
+whole accumulator uses cuBLAS when full products differ.
 """
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 
 import torch
@@ -85,6 +88,7 @@ if triton is not None:
 
 _TILES: dict = {}
 _SELF_CHECK: dict = {}
+_SELF_CHECK_LOCK = threading.Lock()
 
 
 def _fused_block(width: int, device: torch.device) -> int:
@@ -136,26 +140,32 @@ def _trusted_rows(width: int, device: torch.device, max_rows: int) -> frozenset:
     the ones the cuBLAS path multiplies.
     """
     key = (device, width, max_rows)
-    if key not in _SELF_CHECK:
-        generator = torch.Generator(device="cpu").manual_seed(width * 131 + max_rows)
-        shape = (max_rows, width)
-        rows = (torch.randn(shape, generator=generator) * torch.exp2(
-            torch.randint(-6, 7, shape, generator=generator).float())).to(device)
-        total = torch.empty((width, width), dtype=torch.float64, device=device)
-        status = torch.zeros((), dtype=torch.int32, device=device)
-        trusted = []
-        for count in range(1, max_rows + 1):
-            product = _cublas_product(rows[:count], device)
-            _launch_fused(rows[:count], total.zero_(), status, max_rows)
-            if torch.equal(_mirror_upper(total).float().view(torch.int32), product.view(torch.int32)):
-                trusted.append(count)
-        if status.item():
-            trusted = []
-        if max_rows not in trusted:
-            warnings.warn(f"fused k128 Hessian kernel differs from cuBLAS at width {width} on {device}; "
-                          "using cuBLAS products", RuntimeWarning, stacklevel=3)
-        _SELF_CHECK[key] = frozenset(trusted)
-    return _SELF_CHECK[key]
+    with _SELF_CHECK_LOCK:
+        if key not in _SELF_CHECK:
+            _SELF_CHECK[key] = _check_rows(width, device, max_rows)
+            if max_rows not in _SELF_CHECK[key]:
+                warnings.warn(f"fused k128 Hessian kernel differs from cuBLAS at width {width} on {device}; "
+                              "using cuBLAS products", RuntimeWarning, stacklevel=3)
+        return _SELF_CHECK[key]
+
+
+def _check_rows(width, device, max_rows):
+    generator = torch.Generator(device="cpu").manual_seed(width * 131 + max_rows)
+    shape = (max_rows, width)
+    rows = (torch.randn(shape, generator=generator) * torch.exp2(
+        torch.randint(-6, 7, shape, generator=generator).float())).to(device)
+    total = torch.empty((width, width), dtype=torch.float64, device=device)
+    status = torch.zeros((), dtype=torch.int32, device=device)
+    trusted = []
+    for count in range(1, max_rows + 1):
+        product = _cublas_product(rows[:count], device)
+        _launch_fused(rows[:count], total.zero_(), status, max_rows)
+        fused = total.float().triu_().view(torch.int32)
+        if (torch.equal(fused, product.triu().view(torch.int32))
+                and torch.equal(product.view(torch.int32), product.T.contiguous().view(torch.int32))):
+            trusted.append(count)
+        del product, fused
+    return frozenset(trusted) if not status.item() else frozenset()
 
 
 class BoundedHessianAccumulator:
