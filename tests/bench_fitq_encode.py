@@ -59,6 +59,7 @@ SHAPES = {
 }
 KEEPS = (1024, 2048)
 N_ROUTED_EXPERTS = 288  # GLM-5.3-Flash text_config.n_routed_experts (per MoE layer)
+SWEEP_EXPERTS = (1, 8, 16, 32, 64, 288)  # experts per encoder call in the --sweep cases (keep 1024)
 BATCHES = {  # one LDLQ step (16 input rows) of every routed expert projection of one layer, one encoder call
     "layer_gate_up": dict(proj=(2048, 4096), n_proj=2 * N_ROUTED_EXPERTS, code=4,
                           what="gate_proj + up_proj of all 288 routed experts"),
@@ -242,6 +243,9 @@ def main():
     ap.add_argument("--skip-kernel", action="store_true")
     ap.add_argument("--skip-batch", action="store_true")
     ap.add_argument("--batch-reps", type=int, default=3)
+    ap.add_argument("--sweep", action="store_true",
+                    help="experts-per-call sweep of the batch cases at keep 1024 (adds ~10 min on GB10)")
+    ap.add_argument("--sweep-reps", type=int, default=1)
     ap.add_argument("--kernel-warmup", type=int, default=2)
     ap.add_argument("--kernel-reps", type=int, default=10)
     ap.add_argument("--e2e-reps", type=int, default=3)
@@ -333,6 +337,60 @@ def main():
             del X, st
         samples.append(dict(at="after-kernel", gpu=gpu_sample()))
 
+    def sweep(name, spec, X, X2, segs, per, in_h, c, Q, batch_api, selected):
+        """Experts per encoder call: the same layer step split into chunks of E experts. Every variant's
+        concatenated output must equal the 288-expert golden (tiles are independent), so no new goldens."""
+        code, keep = spec["code"], 1024
+        ppe = spec["n_proj"] // N_ROUTED_EXPERTS          # projections per expert (2 for gate + up)
+        tpe = ppe * per                                    # tiles per expert
+        B = X.shape[0]
+        gid = f"batch/{name}/t{code}/k{keep}"
+        variants = [("fitq_loop", "base: encode_tiles per projection"),
+                    ("fitq_onecall", "encode_tiles once per chunk (base kernel, one launch pair)")]
+        if batch_api is not None:
+            variants.append(("fitq_batch_api", "encode_tiles_batch once per chunk"))
+        variants.append(("mul1_onecall", "MUL1 quantize_tiles once per chunk"))
+        for e in SWEEP_EXPERTS:
+            cid = f"sweep/{name}/t{code}/k{keep}/e{e}"
+            if not selected(cid):
+                continue
+            chunks = [(o, min(o + e * tpe, B)) for o in range(0, B, e * tpe)]
+            for var, what in variants:
+                def run_chunk(lo, hi):
+                    if var == "fitq_loop":
+                        return torch.cat([F.encode_tiles(X[o:o + per], c, keep) for o in range(lo, hi, per)])
+                    if var == "fitq_onecall":
+                        return F.encode_tiles(X[lo:hi], c, keep)
+                    if var == "fitq_batch_api":
+                        return batch_api(X[lo:hi], c, keep, segments=[per] * ((hi - lo) // per))
+                    return Q.quantize_tiles(X2[lo:hi], {"K": code, "mul1": True})[1]
+
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                base_alloc = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                ms, out = time_cuda(lambda: torch.cat([run_chunk(lo, hi) for lo, hi in chunks]), 0, a.sweep_reps)
+                peak = torch.cuda.max_memory_allocated()
+                out_h = xxh(out)
+                del out
+                s_ = stats([x / 1e3 for x in ms])
+                if var.startswith("fitq"):
+                    v = verdict(gid, in_h, out_h)
+                    exact = v["exact"]
+                else:
+                    mrow = next((r for r in cases if r["id"] == gid), None)
+                    exact = "info:" + ("unchecked" if mrow is None else
+                                       "same-as-looped" if mrow["mul1_xxh"] == out_h else "differs-from-looped")
+                row = dict(id=f"{cid}/{var}", kind="sweep", shape_name=name, code=f"t{code}", keep=keep,
+                           experts_per_call=e, chunks=len(chunks), tiles_per_call=e * tpe, tiles=B, variant=var,
+                           what=what, layer_step_s=s_, tiles_per_s=B / s_["median"],
+                           peak_gib=peak / 2 ** 30, peak_extra_gib=(peak - base_alloc) / 2 ** 30,
+                           golden_case=gid, input_xxh=in_h, output_xxh=out_h, exact=exact)
+                cases.append(row)
+                print(f"[sweep]  {cid:34s} {var:15s} chunks={len(chunks):3d}  {s_['median']:7.2f} s/step  "
+                      f"{row['tiles_per_s']:8.0f} tiles/s  peak +{row['peak_extra_gib']:6.2f} GiB  exact={exact}",
+                      flush=True)
+
     if not a.skip_batch:
         Q = importlib.import_module("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
         batch_api = getattr(F, "encode_tiles_batch", None)
@@ -340,7 +398,8 @@ def main():
         for bi, (name, spec) in enumerate(BATCHES.items()):
             code = spec["code"]
             ids = [f"batch/{name}/t{code}/k{keep}" for keep in KEEPS]
-            if not any(selected(cid) for cid in ids):
+            sweep_ids = [f"sweep/{name}/t{code}/k1024/e{e}" for e in SWEEP_EXPERTS] if a.sweep else []
+            if not any(selected(cid) for cid in ids + sweep_ids):
                 continue
             out_f, in_f = spec["proj"]
             per = out_f // 16
@@ -388,6 +447,8 @@ def main():
                 print(f"[batch]  {cid:30s} {spec['n_proj']}x{per} = {B} tiles  median {s_['median']:7.2f} s  "
                       f"min {s_['min']:7.2f} s  {row['tiles_per_s']:8.0f} tiles/s  MUL1 {m_s['median']:6.2f} s  "
                       f"layer est {row['layer_est_s']:7.0f} s  {api}  exact={row['exact']}", flush=True)
+            if any(selected(cid) for cid in sweep_ids):
+                sweep(name, spec, X, X2, segs, per, in_h, c, Q, batch_api, selected)
             del X, X2
             torch.cuda.empty_cache()
         samples.append(dict(at="after-batch", gpu=gpu_sample()))
@@ -449,12 +510,13 @@ def main():
             torch.cuda.empty_cache()
         samples.append(dict(at="end", gpu=gpu_sample()))
 
-    fails = [c["id"] for c in cases if c["exact"] not in ("yes",)]
+    fails = [c["id"] for c in cases if c["exact"] != "yes" and not c["exact"].startswith("info:")]
     hard = [c["id"] for c in cases if c["exact"].startswith("FAIL")]
     result = dict(schema=SCHEMA, label=a.label or a.sha, tool=a.tool, env=env, base_sha=BASE_SHA,
                   golden=str(a.golden), baseline=str(a.baseline) if a.baseline else None,
                   settings=dict(kernel_warmup=a.kernel_warmup, kernel_reps=a.kernel_reps, e2e_reps=a.e2e_reps,
-                                mul1_reps=a.mul1_reps, batch_reps=a.batch_reps, cases=a.cases, fixture=str(a.fixture) if a.fixture else None),
+                                mul1_reps=a.mul1_reps, batch_reps=a.batch_reps, sweep=a.sweep,
+                                sweep_reps=a.sweep_reps, cases=a.cases, fixture=str(a.fixture) if a.fixture else None),
                   gpu_samples=samples, cases=cases, exact_all=not fails, hard_fail=hard,
                   not_exact_or_unchecked=fails)
     (a.out / "results.json").write_text(json.dumps(result, indent=1))
@@ -466,7 +528,8 @@ def main():
         entry.update(sha=a.sha, host=env["host"], gpu=env["gpu"], torch=env["torch"], hash="xxh3_128")
         gc = entry.setdefault("cases", {})
         for c in cases:
-            gc[c["id"]] = dict(input=c["input_xxh"], output=c["output_xxh"])
+            if c["kind"] != "sweep":  # sweep rows are checked against the 288-expert batch golden
+                gc[c["id"]] = dict(input=c["input_xxh"], output=c["output_xxh"])
         golden_all["schema"] = GOLDEN_SCHEMA
         golden_all["base_sha"] = BASE_SHA
         a.golden.write_text(json.dumps(golden_all, indent=1, sort_keys=True) + "\n")
@@ -494,7 +557,7 @@ def markdown(r) -> str:
 
     for c in r["cases"]:
         sp = f(c.get("speedup_vs_base"), 3) + ("x" if c.get("speedup_vs_base") else "")
-        if c["kind"] == "batch":
+        if c["kind"] in ("batch", "sweep"):
             continue
         if c["kind"] == "kernel":
             L.append(f"| {c['id']} | {c['tiles']} | {f(c['kernel_ms']['median'])} / {f(c['kernel_ms']['min'])} "
@@ -517,6 +580,17 @@ def markdown(r) -> str:
                      f"| {f(c['batch_s']['median'])} / {f(c['batch_s']['min'])} | {c['tiles_per_s']:.0f} "
                      f"| {c['layer_est_s']:.0f} | {f(c['mul1_batch_s']['median'])} | {f(c['fitq_over_mul1'], 1)}x "
                      f"| {sp} | {c['exact']} |")
+    sw = [c for c in r["cases"] if c["kind"] == "sweep"]
+    if sw:
+        L += ["", "Sweep = the keep-1024 batch step split into calls of E experts (gate_up: 256 tiles per expert, "
+              "down: 256); s per layer-step = all chunks; peak = extra allocator peak over the inputs. Every FITQ "
+              "variant must reproduce the 288-expert golden.", "",
+              "| batch | experts/call | chunks | variant | s per layer-step | tiles/s | peak extra GiB | exact |",
+              "|---|---:|---:|---|---:|---:|---:|---|"]
+        for c in sw:
+            L.append(f"| {c['shape_name']} | {c['experts_per_call']} | {c['chunks']} | {c['variant']} "
+                     f"| {f(c['layer_step_s']['median'])} | {c['tiles_per_s']:.0f} | {f(c['peak_extra_gib'])} "
+                     f"| {c['exact']} |")
     return "\n".join(L) + "\n"
 
 
