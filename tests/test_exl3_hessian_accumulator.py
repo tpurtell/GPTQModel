@@ -291,6 +291,58 @@ def test_unqualified_layout_leaves_fused_exactly(ieee_fp32):
         kernels.append(state.kernel)
     assert kernels == ["fused", "torch", "torch"]
     assert torch.equal(_bits(state), _bits(reference))
+    # The transition leaves the exact FP64 sum, lower triangle included.
+    assert torch.equal(state._sum.view(torch.int64), reference._sum.view(torch.int64))
+
+
+@cuda
+def test_mirror_in_place_matches_the_full_mirror():
+    for width in (1, 1000, 2500):
+        matrix = torch.randn((width, width), dtype=torch.float64, device="cuda")
+        expected = module._mirror_upper(matrix)
+        module._mirror_upper_in_place(matrix, block=384)
+        assert torch.equal(matrix.view(torch.int64), expected.view(torch.int64))
+
+
+@cuda
+def test_first_unqualified_add_skips_the_self_check(ieee_fp32, monkeypatch):
+    def refuse(*args):
+        raise AssertionError("no self check for a zero sum")
+
+    monkeypatch.setattr(module, "_trusted_rows", refuse)
+    rows = _rows(300, 2048, torch.bfloat16, seed=21).T.contiguous().T
+    state = Accumulator(2048, device="cuda", fail_stop=True)
+    state.add(rows)
+    reference = Accumulator(2048, device="cuda", fail_stop=True, kernel="torch")
+    reference.add(rows)
+    assert state.kernel == "torch"
+    assert torch.equal(state._sum.view(torch.int64), reference._sum.view(torch.int64))
+
+
+@cuda
+def test_asymmetric_tail_product_keeps_the_exact_sum(ieee_fp32, monkeypatch):
+    width = 2048
+    trusted = module._trusted_rows(width, torch.device("cuda", 0), 128)
+    tail = next((count for count in range(1, 128) if count not in trusted), None)
+    if tail is None:
+        pytest.skip("every tail row count is fused on this device")
+    rows = _rows(128 + tail, width, torch.bfloat16, seed=22)
+    product = module._cublas_product
+
+    def skewed(value, device):
+        result = product(value, device)
+        result[0, 1] = 2 * result[0, 1] + 1
+        return result
+
+    monkeypatch.setattr(module, "_cublas_product", skewed)
+    state = Accumulator(width, device="cuda:0", fail_stop=True)
+    state.add(rows)
+    head = rows[:128].float()
+    expected = torch.zeros((width, width), dtype=torch.float64, device="cuda")
+    expected.add_(torch.mm(head.T, head))
+    expected.add_(skewed(rows[128:], torch.device("cuda", 0)))
+    assert state.kernel == "torch"
+    assert torch.equal(state._sum.view(torch.int64), expected.view(torch.int64))
 
 
 @cuda
