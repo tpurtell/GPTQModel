@@ -773,14 +773,19 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 
 # --------------------------------------------------------------------------------------------- quantizer entry
 @torch.no_grad()
-def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose: bool = False) -> dict:
-    """Phase 1 of quantize_fitq: sign streams, rotation and the finalized Hessian of one matrix."""
+def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose: bool = False, *,
+                  swap_to_device: torch.device | None = None, save_reg: str | None = None) -> dict:
+    """Phase 1 of quantize_fitq: sign streams, rotation and the finalized Hessian of one matrix.
+
+    ``swap_to_device`` and ``save_reg`` mean what they mean for the shared EXL3 body: the device the
+    matrix is quantized on when it differs from ``quant_args["devices"][0]``, and a path for an image of
+    the rotated (regularized) weight."""
     from . import quantize as Q
 
     bits = int(quant_args["K"])
     name = codebook_name(bits)
     assert weight.dtype == torch.float32
-    device = torch.device(quant_args["devices"][0])
+    device = torch.device(quant_args["devices"][0] if swap_to_device is None else swap_to_device)
     weight = weight.to(device)
     k, n = weight.shape
     if k % 128 or n % 128:
@@ -803,6 +808,8 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     sv = sv.clone()
     sv[zero_out] = 0.0
     quant_args["zeros"] = bool(zero_out.all())
+    if save_reg:
+        Q.save_tensor_image(weight, save_reg)
 
     q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, generator=generator,
                                                         su_scale=su)
@@ -905,14 +912,16 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
 
 @torch.no_grad()
 def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_weight_q: bool = False,
-                  verbose: bool = False, pb=None):
+                  verbose: bool = False, pb=None, *, swap_to_device: torch.device | None = None,
+                  save_reg: str | None = None):
     """Quantize one matrix with the FITQ codebook, in the EXL3 calling convention of quantize_exl3.
 
     weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
     H_data: the usual raw Hessian mapping (H / count / finalized).
     quant_args: codebook "fitq", K (4 -> t4, 6 -> t6, 8 -> plain8), seed, sigma_reg, devices, optional fitq_keep.
+    swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
     Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
-    state = _fitq_prepare(weight, H_data, quant_args, verbose)
+    state = _fitq_prepare(weight, H_data, quant_args, verbose, swap_to_device=swap_to_device, save_reg=save_reg)
     del weight
     weight_q, trellis, srow = _fitq_ldlq(state, pb)
     return _fitq_finish(state, weight_q, trellis, srow, quant_args, return_weight_q)

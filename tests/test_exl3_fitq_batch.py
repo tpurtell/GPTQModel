@@ -164,3 +164,17 @@ def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch):
     assert wide                                               # the batch ran, was handed back, and refit alone
     for a, b in zip(alone, batched):
         _same(a, b)
+
+
+def test_the_fitq_codebook_honours_swap_to_device_and_save_reg(monkeypatch):
+    # The registry's FITQ quantize forwards the shared body's placement and diagnostic options.
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.codebooks import fitq as plugin
+    saved = []
+    monkeypatch.setattr(Q, "save_tensor_image", lambda tensor, path: saved.append((tuple(tensor.shape), path)))
+    (weight, raw, args), = _fitq_entries((4,), seed=900)
+    _, err, packed = Q.quantize_exl3(weight, raw, args, return_weight_q=False)
+    (weight_b, raw_b, args_b), = _fitq_entries((4,), seed=900)
+    _, err_b, packed_b = plugin.FITQ.quantize(weight_b.cpu(), raw_b, args_b, False,
+                                              swap_to_device=torch.device("cuda:0"), save_reg="reg.png")
+    assert saved == [((256, 256), "reg.png")]
+    assert err == err_b and all(torch.equal(packed[k], packed_b[k].to(packed[k].device)) for k in packed)
