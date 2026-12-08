@@ -9,7 +9,7 @@ codebook up here. A new codebook is one module in this package that calls
 """
 
 # The built-in codebooks register themselves on import, in this order.
-from . import inst3, mcg, mul1  # noqa: F401
+from . import inst3, mcg, mul1, fitq  # noqa: F401
 from .base import Codebook, ScalePlan, TileWorkspace
 from .registry import (
     codebook_for_quant_args,

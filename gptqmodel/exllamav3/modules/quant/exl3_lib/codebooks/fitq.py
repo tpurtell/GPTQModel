@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""FITQ t4 / t6 / plain8 in the MC tensor layout: marker ``fitq`` (value K)
+and one fp16 row scale per output feature in ``fitq_srow``.
+
+The code math, the split-trellis encoder, plain8 and the reference decode are
+in ``exl3_lib/fitq.py``; the storage contract is docs/exl3-fitq-layout.md.
+FITQ runs its own quantizer body (its row scale and 64-step tile streams do not
+fit the shared 256-state tile encoder) on the shared Hessian helpers, sign
+streams, rotation and block LDLQ feedback.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from .. import fitq
+from .base import Codebook, TileWorkspace
+from .registry import register
+
+
+class FitqCodebook(Codebook):
+    name = "fitq"
+    marker_suffix = "fitq"
+    extra_suffixes = ("fitq_srow",)
+
+    def supports(self, bits: int) -> bool:
+        return not isinstance(bits, bool) and bits in fitq.CODEBOOK_NAMES
+
+    def code(self, bits: int) -> str:
+        return fitq.codebook_name(bits)
+
+    def marker(self, bits: int) -> tuple[str, int]:
+        fitq.codebook_name(bits)
+        return (self.marker_suffix, bits)
+
+    def encode_tiles(
+        self,
+        tiles: torch.Tensor,
+        bits: int,
+        workspace: TileWorkspace,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError("FITQ encodes 64-step split-trellis streams inside its own quantize()")
+
+    def reconstruct(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        device: torch.device | str,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        return fitq.reconstruct_fitq_tensors(tensors, device = device, dtype = dtype)
+
+    def quantize(
+        self,
+        weight: torch.Tensor,
+        H_data: dict,
+        quant_args: dict,
+        return_weight_q: bool,
+        *,
+        progress_str: str | None = None,
+        verbose: bool = False,
+        swap_to_device: torch.device | None = None,
+        save_reg: str | None = None,
+    ):
+        from .. import quantize as shared
+
+        progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
+        with shared.ProgressBar(progress_text, weight.shape[0] // 16) as pb:
+            return fitq.quantize_fitq(weight, H_data, quant_args, return_weight_q, verbose = verbose, pb = pb)
+
+
+FITQ = register(FitqCodebook())

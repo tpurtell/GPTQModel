@@ -71,7 +71,7 @@ def test_mul1_encode_checks_the_requested_marker(monkeypatch):
     weight = torch.ones(576, 128)
     core.quantize_projection(weight, raw, bits=4, device="cpu", codebook="mul1")
     data["mul1"].zero_()
-    with pytest.raises(ValueError, match="MUL1 multiplier"):
+    with pytest.raises(ValueError, match="MUL1 marker value"):
         core.quantize_projection(weight, raw, bits=4, device="cpu", codebook="mul1")
 
 

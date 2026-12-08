@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import torch
 import torch.nn as nn
 
-from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_tensor_suffixes
+from ..exllamav3.modules.quant.exl3_lib.codebooks import (
+    Codebook,
+    codebook_for_tensors,
+    codebook_tensor_suffixes,
+    get_codebook,
+)
 from ..models._const import DEVICE, normalize_device
 
 
@@ -28,6 +33,15 @@ def exl3_buffer_names() -> tuple[str, ...]:
     load, export and rebuild its state.
     """
     return ("trellis", "suh", "svh", "su", "sv", "bias", *codebook_tensor_suffixes())
+
+
+def stored_codebook(module: nn.Module) -> Codebook:
+    """The codebook of a module's stored buffers: the one whose marker or extra
+    tensors it holds (3INST when it holds none). Buffers of two codebooks are
+    refused with ``ValueError``."""
+    return codebook_for_tensors(
+        name for name in module._exl3_buffer_names if getattr(module, name, None) is not None
+    )
 
 
 def _torch_dtype(value: Any) -> torch.dtype:
@@ -222,12 +236,30 @@ class ExllamaV3Linear(nn.Module):
             if tensor is not None and tensor.is_floating_point() and tensor.dtype != torch.half:
                 setattr(self, buffer_name, tensor.half())
 
+    def _validate_fitq(self) -> Optional[int]:
+        """K of a valid MC-FITQ buffer set, None when the buffers belong to another codebook.
+
+        Either `fitq` or `fitq_srow` selects FITQ (``stored_codebook``), so a set that lost its marker is
+        refused by the central validator instead of being decoded with another codebook."""
+        if stored_codebook(self).name != "fitq":
+            return None
+        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+
+        tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
+        return validate_fitq_tensors(tensors, name=self.name)
+
     def _ensure_inner(self) -> "LinearEXL3":
         trellis = getattr(self, "trellis", None)
         if trellis is None:
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
         if trellis.device.type == "meta":
             raise RuntimeError(f"EXL3 module `{self.name}` has not been materialized from checkpoint tensors yet.")
+        # Checked on the stored tensors, before any device refusal or dtype coercion.
+        if self._validate_fitq() is not None:
+            raise NotImplementedError(
+                f"EXL3 module `{self.name}` uses the FITQ codebook, which the native EXL3 GEMM kernels do not "
+                "decode; load it with the torch EXL3 backend."
+            )
         self.validate_device(trellis.device)
         self._coerce_buffer_dtypes()
 
@@ -355,5 +387,9 @@ class ExllamaV3Linear(nn.Module):
         mul1_multiplier = self._multiplier_value("mul1")
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
+
+        fitq_bits = self._validate_fitq()
+        if fitq_bits is not None:
+            entry["codebook"] = get_codebook("fitq").code(fitq_bits)
 
         return entry

@@ -14,8 +14,8 @@ import re
 import torch
 from torch import nn
 
-from ..exllamav3.modules.quant.exl3_lib.codebooks.mcg import MCG_MULTIPLIER
-from ..exllamav3.modules.quant.exl3_lib.codebooks.mul1 import MUL1_MULTIPLIER
+from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_names, get_codebook
+from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
 from .kimi_k3 import KimiK3Source
 
 
@@ -28,7 +28,13 @@ def _quantizer():
     return quantize
 
 
-_MULTIPLIERS = {"mcg": MCG_MULTIPLIER, "mul1": MUL1_MULTIPLIER}
+def marked_codebook(codebook):
+    """The registered codebook named ``codebook`` if it writes a marker tensor, else None (core projections
+    always carry a marker, so 3INST is not a core codebook)."""
+    if not isinstance(codebook, str) or codebook not in codebook_names():
+        return None
+    found = get_codebook(codebook)
+    return found if found.marker_suffix is not None else None
 
 
 def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
@@ -38,9 +44,11 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         raise ValueError("invalid native EXL3 weight shape")
     outputs, inputs = logical_shape
     stored_outputs = math.ceil(outputs / 128) * 128
-    if codebook not in _MULTIPLIERS or inputs % 128 or set(packed) != {"trellis", "suh", "svh", codebook}:
+    marked = marked_codebook(codebook)
+    names = None if marked is None else {"trellis", "suh", "svh", marked.marker_suffix, *marked.extra_suffixes}
+    if marked is None or inputs % 128 or set(packed) != names:
         raise ValueError(f"expected 128-aligned input and standard EXL3 {codebook.upper()} tensors")
-    trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", codebook))
+    trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", marked.marker_suffix))
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
             or tuple(trellis.shape[:2]) != (inputs // 16, stored_outputs // 16)
             or trellis.shape[2] not in range(16, 129, 16)
@@ -48,8 +56,11 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             or svh.dtype != torch.float16 or tuple(svh.shape) != (stored_outputs,)
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
-    if int(marker.reshape(()).view(torch.uint32).item()) != _MULTIPLIERS[codebook]:
-        raise ValueError(f"unsupported EXL3 {codebook.upper()} multiplier")
+    bits = int(trellis.shape[-1] // 16)
+    if not marked.supports(bits) or int(marker.reshape(()).view(torch.uint32).item()) != marked.marker(bits)[1]:
+        raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
+    if marked.name == "fitq":
+        validate_fitq_tensors(packed)
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")
     if outputs != stored_outputs and bool(torch.count_nonzero(svh[outputs:])):

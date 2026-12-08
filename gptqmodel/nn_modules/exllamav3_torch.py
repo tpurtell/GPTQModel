@@ -20,7 +20,8 @@ from ..utils.cpu_features import has_avx512_bf16
 from ..utils.env import env_flag
 from ..utils.logger import setup_logger
 from ..utils.torch import TORCH_HAS_COMPILE, torch_compile
-from .exllamav3 import _torch_dtype, exl3_buffer_names
+from ..exllamav3.modules.quant.exl3_lib.codebooks import get_codebook
+from .exllamav3 import _torch_dtype, exl3_buffer_names, stored_codebook
 
 
 log = setup_logger()
@@ -354,11 +355,26 @@ class ExllamaV3TorchLinear(nn.Module):
         """EXL3 has no runtime cache to initialize."""
 
     def _codebook_name(self) -> str:
-        if getattr(self, "mcg", None) is not None:
-            return "mcg"
-        if getattr(self, "mul1", None) is not None:
-            return "mul1"
-        return "3inst"
+        """The stored codebook; buffers of two codebooks, or a FITQ set that fails its validator, are refused."""
+        name = stored_codebook(self).name
+        if name == "fitq":
+            self._validate_fitq()
+        return name
+
+    def _validate_fitq(self) -> int:
+        """Run the central MC-FITQ validator on the current buffers (once per buffer set); returns K."""
+        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+
+        tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
+        signature = tuple(
+            (id(value), None if value is None or value.is_inference() else value._version)
+            for value in tensors.values()
+        )
+        cached = getattr(self, "_fitq_validated", None)
+        if cached is None or cached[0] != signature:
+            cached = (signature, validate_fitq_tensors(tensors, name=self.name))
+            self._fitq_validated = cached
+        return cached[1]
 
     def _bits_per_weight(self) -> int:
         trellis = getattr(self, "trellis", None)
@@ -480,8 +496,20 @@ class ExllamaV3TorchLinear(nn.Module):
         if trellis.device.type == "meta":
             raise RuntimeError(f"EXL3 module `{self.name}` has not been materialized from checkpoint tensors yet.")
 
+        codebook = self._codebook_name()
+        if codebook == "fitq":
+            # FITQ tiles decode straight to the rotated weight (docs/exl3-fitq-layout.md): no 16-bit state LUT.
+            from ..exllamav3.modules.quant.exl3_lib.fitq import reconstruct_rotated
+
+            self._stored_features()
+            srow = getattr(self, "fitq_srow")
+            end = int(trellis.shape[1]) if tile_n_end is None else tile_n_end
+            return reconstruct_rotated(
+                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16]
+            ).contiguous()
+
         encoded = self._unpack_indices(tile_n_start, tile_n_end)
-        lut = _codebook_lut(self._codebook_name(), trellis.device.type, trellis.device.index)
+        lut = _codebook_lut(codebook, trellis.device.type, trellis.device.index)
         decoded = lut[encoded]
 
         perm_i = _tensor_core_perm_i(trellis.device.type, trellis.device.index)
@@ -650,6 +678,9 @@ class ExllamaV3TorchLinear(nn.Module):
         mul1_multiplier = self._multiplier_value("mul1")
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
+
+        if self._codebook_name() == "fitq":
+            entry["codebook"] = get_codebook("fitq").code(self._validate_fitq())
 
         return entry
 

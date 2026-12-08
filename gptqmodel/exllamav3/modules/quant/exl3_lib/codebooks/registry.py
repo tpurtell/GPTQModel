@@ -72,16 +72,19 @@ def codebook_for_quant_args(quant_args: dict) -> Codebook:
 
 
 def codebook_for_tensors(names: Iterable[str]) -> Codebook:
-    """The codebook that wrote a packed tensor set, from its marker."""
+    """The codebook that wrote a packed tensor set: the one whose marker or
+    extra tensors the set carries. Any tensor a codebook owns selects it, so a
+    set that lost its marker but kept an extra tensor reaches that codebook's
+    own (fail-closed) checks instead of decoding as the unmarked codebook."""
     names = set(names)
-    marked = [c for c in _CODEBOOKS.values() if c.marker_suffix is not None and c.marker_suffix in names]
-    if len(marked) > 1:
+    owners = [c for c in _CODEBOOKS.values() if names.intersection(_suffixes(c))]
+    if len(owners) > 1:
         raise ValueError(
-            "EXL3 packed tensors carry more than one codebook marker: "
-            + ", ".join(c.marker_suffix for c in marked)
+            "EXL3 packed tensors carry the tensors of more than one codebook: "
+            + ", ".join(sorted(names.intersection(s for c in owners for s in _suffixes(c))))
         )
-    if marked:
-        return marked[0]
+    if owners:
+        return owners[0]
     for codebook in _CODEBOOKS.values():
         if codebook.marker_suffix is None:
             return codebook

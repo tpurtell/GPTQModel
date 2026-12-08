@@ -15,7 +15,7 @@ import torch
 from torch import nn
 
 from .exl3_router_candidates import bind_sigmoid_grouped_router_recovery, learned_router_ranked_choices
-from .kimi_k3_core_format import reconstruct_core_projection, validate_core_tensors
+from .kimi_k3_core_format import marked_codebook, reconstruct_core_projection, validate_core_tensors
 from .kimi_k3_core_stream import DenseRawHessian, capture_linear_input
 
 
@@ -29,14 +29,15 @@ def _quantizer():
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
     its declared ``identity_rows`` count is retained in the returned evidence.
     Dense callers omit that key and therefore declare zero synthetic rows.
     """
-    if codebook not in ("mcg", "mul1"):
+    marked = marked_codebook(codebook)
+    if marked is None:
         raise ValueError("unsupported EXL3 codebook")
     if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
@@ -45,6 +46,8 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
             or isinstance(sigma, bool) or not isinstance(sigma, (int, float))
             or not math.isfinite(sigma) or sigma <= 0):
         raise ValueError("GLM projection requires integer bits in 1..8, integer seed and positive finite sigma")
+    if not marked.supports(bits):
+        raise ValueError(f"the {codebook.upper()} codebook does not support {bits} bits")
     if (not isinstance(weight, torch.Tensor) or weight.ndim != 2
             or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
             or min(weight.shape) <= 0 or weight.shape[1] % 128):
@@ -73,6 +76,10 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     target = torch.device(device)
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "codebook": codebook, "apply_out_scales": apply_out_scales}
+    if fitq_keep is not None:
+        if codebook != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
+            raise ValueError("fitq_keep is the FITQ beam width, an integer in 1..4096")
+        args["fitq_keep"] = fitq_keep
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     metrics = args.get("error_metrics", {})
     required = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok",
