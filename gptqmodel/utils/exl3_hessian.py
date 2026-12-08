@@ -133,6 +133,18 @@ def _mirror_upper(matrix: torch.Tensor) -> torch.Tensor:
     return torch.where(upper, matrix, matrix.T)
 
 
+def _mirror_upper_in_place(matrix: torch.Tensor, block: int = 1024):
+    """Copy the upper triangle onto the lower one with bounded temporaries."""
+    width = matrix.shape[0]
+    mask = torch.ones((block, block), dtype=torch.bool, device=matrix.device).triu_()
+    for start in range(0, width, block):
+        end = min(start + block, width)
+        matrix[start:end, :start].copy_(matrix[:start, start:end].T)
+        diagonal = matrix[start:end, start:end]
+        size = end - start
+        diagonal.copy_(torch.where(mask[:size, :size], diagonal, diagonal.T))
+
+
 def _cublas_product(rows: torch.Tensor, device) -> torch.Tensor:
     value = rows.to(device=device, dtype=torch.float32)
     return torch.mm(value.T, value)
@@ -233,6 +245,9 @@ class BoundedHessianAccumulator:
         if self.device.type == "cuda" and (torch.backends.cuda.matmul.allow_tf32
                 or os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"):
             raise ValueError("Hessian products require IEEE FP32 matmul with TF32 disabled")
+        if self._trusted is None and not self._fusable(rows):
+            # The sum is still zero: take the exact path from the start.
+            self._trusted = frozenset()
         if self._trusted is None:
             trusted = _trusted_rows(self.width, self.device, self.max_rows)
             if self.max_rows not in trusted:
@@ -269,7 +284,7 @@ class BoundedHessianAccumulator:
     def _leave_fused(self):
         # Every product so far was symmetric, so the mirrored upper triangle
         # is the full sum the cuBLAS path would hold.
-        self._sum.copy_(_mirror_upper(self._sum))
+        _mirror_upper_in_place(self._sum)
         self._trusted = frozenset()
 
     def _add_products(self, rows):
@@ -304,13 +319,20 @@ class BoundedHessianAccumulator:
         for start in range(0, fused, step):
             piece = rows[start:min(start + step, fused)].to(self.device)
             _launch_fused(piece, self._sum, self._status, self.max_rows)
+        product = None
         if fused < len(rows):
             product = _cublas_product(rows[fused:], self.device)
             self._status.bitwise_or_(torch.isfinite(product).all().logical_not())
-            self._sum.add_(product)
+            self._status.bitwise_or_(2 * (product != product.T).any())
         # The single scalar read per activation chunk.
-        if self._status.item():
+        status = self._status.item()
+        if status & 1:
             raise ValueError("nonfinite FP32 covariance product")
+        if product is not None:
+            if status & 2:
+                # Self-checked tails are symmetric; keep exactness if not.
+                self._leave_fused()
+            self._sum.add_(product)
 
     @torch.inference_mode()
     def snapshot(self) -> torch.Tensor:
@@ -320,7 +342,7 @@ class BoundedHessianAccumulator:
         result = self._sum.to(dtype=torch.float32)
         if self._trusted:
             # Fused products update only the upper triangle.
-            result = _mirror_upper(result)
+            _mirror_upper_in_place(result)
         if not bool(torch.isfinite(result).all()):
             raise ValueError("covariance cannot be represented as finite FP32 storage")
         return result
