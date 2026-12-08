@@ -69,5 +69,9 @@ class FitqCodebook(Codebook):
         with shared.ProgressBar(progress_text, weight.shape[0] // 16) as pb:
             return fitq.quantize_fitq(weight, H_data, quant_args, return_weight_q, verbose = verbose, pb = pb)
 
+    def quantize_many(self, entries: list, return_weight_q: bool, *, verbose: bool = False) -> list:
+        """Several matrices at once (``quantize_exl3_many``), bit-identical to :meth:`quantize` on each."""
+        return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose)
+
 
 FITQ = register(FitqCodebook())

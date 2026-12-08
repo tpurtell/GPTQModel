@@ -28,14 +28,8 @@ def _quantizer():
     return quantize
 
 
-@torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
-    """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
-
-    No identity rows are invented here. If routed recovery supplied such rows,
-    its declared ``identity_rows`` count is retained in the returned evidence.
-    Dense callers omit that key and therefore declare zero synthetic rows.
-    """
+def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebook, apply_out_scales, fitq_keep):
+    """Validate one projection and stage its working copy, owned raw Hessian and quantizer arguments."""
     marked = marked_codebook(codebook)
     if marked is None:
         raise ValueError("unsupported EXL3 codebook")
@@ -80,11 +74,15 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
         if codebook != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
             raise ValueError("fitq_keep is the FITQ beam width, an integer in 1..4096")
         args["fitq_keep"] = fitq_keep
-    _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
+    return working, raw, args, shape, raw_hessian["count"], identity_rows
+
+
+def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, codebook):
+    """Check one quantized projection's metrics and tensors; returns (packed, metrics, evidence)."""
     metrics = args.get("error_metrics", {})
     required = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok",
         "hessian_numerical_contract": _HESSIAN_CONTRACT, "hessian_transform_compute_dtype": "torch.float64",
-        "hessian_storage_dtype": "torch.float32", "hessian_sample_count": raw_hessian["count"]}
+        "hessian_storage_dtype": "torch.float32", "hessian_sample_count": count}
     if any(metrics.get(key) != value for key, value in required.items()):
         raise ValueError("projection did not use calibrated FP64-congruence LDLQ")
     if metrics.get("hessian_domain") not in (None, "dequantized_weight_space"):
@@ -100,9 +98,42 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     evidence = validate_core_tensors(packed, shape, codebook=codebook)
     if evidence["bits"] != bits:
         raise ValueError("quantizer returned a different bitrate")
-    evidence.update(hessian_rows=raw_hessian["count"], identity_rows=identity_rows,
+    evidence.update(hessian_rows=count, identity_rows=identity_rows,
                     replay="serialized-exl3-fp16-scales-reconstructed-then-native-output-crop")
     return packed, metrics, evidence
+
+
+@torch.no_grad()
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
+    """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
+
+    No identity rows are invented here. If routed recovery supplied such rows,
+    its declared ``identity_rows`` count is retained in the returned evidence.
+    Dense callers omit that key and therefore declare zero synthetic rows.
+    """
+    working, raw, args, shape, count, identity_rows = _projection_inputs(
+        weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
+        apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
+    _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
+    return _projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
+
+
+@torch.no_grad()
+def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
+    """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
+
+    Bit-identical to calling ``quantize_projection`` on each pair in order; a codebook
+    with a batched quantizer (FITQ) encodes them together. Returns a list of
+    ``(packed, metrics, evidence)`` in input order.
+    """
+    staged = [_projection_inputs(weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device,
+                                 codebook=codebook, apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
+              for weight, raw_hessian in items]
+    entries = [(working, raw, args) for working, raw, args, *_ in staged]
+    results = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
+    entries = None
+    return [_projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
+            for (_, _, packed), (_, _, args, shape, count, identity_rows) in zip(results, staged)]
 
 
 reconstruct_projection = reconstruct_core_projection

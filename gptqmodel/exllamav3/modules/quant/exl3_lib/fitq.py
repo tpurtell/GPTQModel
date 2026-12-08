@@ -634,6 +634,71 @@ def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCo
 
 
 @torch.no_grad()
+def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
+    """Block LDLQ of several matrices in lockstep, bit-identical to `_ldlq_split_impl(..., direct_trellis=True)` on
+    each: every matrix keeps its own buffers and its own feedback GEMMs, and each 16-row block step encodes the
+    tiles of all matrices in one fused-kernel launch (tiles are independent 16-column sequences, so the matrices
+    sit side by side as one wide block). Needs CUDA, a beam-sized keep, one shared [k, n] geometry and every L.
+    Returns [(weight_q, trellis, srow)], or None when a tile needs the pmsplit retry, which the caller runs per
+    matrix through `_ldlq_split_impl`."""
+    count = len(weights)
+    k, n = weights[0].shape
+    device = weights[0].device
+    if (count == 0 or any(tuple(w.shape) != (k, n) or w.device != device for w in weights)
+            or any(L is None for L in Ls) or len(Ls) != count or device.type != "cuda"
+            or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128):
+        raise ValueError("batched FITQ LDLQ needs CUDA matrices of one geometry, each with its L")
+    tn, buf_k = n // 16, 128
+    ext = _ext()
+    srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    prod = [torch.zeros((k, n), dtype=torch.float32, device=device) for _ in weights]
+    quant = [torch.empty((k, n), dtype=torch.float32, device=device) for _ in weights]
+    diffs = [torch.empty((buf_k, n), dtype=torch.float32, device=device) for _ in weights]
+    trellises = [torch.empty((k // 16, tn, 16 * code.bits), dtype=torch.int16, device=device) for _ in weights]
+    status_acc = torch.zeros(1, dtype=torch.int32, device=device)
+    empty_i64 = _empty_cached(device, torch.int64)
+    srow_cat = torch.cat(srows)
+    w_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+    comp_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+    q_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+    diff_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+    trellis_cat = torch.empty((count * tn, 16 * code.bits), dtype=torch.int16, device=device)
+    trellis_cat_u32 = trellis_cat.view(torch.int32)
+    for j in range(k, 0, -buf_k):
+        i = j - buf_k
+        for bj in range(buf_k, 0, -16):
+            bi = bj - 16
+            blk_idx = (i + bi) // 16
+            for m in range(count):
+                comp = prod[m][i:j][bi:bj]
+                if bj < buf_k:
+                    comp.addmm_(Ls[m][i:j][bj:, i + bi:i + bj].T, diffs[m][bj:], alpha=1.0, beta=1.0)
+                cols = slice(m * n, (m + 1) * n)
+                w_cat[:, cols].copy_(weights[m][i:j][bi:bj])
+                comp_cat[:, cols].copy_(comp)
+            ext.fitq_encode_ldlq_block(
+                w_cat, comp_cat, srow_cat, q_cat, diff_cat, empty_i64, trellis_cat_u32, status_acc,
+                code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+            )
+            for m in range(count):
+                cols = slice(m * n, (m + 1) * n)
+                quant[m][i:j][bi:bj].copy_(q_cat[:, cols])
+                diffs[m][bi:bj].copy_(diff_cat[:, cols])
+                trellises[m][blk_idx].copy_(trellis_cat[m * tn:(m + 1) * tn])
+        if i > 0:
+            for m in range(count):
+                prod[m][:i].addmm_(Ls[m][i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)
+    st_err = int(status_acc.item())
+    if st_err & 2:
+        return None
+    if st_err & 1:
+        raise RuntimeError("FITQ encoder: non-finite targets in ldlq_split")
+    if st_err & 4:
+        raise RuntimeError("FITQ ldlq produced non-finite weights")
+    return list(zip(quant, trellises, srows))
+
+
+@torch.no_grad()
 def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
                *, reference: bool = False, fma: bool = True):
     """Block LDLQ (16 input features per block, last block first; same feedback as quantize.ldlq) with the FITQ
@@ -708,14 +773,8 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 
 # --------------------------------------------------------------------------------------------- quantizer entry
 @torch.no_grad()
-def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_weight_q: bool = False,
-                  verbose: bool = False, pb=None):
-    """Quantize one matrix with the FITQ codebook, in the EXL3 calling convention of quantize_exl3.
-
-    weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
-    H_data: the usual raw Hessian mapping (H / count / finalized).
-    quant_args: codebook "fitq", K (4 -> t4, 6 -> t6, 8 -> plain8), seed, sigma_reg, devices, optional fitq_keep.
-    Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
+def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose: bool = False) -> dict:
+    """Phase 1 of quantize_fitq: sign streams, rotation and the finalized Hessian of one matrix."""
     from . import quantize as Q
 
     bits = int(quant_args["K"])
@@ -753,16 +812,33 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     L = None if (q_fallback or L is None) else L.to(device)
 
     keep = int(quant_args.get("fitq_keep", DEFAULT_KEEP))
+    return dict(weight=weight, su=su, sv=sv, H=H, L=L, q_fallback=q_fallback, bits=bits, name=name, k=k, n=n,
+                keep=keep, count=int(H_data["count"]))
+
+
+def _fitq_ldlq(state: dict, pb=None):
+    """Phase 2 of quantize_fitq for one prepared matrix: (weight_q, trellis, srow)."""
+    weight, H, L, bits, keep, k, n = (state[key] for key in ("weight", "H", "L", "bits", "keep", "k", "n"))
+    state["L"] = None
     if bits == PLAIN8_BITS:
         del L
         # FITQ's rule with the feedback running from the last input feature to the first, the direction of
         # our block LDLQ (ldlq_split, quantize.ldlq), so K8 sees the Hessian the way K4 / K6 do.
         weight_q, u8, srow = ldlq_plain8(weight.flip(0), None if H is None else H.flip(0, 1))
         weight_q, u8 = weight_q.flip(0), u8.flip(0)
-        trellis = _tile(u8).contiguous().view(torch.int16)
-    else:
-        weight_q, trellis, srow = _ldlq_split_impl(weight, L, CODES[bits], keep, pb, direct_trellis=True)
-        del L
+        return weight_q, _tile(u8).contiguous().view(torch.int16), srow
+    return _ldlq_split_impl(weight, L, CODES[bits], keep, pb, direct_trellis=True)
+
+
+@torch.no_grad()
+def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, quant_args: dict,
+                 return_weight_q: bool):
+    """Phase 3 of quantize_fitq: error metrics and the packed tensors of one matrix."""
+    from . import quantize as Q
+
+    weight, su, sv, H, q_fallback, bits, name, keep, k, n, count = (state[key] for key in (
+        "weight", "su", "sv", "H", "q_fallback", "bits", "name", "keep", "k", "n", "count"))
+    state.clear()
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
@@ -788,7 +864,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
         "reported_metric_value": error_metrics["mse"] if q_fallback else ratio,
         "hessian_domain": "dequantized_weight_space",
         "hessian_proxy_precision": None if q_fallback else "fp32_fp16_row_scales",
-        "hessian_sample_count": int(H_data["count"]),
+        "hessian_sample_count": count,
         "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),
         "hessian_numerical_contract": quant_args.get("hessian_numerical_contract"),
         "hessian_transform_compute_dtype": quant_args.get("hessian_transform_compute_dtype"),
@@ -825,6 +901,57 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
         weight_q = None
     quant_args.update({"apply_out_scales": False, "g_scale": 1.0, "q_fallback": q_fallback})
     return weight_q, proxy_err, out
+
+
+@torch.no_grad()
+def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_weight_q: bool = False,
+                  verbose: bool = False, pb=None):
+    """Quantize one matrix with the FITQ codebook, in the EXL3 calling convention of quantize_exl3.
+
+    weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
+    H_data: the usual raw Hessian mapping (H / count / finalized).
+    quant_args: codebook "fitq", K (4 -> t4, 6 -> t6, 8 -> plain8), seed, sigma_reg, devices, optional fitq_keep.
+    Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
+    state = _fitq_prepare(weight, H_data, quant_args, verbose)
+    del weight
+    weight_q, trellis, srow = _fitq_ldlq(state, pb)
+    return _fitq_finish(state, weight_q, trellis, srow, quant_args, return_weight_q)
+
+
+@torch.no_grad()
+def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bool = False) -> list:
+    """`quantize_fitq` of several matrices, bit-identical to calling it on each in order.
+
+    entries: [(weight, H_data, quant_args)] as quantize_fitq takes them (weights consumed); each quant_args gets
+    its own error_metrics. Matrices that share a t4/t6 geometry and keep run their block LDLQ in lockstep, one
+    fused encoder launch per 16-row block for all of them (`_ldlq_split_batch`); plain8, fallback and lone
+    matrices run as quantize_fitq runs them. Returns [(weight_q or None, proxy_err, packed tensors)] in order."""
+    args = [quant_args for _, _, quant_args in entries]
+    states = [_fitq_prepare(weight, H_data, quant_args, verbose) for weight, H_data, quant_args in entries]
+    entries = None
+    fitted = [None] * len(states)
+    batches = {}
+    for index, state in enumerate(states):
+        if (state["bits"] != PLAIN8_BITS and state["L"] is not None and state["weight"].device.type == "cuda"
+                and 1 <= state["keep"] <= _BEAM_MAX_KEEP and state["k"] % 128 == 0):
+            key = (state["bits"], state["keep"], state["k"], state["n"], state["weight"].device)
+            batches.setdefault(key, []).append(index)
+    for (bits, keep, *_), members in batches.items():
+        if len(members) < 2:
+            continue
+        results = _ldlq_split_batch([states[m]["weight"] for m in members], [states[m]["L"] for m in members],
+                                    CODES[bits], keep)
+        if results is None:
+            continue                      # a tile needs the pmsplit retry: these run alone, as quantize_fitq would
+        for m, result in zip(members, results):
+            states[m]["L"] = None
+            fitted[m] = result
+    out = []
+    for index, state in enumerate(states):
+        weight_q, trellis, srow = fitted[index] if fitted[index] is not None else _fitq_ldlq(state)
+        fitted[index] = None
+        out.append(_fitq_finish(state, weight_q, trellis, srow, args[index], return_weight_q))
+    return out
 
 
 @torch.no_grad()

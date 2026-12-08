@@ -1860,6 +1860,56 @@ def quantize_exl3(
                 outer_stream.wait_stream(quant_stream)
 
 
+def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bool = False) -> list:
+    """``quantize_exl3`` of several matrices that share one device and codebook, in one call.
+
+    entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them. A codebook that defines
+    ``quantize_many`` (FITQ: one fused encoder launch per LDLQ block for all matrices) gets the whole list on
+    this thread's quantization stream; any other codebook quantizes each entry in order. Either way the packed
+    tensors and every ``quant_args`` are bit-identical to calling ``quantize_exl3`` on each entry in order.
+    Returns ``[(weight_q or None, proxy_err, packed tensors)]`` in entry order.
+    """
+    entries = list(entries)
+    if not entries:
+        return []
+    codebooks = {codebook_for_quant_args(args).name for _, _, args in entries}
+    devices = {str(torch.device(args["devices"][0])) for _, _, args in entries}
+    codebook = codebook_for_quant_args(entries[0][2])
+    if len(codebooks) != 1 or len(devices) != 1 or not hasattr(codebook, "quantize_many"):
+        return [quantize_exl3(weight, H_data, args, return_weight_q, verbose=verbose)
+                for weight, H_data, args in entries]
+    for _, _, args in entries:
+        if not codebook.supports(args["K"]):
+            raise ValueError(f"EXL3 codebook `{codebook.name}` does not support K={args['K']!r}")
+    host_bytes = 0
+    for weight, H_data, _ in entries:
+        hessian = H_data.get("H")
+        hessian_device = H_data.get("H_swap_device")
+        if hessian_device is None:
+            hessian_device = getattr(hessian, "device", None)
+        host_bytes += exl3_cpu_offload_scratch_bytes(
+            *weight.shape, single_use=bool(H_data.get("single_use")), verbose=verbose,
+            return_weight_q=return_weight_q,
+            cpu_hessian=hessian_device is not None and torch.device(hessian_device).type == "cpu",
+        )
+    with exl3_host_reservation(host_bytes):
+        device = torch.device(entries[0][2]["devices"][0])
+        quant_stream = get_quant_stream(device)
+        outer_stream = torch.cuda.current_stream(device)
+        quant_stream.wait_stream(outer_stream)
+        if quant_stream != outer_stream:
+            for weight, H_data, _ in entries:
+                if weight.is_cuda and weight.device == device:
+                    weight.record_stream(quant_stream)
+                h_tensor = H_data.get("H")
+                if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
+                    h_tensor.record_stream(quant_stream)
+        with torch.cuda.stream(quant_stream):
+            try:
+                return codebook.quantize_many(entries, return_weight_q, verbose=verbose)
+            finally:
+                outer_stream.wait_stream(quant_stream)
+
 def _quantize_exl3_body(
     weight: torch.Tensor,
     H_data: dict,
