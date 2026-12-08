@@ -106,8 +106,8 @@ def _tiles(width: int, block: int, device: torch.device) -> torch.Tensor:
 
 
 def _launch_fused(rows: torch.Tensor, total: torch.Tensor, status: torch.Tensor, max_rows: int,
-                  *, block: int | None = None, block_k: int = 16, num_warps: int = 4,
-                  num_stages: int = 2):
+                  *, block: int | None = None, block_k: int = 32, num_warps: int = 4,
+                  num_stages: int = 3):
     width = total.shape[0]
     block = block or _fused_block(width, total.device)
     tiles = _tiles(width, block, total.device)
@@ -123,33 +123,39 @@ def _mirror_upper(matrix: torch.Tensor) -> torch.Tensor:
     return torch.where(upper, matrix, matrix.T)
 
 
-def _self_check(width: int, device: torch.device, max_rows: int) -> bool:
-    """Bit-compare the fused kernel with cuBLAS products at this width."""
+def _cublas_product(rows: torch.Tensor, device) -> torch.Tensor:
+    value = rows.to(device=device, dtype=torch.float32)
+    return torch.mm(value.T, value)
+
+
+def _trusted_rows(width: int, device: torch.device, max_rows: int) -> frozenset:
+    """Product row counts whose fused products equal cuBLAS products bit for bit.
+
+    cuBLAS picks its kernel from the GEMM shape, so each row count 1..max_rows
+    is checked once per device and width, on a fresh aligned FP32 buffer like
+    the ones the cuBLAS path multiplies.
+    """
     key = (device, width, max_rows)
-    if key in _SELF_CHECK:
-        return _SELF_CHECK[key]
-    generator = torch.Generator(device="cpu").manual_seed(width * 131 + max_rows)
-    # Full products, a partial tail, and a lone row, with scattered exponents.
-    shape = (2 * max_rows + max(1, max_rows // 3) + 1, width)
-    rows = torch.randn(shape, generator=generator) * torch.exp2(
-        torch.randint(-6, 7, shape, generator=generator).float())
-    rows = rows.to(device)
-    reference = torch.zeros((width, width), dtype=torch.float64, device=device)
-    for chunk in (rows[:-1], rows[-1:]):
-        for start in range(0, len(chunk), max_rows):
-            value = chunk[start:start + max_rows]
-            reference.add_(torch.mm(value.T, value))
-    fused = torch.zeros_like(reference)
-    status = torch.zeros((), dtype=torch.int32, device=device)
-    _launch_fused(rows[:-1], fused, status, max_rows)
-    _launch_fused(rows[-1:], fused, status, max_rows)
-    same = (not status.item() and torch.equal(
-        _mirror_upper(fused).view(torch.int64), reference.view(torch.int64)))
-    if not same:
-        warnings.warn(f"fused k128 Hessian kernel differs from cuBLAS at width {width} on {device}; "
-                      "using the cuBLAS product path", RuntimeWarning, stacklevel=3)
-    _SELF_CHECK[key] = same
-    return same
+    if key not in _SELF_CHECK:
+        generator = torch.Generator(device="cpu").manual_seed(width * 131 + max_rows)
+        shape = (max_rows, width)
+        rows = (torch.randn(shape, generator=generator) * torch.exp2(
+            torch.randint(-6, 7, shape, generator=generator).float())).to(device)
+        total = torch.empty((width, width), dtype=torch.float64, device=device)
+        status = torch.zeros((), dtype=torch.int32, device=device)
+        trusted = []
+        for count in range(1, max_rows + 1):
+            product = _cublas_product(rows[:count], device)
+            _launch_fused(rows[:count], total.zero_(), status, max_rows)
+            if torch.equal(_mirror_upper(total).float().view(torch.int32), product.view(torch.int32)):
+                trusted.append(count)
+        if status.item():
+            trusted = []
+        if max_rows not in trusted:
+            warnings.warn(f"fused k128 Hessian kernel differs from cuBLAS at width {width} on {device}; "
+                          "using cuBLAS products", RuntimeWarning, stacklevel=3)
+        _SELF_CHECK[key] = frozenset(trusted)
+    return _SELF_CHECK[key]
 
 
 class BoundedHessianAccumulator:
@@ -166,12 +172,15 @@ class BoundedHessianAccumulator:
         self._sum = torch.zeros((width, width), device=device, dtype=torch.float64)
         self.count = 0
         self._failed = False
-        self._fused = None if kernel == "auto" else kernel == "fused"
-        if self._fused and (self.device.type != "cuda" or triton is None):
+        if kernel == "fused" and (self.device.type != "cuda" or triton is None):
             raise ValueError("the fused Hessian kernel requires CUDA and Triton")
-        if self._fused is None and (self.device.type != "cuda" or triton is None
-                                    or os.environ.get("GPTQMODEL_EXL3_HESSIAN_KERNEL") == "torch"):
-            self._fused = False
+        if kernel == "auto" and os.environ.get("GPTQMODEL_EXL3_HESSIAN_KERNEL") in KERNELS:
+            kernel = os.environ["GPTQMODEL_EXL3_HESSIAN_KERNEL"]
+        if self.device.type != "cuda" or triton is None:
+            kernel = "torch"
+        self._requested = kernel
+        # Product row counts the fused kernel may take: decided at the first add.
+        self._trusted = frozenset() if kernel == "torch" else None
         self._status = None
 
     @property
@@ -180,7 +189,7 @@ class BoundedHessianAccumulator:
 
     @property
     def kernel(self) -> str:
-        return "fused" if self._fused else "torch"
+        return "fused" if self._trusted else "torch"
 
     @torch.inference_mode()
     def add(self, inputs: torch.Tensor) -> int:
@@ -200,13 +209,20 @@ class BoundedHessianAccumulator:
         if self.device.type == "cuda" and (torch.backends.cuda.matmul.allow_tf32
                 or os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"):
             raise ValueError("Hessian products require IEEE FP32 matmul with TF32 disabled")
-        if self._fused is None:
-            self._fused = _self_check(self.width, self.device, self.max_rows)
+        if self._trusted is None:
+            trusted = _trusted_rows(self.width, self.device, self.max_rows)
+            if self.max_rows not in trusted:
+                if self._requested == "fused":
+                    raise ValueError("the fused Hessian kernel differs from cuBLAS products here")
+                trusted = frozenset()
+            self._trusted = trusted
         try:
-            if self._fused:
+            if not self._trusted:
+                self._add_products(rows)
+            elif self._fusable(rows):
                 self._add_fused(rows)
             else:
-                self._add_products(rows)
+                self._add_products(rows, upper=True)
         except BaseException:
             self._failed = True
             raise
@@ -215,12 +231,24 @@ class BoundedHessianAccumulator:
 
     update = add
 
-    def _add_products(self, rows):
+    def _fusable(self, rows) -> bool:
+        # The cuBLAS path multiplies fresh aligned FP32 copies of device
+        # FP16/BF16 rows and of host rows, but views of device FP32 rows. The
+        # self check covers aligned contiguous operands only.
+        return (rows.device != self.device or rows.dtype != torch.float32
+                or (rows.is_contiguous() and self.width % 64 == 0 and rows.data_ptr() % 256 == 0))
+
+    def _add_products(self, rows, upper=False):
         products_finite = torch.ones((), dtype=torch.bool, device=self.device)
         for start in range(0, len(rows), self.max_rows):
             value = rows[start:start+self.max_rows].to(device=self.device, dtype=torch.float32)
             product = torch.mm(value.T, value)
             products_finite.logical_and_(torch.isfinite(product).all())
+            if upper:
+                # Snapshots mirror the upper triangle, which equals the full
+                # sum only for symmetric products. The self check proves that
+                # for aligned operands; check these views here.
+                products_finite.logical_and_((product == product.T).all())
             self._sum.add_(product)
         # Read a single scalar per activation chunk, regardless of its
         # number of products. Give FP32 overflow precedence in diagnostics.
@@ -232,13 +260,20 @@ class BoundedHessianAccumulator:
             raise ValueError("nonfinite FP64 covariance sum")
 
     def _add_fused(self, rows):
-        if rows.device != self.device:
-            rows = rows.to(self.device)
         if self._status is None:
             self._status = torch.zeros((), dtype=torch.int32, device=self.device)
         else:
             self._status.zero_()
-        _launch_fused(rows, self._sum, self._status, self.max_rows)
+        tail = len(rows) % self.max_rows
+        # A tail product with an unchecked row count is the last product of
+        # this call: take it from cuBLAS after the fused products.
+        fused = len(rows) if not tail or tail in self._trusted else len(rows) - tail
+        if fused:
+            _launch_fused(rows[:fused].to(self.device), self._sum, self._status, self.max_rows)
+        if fused < len(rows):
+            product = _cublas_product(rows[fused:], self.device)
+            self._status.bitwise_or_(torch.isfinite(product).all().logical_not())
+            self._sum.add_(product)
         # The single scalar read per activation chunk.
         if self._status.item():
             raise ValueError("nonfinite FP32 covariance product")
@@ -249,7 +284,8 @@ class BoundedHessianAccumulator:
         if self._failed:
             raise RuntimeError("cannot export a Hessian after a failed partial update")
         result = self._sum.to(dtype=torch.float32)
-        if self._fused:
+        if self._trusted:
+            # Fused products update only the upper triangle.
             result = _mirror_upper(result)
         if not bool(torch.isfinite(result).all()):
             raise ValueError("covariance cannot be represented as finite FP32 storage")

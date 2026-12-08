@@ -176,33 +176,37 @@ def ieee_fp32():
     (17, torch.float32, [256, 1], 128),
     (333, torch.bfloat16, [700, 99], 100),
     (64, torch.float32, [50, 7], 1),
+    (512, torch.bfloat16, [2048, 6, 133, 1], 128),
+    (2048, torch.float32, [2048, 5, 6, 7, 2054, 1], 128),
 ])
 def test_fused_kernel_is_bit_identical_to_cublas_products(ieee_fp32, width, dtype, counts, max_rows):
     chunks = [_rows(n, width, dtype, seed=width + i) for i, n in enumerate(counts)]
-    fused = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
+    fused = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
     reference = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="torch")
     for chunk in chunks:
         assert fused.add(chunk) == reference.add(chunk) == len(chunk)
     assert fused.count == reference.count == sum(counts)
     assert torch.equal(_bits(fused), _bits(reference))
+    if width >= 1536:
+        # cuBLAS SIMT SGEMM full products are sequential FMA chains on SM80+.
+        assert fused.kernel == "fused"
     # Strided views and CPU rows take the same products.
-    strided = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
+    strided = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
     for chunk in chunks:
         strided.add(torch.stack((chunk, chunk), dim=-1)[..., 0])
     assert torch.equal(_bits(strided), _bits(reference))
-    hosted = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="fused")
-    hosted.add(chunks[-1].cpu())
-    alone = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True, kernel="torch")
-    alone.add(chunks[-1])
-    assert torch.equal(_bits(hosted), _bits(alone))
+    hosted = Accumulator(width, device="cuda", max_rows=max_rows, fail_stop=True)
+    for chunk in chunks:
+        hosted.add(chunk.cpu())
+    assert torch.equal(_bits(hosted), _bits(reference))
 
 
 @cuda
 def test_fused_snapshot_is_symmetric_and_zero_rows_match(ieee_fp32):
-    assert torch.equal(Accumulator(96, device="cuda", kernel="fused").snapshot(),
-                       Accumulator(96, device="cuda", kernel="torch").snapshot())
-    state = Accumulator(96, device="cuda", kernel="fused")
-    state.add(_rows(300, 96, torch.float32, seed=5))
+    assert torch.equal(Accumulator(2048, device="cuda", kernel="fused").snapshot(),
+                       Accumulator(2048, device="cuda", kernel="torch").snapshot())
+    state = Accumulator(2048, device="cuda", kernel="fused")
+    state.add(_rows(300, 2048, torch.float32, seed=5))
     result = state.snapshot()
     assert torch.equal(result, result.T)
     with torch.inference_mode():
@@ -212,7 +216,7 @@ def test_fused_snapshot_is_symmetric_and_zero_rows_match(ieee_fp32):
 
 @cuda
 def test_auto_kernel_self_checks_and_falls_back(ieee_fp32, monkeypatch):
-    width = 80
+    width = 2048
     module._SELF_CHECK.pop((torch.device("cuda", 0), width, 128), None)
     state = Accumulator(width, device="cuda:0")
     state.add(_rows(10, width, torch.float32, seed=1))
@@ -235,8 +239,9 @@ def test_auto_kernel_self_checks_and_falls_back(ieee_fp32, monkeypatch):
 
 @cuda
 def test_fused_nonfinite_products_poison_with_one_status(ieee_fp32, monkeypatch):
-    state = Accumulator(4, device="cuda", fail_stop=True, kernel="fused")
-    rows = _rows(200, 4, torch.float32, seed=3)
+    module._trusted_rows(2048, torch.device("cuda", 0), 128)
+    state = Accumulator(2048, device="cuda:0", fail_stop=True, kernel="fused")
+    rows = _rows(200, 2048, torch.float32, seed=3)
     with monkeypatch.context() as patch:
         original = torch.Tensor.item
         transfers = []
@@ -254,12 +259,12 @@ def test_fused_nonfinite_products_poison_with_one_status(ieee_fp32, monkeypatch)
     assert state.count == 200
     with pytest.raises(RuntimeError, match="failed partial"):
         state.snapshot()
-    overflow = Accumulator(2, device="cuda", kernel="fused")
+    overflow = Accumulator(2048, device="cuda", kernel="fused")
     with pytest.raises(ValueError, match="nonfinite FP32"):
-        overflow.add(torch.full((2, 2), 1e30, device="cuda"))
+        overflow.add(torch.full((2, 2048), 1e30, device="cuda"))
     assert overflow.count == 0
     with pytest.raises(ValueError, match="nonempty and finite"):
-        Accumulator(2, device="cuda", kernel="fused").add(torch.full((2, 2), float("inf"), device="cuda"))
+        Accumulator(2048, device="cuda", kernel="fused").add(torch.full((2, 2048), float("inf"), device="cuda"))
 
 
 def test_fused_kernel_requires_cuda():
