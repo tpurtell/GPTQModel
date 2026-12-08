@@ -338,6 +338,54 @@ class _ExllamaV3TorchOpsFacade:
         )
         return states, status
 
+    def fitq_encode_tiles(
+        self,
+        X: torch.Tensor,
+        L: int,
+        kS_c: int,
+        f_bits: int,
+        is_q2: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+        reference: bool = False,
+    ):
+        """Fused two-pass tail-biting FITQ encoder: returns (states, status)."""
+        states, status = _runtime_op("fitq_encode_tiles")(
+            X, int(L), int(kS_c), int(f_bits), int(is_q2), int(sc), int(delta), int(K),
+            fv, float(centre), float(unit), bool(reference),
+        )
+        return states, status
+
+    def fitq_encode_ldlq_block(
+        self,
+        rows: torch.Tensor,
+        srow: torch.Tensor,
+        b_q_out: torch.Tensor,
+        words_out: torch.Tensor,
+        status_acc: torch.Tensor,
+        L: int,
+        kS_c: int,
+        f_bits: int,
+        is_q2: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+        reference: bool = False,
+    ) -> None:
+        """Fused two-pass FITQ LDLQ 16-row block quantizer (direct rows -> b_q_out & MC words_out)."""
+        _runtime_op("fitq_encode_ldlq_block")(
+            rows, srow, b_q_out, words_out, status_acc,
+            int(L), int(kS_c), int(f_bits), int(is_q2), int(sc), int(delta), int(K),
+            fv, float(centre), float(unit), bool(reference),
+        )
+
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)
 

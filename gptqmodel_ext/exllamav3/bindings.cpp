@@ -118,6 +118,46 @@ std::vector<torch::Tensor> fitq_encode_pass_wrapper(
     return fitq_pmsplit_encode_pass(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit, reference);
 }
 
+std::vector<torch::Tensor> fitq_encode_tiles_wrapper(
+    torch::Tensor X,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t is_q2,
+    int64_t sc,
+    int64_t delta,
+    int64_t K,
+    torch::Tensor fv,
+    double centre,
+    double unit,
+    bool reference
+)
+{
+    return fitq_pmsplit_encode_tiles(X, L, kS_c, f_bits, is_q2, sc, delta, K, fv, centre, unit, reference);
+}
+
+void fitq_encode_ldlq_block_wrapper(
+    torch::Tensor rows,
+    torch::Tensor srow,
+    torch::Tensor b_q_out,
+    torch::Tensor words_out,
+    torch::Tensor status_acc,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t is_q2,
+    int64_t sc,
+    int64_t delta,
+    int64_t K,
+    torch::Tensor fv,
+    double centre,
+    double unit,
+    bool reference
+)
+{
+    fitq_pmsplit_encode_ldlq_block(rows, srow, b_q_out, words_out, status_acc, L, kS_c, f_bits, is_q2, sc, delta, K, fv, centre, unit, reference);
+}
+
 }  // namespace
 
 TORCH_LIBRARY(gptqmodel_exllamav3, m)
@@ -132,6 +172,8 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("had_r_128(Tensor input, Tensor(a!) output, Tensor? pre_scale, Tensor? post_scale, float scale) -> ()");
     m.def("hgemm(Tensor a, Tensor b, Tensor(a!) c) -> ()");
     m.def("fitq_encode_pass(Tensor X, Tensor cstart, Tensor cend, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, int par0, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
+    m.def("fitq_encode_tiles(Tensor X, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
+    m.def("fitq_encode_ldlq_block(Tensor rows, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) words_out, Tensor(c!) status_acc, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, Tensor fv, float centre, float unit, bool reference) -> ()");
     m.def("bc_linear_exl3_run(Tensor trellis, Tensor suh, Tensor svh, int K, Tensor? bias, bool mcg, bool mul1, Tensor(a!) xh, Tensor x, Tensor(b!) y) -> ()");
 }
 
@@ -151,5 +193,7 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
     m.impl("had_r_128", &had_r_128_wrapper);
     m.impl("hgemm", &hgemm_wrapper);
     m.impl("fitq_encode_pass", &fitq_encode_pass_wrapper);
+    m.impl("fitq_encode_tiles", &fitq_encode_tiles_wrapper);
+    m.impl("fitq_encode_ldlq_block", &fitq_encode_ldlq_block_wrapper);
     m.impl("bc_linear_exl3_run", &bc_linear_exl3_run_wrapper);
 }
