@@ -13,12 +13,19 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import torch
 
 M32 = 0xFFFFFFFF
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
+_FV_CPU = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
+_CACHE_LOCK = threading.Lock()
+_K0K1_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_UNIT_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+_EMPTY_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_BEAM_MAX_KEEP = 2048
 SCALE_FLOOR = 2.0 ** -14  # smallest normal fp16 (FITQ tables.SCALE_FLOOR)
 DEFAULT_KEEP = 1024       # FITQ effort "1x"
 _L, _KSC, _LG = 32, 8, 24
@@ -64,11 +71,32 @@ def _coarse_word(x: torch.Tensor, phase: int) -> torch.Tensor:
     return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + (b & 0x0F0F0F0F)
 
 
+def _empty_cached(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    t = _EMPTY_CACHE.get(key)
+    if t is None:
+        with _CACHE_LOCK:
+            t = _EMPTY_CACHE.get(key)
+            if t is None:
+                t = torch.empty(0, dtype=dtype, device=device)
+                _EMPTY_CACHE[key] = t
+    return t
+
+
 def _coarse_words_all(x: torch.Tensor) -> torch.Tensor:
     """Coarse value words for states x [..., n] where step t has phase t mod 4."""
     n = x.shape[-1]
-    k0 = torch.tensor([FITQ_K0[t & 3] for t in range(n)], dtype=torch.int64, device=x.device)
-    k1 = torch.tensor([FITQ_K1[t & 3] for t in range(n)], dtype=torch.int64, device=x.device)
+    key = (x.device, n)
+    pair = _K0K1_CACHE.get(key)
+    if pair is None:
+        with _CACHE_LOCK:
+            pair = _K0K1_CACHE.get(key)
+            if pair is None:
+                k0 = torch.tensor([FITQ_K0[t & 3] for t in range(n)], dtype=torch.int64, device=x.device)
+                k1 = torch.tensor([FITQ_K1[t & 3] for t in range(n)], dtype=torch.int64, device=x.device)
+                pair = (k0, k1)
+                _K0K1_CACHE[key] = pair
+    k0, k1 = pair
     a = (x * k0) & M32
     b = (x * k1) & M32
     return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + (b & 0x0F0F0F0F)
@@ -86,7 +114,15 @@ def states_to_qbytes(states: torch.Tensor, code: SplitCode) -> torch.Tensor:
 
 def qbytes_to_values(q: torch.Tensor, code: SplitCode) -> torch.Tensor:
     """FORMAT.md 6.7 without the row scale: fl32(fl32(fl32(q) - centre) * unit)."""
-    return (q.to(torch.float32) - code.centre) * torch.tensor(code.unit, dtype=torch.float32, device=q.device)
+    key = (q.device, code.unit_bits)
+    u = _UNIT_CACHE.get(key)
+    if u is None:
+        with _CACHE_LOCK:
+            u = _UNIT_CACHE.get(key)
+            if u is None:
+                u = torch.tensor(code.unit, dtype=torch.float32, device=q.device)
+                _UNIT_CACHE[key] = u
+    return (q.to(torch.float32) - code.centre) * u
 
 
 # --------------------------------------------------------------------------------------------- tile words
@@ -390,12 +426,37 @@ def _ext():
 
 def _beam_pass(X, start, end, code: SplitCode, keep: int, reference: bool, fma: bool):
     if X.is_cuda:
-        fv = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
-        e = end if end is not None else torch.empty(0, dtype=torch.int32, device=X.device)
+        e = end if end is not None else _empty_cached(X.device, torch.int32)
         states, status = _ext().fitq_encode_pass(X, start, e, _L, _KSC, code.f_bits, 0, code.sc, code.delta,
-                                                 keep, 0, fv, code.centre, code.unit, reference)
+                                                 keep, 0, _FV_CPU, code.centre, code.unit, reference)
         return states, status
     return _beam_pass_torch(X, start, end, code, keep, fma), None
+
+
+def _encode_two_pass(Xc: torch.Tensor, code: SplitCode, keep: int, reference: bool, fma: bool, first_seq: int = 0):
+    """The two beam passes of the tail-biting rule, one kernel launch (or torch pass) each."""
+    h = Xc.shape[1] // 2
+    z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=Xc.device)
+    st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
+    o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
+    st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
+    if s1 is not None:
+        bad = (s1 != 0) | (s2 != 0)
+        if bool(bad.any()):
+            first = int(bad.nonzero()[0, 0])
+            raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
+                               f"{first_seq + first} (non-finite targets or a truncated candidate buffer)")
+    return st
+
+
+def _encode_fused(Xc: torch.Tensor, code: SplitCode, keep: int, fma: bool, first_seq: int = 0) -> torch.Tensor:
+    """Both passes in one persistent-CTA launch of fitq_beam.cu; rare unsettled tiles go to fitq_pmsplit.cu."""
+    st, retry_idx = _ext().fitq_encode_tiles(
+        Xc, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+    )
+    if retry_idx.numel():
+        st[retry_idx] = _encode_two_pass(Xc[retry_idx].contiguous(), code, keep, False, fma, first_seq)
+    return st
 
 
 def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, reference: bool = False,
@@ -404,31 +465,42 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
 
     QTIP two-pass rule as in FITQ pmvit.PMCode._encode: pass 1 on the sequence rolled by n/2 from group 0 with a
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
-    use the vendored pmsplit kernel (`reference` selects its unpruned reference pass); CPU tensors use the
-    torch implementation of the same rule."""
+    use the fused class-list beam kernel up to keep 2048 and the vendored pmsplit kernel otherwise (`reference`
+    selects its unpruned reference pass); CPU tensors use the torch implementation of the same rule."""
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
         raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
     B, n = X.shape[0], X.shape[1]
     if B == 0:
         return torch.empty(0, n, dtype=torch.int64, device=X.device)
-    h = n // 2
     if chunk is None:
         chunk = B if X.is_cuda else max(1, (1 << 16) // max(keep, 1))
+    fused = X.is_cuda and not reference and 1 <= keep <= _BEAM_MAX_KEEP
     out = []
     for i in range(0, B, chunk):
         Xc = X[i:i + chunk].contiguous()
-        z = torch.zeros(Xc.shape[0], dtype=torch.int32, device=X.device)
-        st1, s1 = _beam_pass(torch.roll(Xc, h, dims=1).contiguous(), z, None, code, keep, reference, fma)
-        o = (((st1[:, h] & M32) >> _KSC) & _MASKG).to(torch.int32).contiguous()
-        st, s2 = _beam_pass(Xc, o, o, code, keep, reference, fma)
-        if s1 is not None:
-            bad = (s1 != 0) | (s2 != 0)
-            if bool(bad.any()):
-                first = int(bad.nonzero()[0, 0])
-                raise RuntimeError(f"FITQ encoder: kernel status {int(s1[first])}/{int(s2[first])} for sequence "
-                                   f"{i + first} (non-finite targets or a truncated candidate buffer)")
-        out.append(st)
+        out.append(_encode_fused(Xc, code, keep, fma, i) if fused else _encode_two_pass(Xc, code, keep, reference, fma, i))
     return torch.cat(out) if len(out) > 1 else out[0]
+
+
+def encode_tiles_batch(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *,
+                       segments: list[int] | tuple[int, ...] | None = None) -> torch.Tensor:
+    """Encode one LDLQ step of several projections at once: X [B, 64, 4] is the concatenation of each projection's
+    tiles (segments = tile count per projection, summing to B). Returns states [B, 64] int64, bit-identical to
+    concatenating `encode_tiles` of every segment.
+
+    Tiles are independent sequences, so on CUDA all B tiles execute in one persistent-CTA kernel launch with a
+    bounded resident backtrack workspace (no per-segment launch/sync overhead and no O(B) scratch blowup)."""
+    if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
+        raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
+    segs = [X.shape[0]] if segments is None else [int(s) for s in segments]
+    if any(s < 0 for s in segs) or sum(segs) != X.shape[0]:
+        raise ValueError("segments must be non-negative tile counts summing to X.shape[0]")
+    if X.shape[0] == 0:
+        return torch.empty(0, X.shape[1], dtype=torch.int64, device=X.device)
+    if X.is_cuda and 1 <= keep <= _BEAM_MAX_KEEP:
+        Xc = X if X.is_contiguous() else X.contiguous()
+        return _encode_fused(Xc, code, keep, True, 0)
+    return encode_tiles(X, code, keep)
 
 
 def check_tailbiting(states: torch.Tensor) -> bool:
@@ -451,13 +523,9 @@ def _row_scale(raw: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
-               *, reference: bool = False, fma: bool = True):
-    """Block LDLQ (16 input features per block, last block first; same feedback as quantize.ldlq) with the FITQ
-    split-trellis tile encoder and FITQ's per-output row scale.
-
-    weight [k, n] rotated; L block-LDL factor of the conjugated Hessian with a zero diagonal, or None (no
-    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in MC order, srow fp32 [n])."""
+def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
+                     *, reference: bool = False, fma: bool = True, direct_trellis: bool = False,
+                     use_beam: bool = True):
     device = weight.device
     k, n = weight.shape
     tn = n // 16
@@ -465,8 +533,58 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
     buf_k = 128 if k % 128 == 0 else 16
     prod_cache = torch.zeros((k, n), dtype=torch.float32, device=device)
     weight_q = torch.empty((k, n), dtype=torch.float32, device=device)
-    words = torch.empty((k // 16, tn, code.words), dtype=torch.int64, device=device)
     done = 0
+
+    if use_beam and device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP:
+        ext = _ext()
+        status_acc = torch.zeros(1, dtype=torch.int32, device=device)
+        diff_buf = torch.empty((buf_k, n), dtype=torch.float32, device=device) if L is not None else None
+        empty_f32 = _empty_cached(device, torch.float32)
+        empty_i64 = _empty_cached(device, torch.int64)
+        empty_i32 = _empty_cached(device, torch.int32)
+        if direct_trellis:
+            trellis = torch.empty((k // 16, tn, 16 * code.bits), dtype=torch.int16, device=device)
+            trellis_u32 = trellis.view(torch.int32)
+            words = None
+        else:
+            words = torch.empty((k // 16, tn, code.words), dtype=torch.int64, device=device)
+            trellis = None
+            trellis_u32 = None
+        for j in range(k, 0, -buf_k):
+            i = j - buf_k
+            b_w, b_q, b_pc = weight[i:j], weight_q[i:j], prod_cache[i:j]
+            b_L = None if L is None else L[i:j]
+            for bj in range(buf_k, 0, -16):
+                bi = bj - 16
+                comp = b_pc[bi:bj]
+                if b_L is not None and bj < buf_k:
+                    comp.addmm_(b_L[bj:, i + bi:i + bj].T, diff_buf[bj:], alpha=1.0, beta=1.0)
+                blk_idx = (i + bi) // 16
+                ext.fitq_encode_ldlq_block(
+                    b_w[bi:bj], comp, srow, b_q[bi:bj],
+                    diff_buf[bi:bj] if b_L is not None else empty_f32,
+                    words[blk_idx] if words is not None else empty_i64,
+                    trellis_u32[blk_idx] if trellis_u32 is not None else empty_i32,
+                    status_acc,
+                    code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+                )
+                done += 1
+                if pb:
+                    pb.update(done)
+            if b_L is not None and i > 0:
+                prod_cache[:i].addmm_(b_L[:, :i].T, diff_buf, alpha=1.0, beta=1.0)
+        st_err = int(status_acc.item())
+        if st_err & 1:
+            raise RuntimeError("FITQ encoder: non-finite targets in ldlq_split")
+        if st_err & 2:
+            # Rare unsettled tile (e.g. |x| > 1e15 or extreme tie overflow): transparently rerun on pmsplit.
+            return _ldlq_split_impl(weight, L, code, keep, pb=None, reference=reference, fma=fma,
+                                    direct_trellis=direct_trellis, use_beam=False)
+        if st_err & 4:
+            raise RuntimeError("FITQ ldlq produced non-finite weights")
+        return weight_q, (trellis if direct_trellis else words), srow
+
+    words = torch.empty((k // 16, tn, code.words), dtype=torch.int64, device=device)
     for j in range(k, 0, -buf_k):
         i = j - buf_k
         b_w, b_q, b_pc = weight[i:j], weight_q[i:j], prod_cache[i:j]
@@ -478,7 +596,7 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
                 comp.addmm_(b_L[bj:, i + bi:i + bj].T, b_w[bj:] - b_q[bj:], alpha=1.0, beta=1.0)
             rows = (b_w[bi:bj] + comp) / srow
             X = _tile(rows).reshape(tn, 64, 4).contiguous()
-            st = encode_tiles(X, code, keep, reference=reference, fma=fma)
+            st = _encode_two_pass(X, code, keep, reference, fma) if (not use_beam and device.type == "cuda") else encode_tiles(X, code, keep, reference=reference, fma=fma)
             q = qbytes_to_values(states_to_qbytes(st, code), code).reshape(1, tn, 256)
             b_q[bi:bj] = _untile(q) * srow
             words[(i + bi) // 16] = interleave_words(states_to_fitq_words(st, code), code.bits)
@@ -489,7 +607,18 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
             prod_cache[:i].addmm_(b_L[:, :i].T, b_w - b_q, alpha=1.0, beta=1.0)
     if not bool(torch.isfinite(weight_q).all()):
         raise RuntimeError("FITQ ldlq produced non-finite weights")
-    return weight_q, words, srow
+    return weight_q, (_words_to_trellis(words) if direct_trellis else words), srow
+
+
+@torch.no_grad()
+def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
+               *, reference: bool = False, fma: bool = True):
+    """Block LDLQ (16 input features per block, last block first; same feedback as quantize.ldlq) with the FITQ
+    split-trellis tile encoder and FITQ's per-output row scale.
+
+    weight [k, n] rotated; L block-LDL factor of the conjugated Hessian with a zero diagonal, or None (no
+    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in MC order, srow fp32 [n])."""
+    return _ldlq_split_impl(weight, L, code, keep, pb, reference=reference, fma=fma, direct_trellis=False)
 
 
 @torch.no_grad()
@@ -609,9 +738,8 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
         weight_q, u8 = weight_q.flip(0), u8.flip(0)
         trellis = _tile(u8).contiguous().view(torch.int16)
     else:
-        weight_q, words, srow = ldlq_split(weight, L, CODES[bits], keep, pb)
+        weight_q, trellis, srow = _ldlq_split_impl(weight, L, CODES[bits], keep, pb, direct_trellis=True)
         del L
-        trellis = _words_to_trellis(words)
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)

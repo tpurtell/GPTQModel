@@ -405,3 +405,52 @@ def test_cuda_operands_are_checked_before_launch():
     tensors["fitq_srow"] = tensors["fitq_srow"].cuda()
     with pytest.raises(ValueError, match="different devices"):
         F.validate_fitq_tensors(tensors)
+
+
+def test_encode_tiles_batch_contract_cpu():
+    code = F.CODES[4]
+    empty = torch.empty(0, 64, 4, dtype=torch.float32)
+    out_empty = F.encode_tiles_batch(empty, code, 64, segments=[])
+    assert out_empty.shape == (0, 64) and out_empty.dtype == torch.int64
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
+    segs = [1, X.shape[0] - 1]
+    batched = F.encode_tiles_batch(X, code, 64, segments=segs)
+    ref = torch.cat([F.encode_tiles(X[:1], code, 64), F.encode_tiles(X[1:], code, 64)])
+    assert torch.equal(batched, ref)
+    with pytest.raises(ValueError, match="segments"):
+        F.encode_tiles_batch(X, code, 64, segments=[1, 1])
+    with pytest.raises(ValueError, match="segments"):
+        F.encode_tiles_batch(X, code, 64, segments=[-1, X.shape[0] + 1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bits", [4, 6])
+def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
+    code = F.CODES[bits]
+    g = torch.Generator().manual_seed(20261208 + bits)
+    # Cover small (B <= sm_count), medium, and persistent-CTA (B > nres) batches plus tie-heavy tiles.
+    X = torch.cat([
+        torch.randn(500, 64, 4, generator=g),
+        torch.zeros(4, 64, 4),
+        torch.full((4, 64, 4), -1.75),
+        torch.randint(-2, 3, (4, 64, 4), generator=g).float() * 0.25,
+    ]).cuda()
+    segs = [128, 128, 256]
+    for keep in (1024, 2048):
+        st_batch = F.encode_tiles_batch(X, code, keep, segments=segs)
+        st_ref = torch.cat([F.encode_tiles(X[:128], code, keep, reference=True),
+                            F.encode_tiles(X[128:256], code, keep, reference=True),
+                            F.encode_tiles(X[256:], code, keep, reference=True)])
+        assert torch.equal(st_batch, st_ref)
+        assert F.check_tailbiting(st_batch)
+
+    # Fused LDLQ path must be bit-identical to the pmsplit LDLQ fallback for both words and direct trellis.
+    W, raw = _synthetic(seed=7 + bits, n=256, rows=2048)
+    Wd = W.cuda()
+    L = torch.tril(torch.randn(256, 256, generator=g) * 0.01, diagonal=-1).cuda()
+    for direct in (False, True):
+        wq_fast, tr_fast, sr_fast = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=True)
+        wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=False)
+        assert torch.equal(wq_fast.view(torch.int32), wq_ref.view(torch.int32))
+        assert torch.equal(tr_fast, tr_ref)
+        assert torch.equal(sr_fast.view(torch.int32), sr_ref.view(torch.int32))
