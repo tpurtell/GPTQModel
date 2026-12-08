@@ -118,22 +118,43 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     return _projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
 
 
+PROJECTIONS_MAX_BATCH = 16           # projections staged on the device per batched quantizer call
+
+
 @torch.no_grad()
-def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None):
+def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, max_batch=PROJECTIONS_MAX_BATCH):
     """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
 
-    Bit-identical to calling ``quantize_projection`` on each pair in order; a codebook
-    with a batched quantizer (FITQ) encodes them together. Returns a list of
-    ``(packed, metrics, evidence)`` in input order.
+    Bit-identical to calling ``quantize_projection`` on each pair in order. A codebook with
+    a batched quantizer (FITQ) gets at most ``max_batch`` staged projections per call, each
+    released once validated; any other codebook stages and quantizes one projection at a
+    time. Returns a list of ``(packed, metrics, evidence)`` in input order.
     """
-    staged = [_projection_inputs(weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device,
-                                 codebook=codebook, apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
-              for weight, raw_hessian in items]
-    entries = [(working, raw, args) for working, raw, args, *_ in staged]
-    results = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
-    entries = None
-    return [_projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
-            for (_, _, packed), (_, _, args, shape, count, identity_rows) in zip(results, staged)]
+    arguments = dict(bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
+                     apply_out_scales=apply_out_scales, fitq_keep=fitq_keep)
+    items = list(items)
+    marked = marked_codebook(codebook)
+    if marked is None or not hasattr(marked, "quantize_many") or len(items) < 2:
+        return [quantize_projection(weight, raw_hessian, **arguments) for weight, raw_hessian in items]
+    if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
+        raise ValueError("max_batch must be a positive integer")
+    results = []
+    for start in range(0, len(items), max_batch):
+        entries, staged = [], []
+        for weight, raw_hessian in items[start:start + max_batch]:
+            working, raw, args, *meta = _projection_inputs(weight, raw_hessian, **arguments)
+            entries.append((working, raw, args))
+            staged.append((args, *meta))
+            del working, raw
+        # The quantizer clears ``entries`` as it takes each one: no staged copy outlives its turn.
+        quantized = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
+        for index, (_, _, packed) in enumerate(quantized):
+            args, shape, count, identity_rows = staged[index]
+            staged[index] = quantized[index] = None
+            results.append(_projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook))
+            del packed, args
+        del entries, staged, quantized
+    return results
 
 
 reconstruct_projection = reconstruct_core_projection

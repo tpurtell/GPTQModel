@@ -1863,47 +1863,59 @@ def quantize_exl3(
 def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bool = False) -> list:
     """``quantize_exl3`` of several matrices that share one device and codebook, in one call.
 
-    entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them. A codebook that defines
+    entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them; a batched codebook clears the
+    list's items as it takes them. A codebook that defines
     ``quantize_many`` (FITQ: one fused encoder launch per LDLQ block for all matrices) gets the whole list on
     this thread's quantization stream; any other codebook quantizes each entry in order. Either way the packed
     tensors and every ``quant_args`` are bit-identical to calling ``quantize_exl3`` on each entry in order.
     Returns ``[(weight_q or None, proxy_err, packed tensors)]`` in entry order.
     """
-    entries = list(entries)
+    if not isinstance(entries, list):
+        entries = list(entries)
     if not entries:
         return []
     codebooks = {codebook_for_quant_args(args).name for _, _, args in entries}
     devices = {str(torch.device(args["devices"][0])) for _, _, args in entries}
     codebook = codebook_for_quant_args(entries[0][2])
     if len(codebooks) != 1 or len(devices) != 1 or not hasattr(codebook, "quantize_many"):
-        return [quantize_exl3(weight, H_data, args, return_weight_q, verbose=verbose)
-                for weight, H_data, args in entries]
-    for _, _, args in entries:
-        if not codebook.supports(args["K"]):
-            raise ValueError(f"EXL3 codebook `{codebook.name}` does not support K={args['K']!r}")
-    host_bytes = 0
-    for weight, H_data, _ in entries:
-        hessian = H_data.get("H")
+        out = []
+        for index in range(len(entries)):
+            weight, H_data, args = entries[index]
+            entries[index] = None
+            out.append(quantize_exl3(weight, H_data, args, return_weight_q, verbose=verbose))
+            del weight, H_data, args
+        return out
+    unsupported = [args["K"] for _, _, args in entries if not codebook.supports(args["K"])]
+    if unsupported:
+        raise ValueError(f"EXL3 codebook `{codebook.name}` does not support K={unsupported[0]!r}")
+
+    def host_scratch(weight, H_data):
         hessian_device = H_data.get("H_swap_device")
         if hessian_device is None:
-            hessian_device = getattr(hessian, "device", None)
-        host_bytes += exl3_cpu_offload_scratch_bytes(
+            hessian_device = getattr(H_data.get("H"), "device", None)
+        return exl3_cpu_offload_scratch_bytes(
             *weight.shape, single_use=bool(H_data.get("single_use")), verbose=verbose,
             return_weight_q=return_weight_q,
             cpu_hessian=hessian_device is not None and torch.device(hessian_device).type == "cpu",
         )
+
+    def record(weight, H_data, device, stream):
+        if weight.is_cuda and weight.device == device:
+            weight.record_stream(stream)
+        h_tensor = H_data.get("H")
+        if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
+            h_tensor.record_stream(stream)
+
+    # No loop variable may hold a matrix while the batch runs: the quantizer releases each one in turn.
+    host_bytes = sum(host_scratch(entry[0], entry[1]) for entry in entries)
     with exl3_host_reservation(host_bytes):
         device = torch.device(entries[0][2]["devices"][0])
         quant_stream = get_quant_stream(device)
         outer_stream = torch.cuda.current_stream(device)
         quant_stream.wait_stream(outer_stream)
         if quant_stream != outer_stream:
-            for weight, H_data, _ in entries:
-                if weight.is_cuda and weight.device == device:
-                    weight.record_stream(quant_stream)
-                h_tensor = H_data.get("H")
-                if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
-                    h_tensor.record_stream(quant_stream)
+            for index in range(len(entries)):
+                record(entries[index][0], entries[index][1], device, quant_stream)
         with torch.cuda.stream(quant_stream):
             try:
                 return codebook.quantize_many(entries, return_weight_q, verbose=verbose)

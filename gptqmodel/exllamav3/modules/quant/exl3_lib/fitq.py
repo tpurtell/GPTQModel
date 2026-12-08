@@ -918,39 +918,86 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     return _fitq_finish(state, weight_q, trellis, srow, quant_args, return_weight_q)
 
 
+MANY_MAX_BATCH = 16                  # matrices per lockstep LDLQ batch
+
+
+def batch_entry_bytes(k: int, n: int) -> int:
+    """Device bytes one prepared matrix holds through a batched LDLQ: the rotated weight, its reconstruction and
+    product cache ([k, n] FP32 each), and the finalized Hessian and its LDL factor ([k, k] FP32 each)."""
+    return 3 * 4 * k * n + 2 * 4 * k * k
+
+
+def _batch_key(weight: torch.Tensor, quant_args: dict):
+    """The lockstep batch a matrix can join, from its arguments alone (before any mutation); None = alone."""
+    bits = int(quant_args["K"])
+    keep = int(quant_args.get("fitq_keep", DEFAULT_KEEP))
+    device = torch.device(quant_args["devices"][0])
+    k, n = weight.shape
+    if bits == PLAIN8_BITS or device.type != "cuda" or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128 or n % 128:
+        return None
+    return bits, keep, k, n, str(device)
+
+
 @torch.no_grad()
-def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bool = False) -> list:
+def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
+                       max_batch: int = MANY_MAX_BATCH, max_batch_bytes: int | None = None) -> list:
     """`quantize_fitq` of several matrices, bit-identical to calling it on each in order.
 
-    entries: [(weight, H_data, quant_args)] as quantize_fitq takes them (weights consumed); each quant_args gets
-    its own error_metrics. Matrices that share a t4/t6 geometry and keep run their block LDLQ in lockstep, one
-    fused encoder launch per 16-row block for all of them (`_ldlq_split_batch`); plain8, fallback and lone
-    matrices run as quantize_fitq runs them. Returns [(weight_q or None, proxy_err, packed tensors)] in order."""
-    args = [quant_args for _, _, quant_args in entries]
-    states = [_fitq_prepare(weight, H_data, quant_args, verbose) for weight, H_data, quant_args in entries]
-    entries = None
-    fitted = [None] * len(states)
-    batches = {}
-    for index, state in enumerate(states):
-        if (state["bits"] != PLAIN8_BITS and state["L"] is not None and state["weight"].device.type == "cuda"
-                and 1 <= state["keep"] <= _BEAM_MAX_KEEP and state["k"] % 128 == 0):
-            key = (state["bits"], state["keep"], state["k"], state["n"], state["weight"].device)
-            batches.setdefault(key, []).append(index)
-    for (bits, keep, *_), members in batches.items():
-        if len(members) < 2:
-            continue
-        results = _ldlq_split_batch([states[m]["weight"] for m in members], [states[m]["L"] for m in members],
-                                    CODES[bits], keep)
-        if results is None:
-            continue                      # a tile needs the pmsplit retry: these run alone, as quantize_fitq would
-        for m, result in zip(members, results):
-            states[m]["L"] = None
-            fitted[m] = result
-    out = []
-    for index, state in enumerate(states):
-        weight_q, trellis, srow = fitted[index] if fitted[index] is not None else _fitq_ldlq(state)
-        fitted[index] = None
-        out.append(_fitq_finish(state, weight_q, trellis, srow, args[index], return_weight_q))
+    entries: [(weight, H_data, quant_args)] as quantize_fitq takes them (weights consumed; a list's items are
+    cleared as they are taken, so the caller holds no matrix past its turn); each quant_args gets
+    its own error_metrics. t4/t6 matrices that share a geometry, keep and device run their block LDLQ in lockstep
+    (`_ldlq_split_batch`, one fused encoder launch per 16-row block for the batch), in batches of at most
+    `max_batch` matrices and `max_batch_bytes` of prepared state (`batch_entry_bytes`; default half the device's
+    free memory). Everything else, and any call whose entries share a quant_args or H_data mapping (the prepare
+    writes per-matrix metadata into both), runs as quantize_fitq runs it, one matrix at a time. Each matrix's
+    state is released once it finishes. Returns [(weight_q or None, proxy_err, packed tensors)] in entry order."""
+    if not isinstance(entries, list):
+        entries = list(entries)
+    arguments = [args for _, _, args in entries]
+    out = [None] * len(entries)
+    shared = (len({id(args) for _, _, args in entries}) != len(entries)
+              or len({id(H_data) for _, H_data, _ in entries}) != len(entries))
+    groups, alone = {}, []
+    for index in range(len(entries)):
+        key = None if shared else _batch_key(entries[index][0], entries[index][2])
+        (alone.append(index) if key is None else groups.setdefault(key, []).append(index))
+    for index in alone:
+        weight, H_data, args = entries[index]
+        entries[index] = None
+        out[index] = quantize_fitq(weight, H_data, args, return_weight_q, verbose)
+        del weight, H_data, args
+    for (bits, keep, k, n, device), members in groups.items():
+        budget = max_batch_bytes
+        if budget is None:
+            budget = torch.cuda.mem_get_info(torch.device(device))[0] // 2
+        size = max(1, min(int(max_batch), budget // batch_entry_bytes(k, n)))
+        for start in range(0, len(members), size):
+            chunk = members[start:start + size]
+            states = {}
+            for index in chunk:
+                weight, H_data, args = entries[index]
+                entries[index] = None
+                states[index] = _fitq_prepare(weight, H_data, args, verbose)
+                del weight, H_data
+            # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as quantize_fitq would.
+            lockstep = [index for index in chunk if states[index]["L"] is not None]
+            results = None
+            if len(lockstep) > 1:
+                results = _ldlq_split_batch([states[i]["weight"] for i in lockstep],
+                                            [states[i]["L"] for i in lockstep], CODES[bits], keep)
+            fitted = dict(zip(lockstep, results)) if results is not None else {}
+            del results
+            for index in chunk:
+                state = states.pop(index)
+                fit = fitted.pop(index, None)
+                if fit is None:
+                    fit = _fitq_ldlq(state)                # alone, or the batch handed a pmsplit retry back
+                else:
+                    state["L"] = None
+                weight_q, trellis, srow = fit
+                del fit
+                out[index] = _fitq_finish(state, weight_q, trellis, srow, arguments[index], return_weight_q)
+                del state, weight_q, trellis, srow
     return out
 
 

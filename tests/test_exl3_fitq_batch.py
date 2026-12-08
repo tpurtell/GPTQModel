@@ -95,3 +95,70 @@ def test_other_codebooks_quantize_each_entry_in_order():
     for a, b in zip(alone, glm5_core.quantize_projections(items, bits=4, device="cuda:0", codebook="mul1")):
         _same(a, b)
     assert Q.quantize_exl3_many([]) == []
+
+
+def _fitq_entries(bits_list, *, args=None, seed=400):
+    out = []
+    for index, bits in enumerate(bits_list):
+        weight = _weight(256, 256, seed + index).float().T.contiguous()
+        raw = _raw(256, seed + 50 + index)
+        raw["single_use"] = True
+        entry_args = args if args is not None else {}
+        entry_args.update({"K": bits, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")],
+                           "codebook": "fitq"})
+        out.append((weight, raw, entry_args))
+    return out
+
+
+def test_shared_quant_args_fall_back_to_the_sequential_pattern():
+    # One quant_args mapping reused across entries is a valid sequential pattern: each call's metrics are read
+    # before the next call overwrites the mapping. The batch must not prepare them all before finishing any.
+    shared = {}
+    expected = []
+    for weight, raw, args in _fitq_entries((4, 4, 4), args=shared):
+        _, err, packed = F.quantize_fitq(weight, raw, args)
+        expected.append((err, packed, dict(args["error_metrics"])))
+    shared_b = {}
+    got = F.quantize_fitq_many(_fitq_entries((4, 4, 4), args=shared_b))
+    for (err, packed, _), (_, err_b, packed_b) in zip(expected, got):
+        assert err == err_b and all(torch.equal(packed[k], packed_b[k]) for k in packed)
+    assert shared_b["error_metrics"] == expected[-1][2]
+
+
+def test_batches_are_bounded_by_count_and_bytes(monkeypatch):
+    sizes = []
+    real = F._ldlq_split_batch
+    def recording(weights, Ls, code, keep):
+        sizes.append(len(weights))
+        return real(weights, Ls, code, keep)
+    monkeypatch.setattr(F, "_ldlq_split_batch", recording)
+    expected = [F.quantize_fitq(w, r, a)[2] for w, r, a in _fitq_entries((4,) * 5)]
+    got = F.quantize_fitq_many(_fitq_entries((4,) * 5), max_batch=2)
+    assert sizes == [2, 2]                                   # the lone tail runs as quantize_fitq
+    sizes.clear()
+    two = 2 * F.batch_entry_bytes(256, 256)
+    got_bytes = F.quantize_fitq_many(_fitq_entries((4,) * 5), max_batch_bytes=two + 1)
+    assert sizes == [2, 2]
+    for packed, (_, _, a), (_, _, b) in zip(expected, got, got_bytes):
+        assert all(torch.equal(packed[k], a[k]) and torch.equal(packed[k], b[k]) for k in packed)
+
+
+def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch):
+    # Every batched launch (wider than one matrix) reports an unsettled tile; single-matrix launches do not.
+    real_ext = F._ext()
+    wide = []
+    class Ext:
+        def __getattr__(self, name):
+            return getattr(real_ext, name)
+        def fitq_encode_ldlq_block(self, b_w, comp, srow, b_q, diff, words, trellis, status, *rest):
+            real_ext.fitq_encode_ldlq_block(b_w, comp, srow, b_q, diff, words, trellis, status, *rest)
+            if b_w.shape[1] > 384:
+                wide.append(b_w.shape[1])
+                status.bitwise_or_(2)
+    items = [(_weight(384, 256, 600 + i), _raw(256, 700 + i)) for i in range(3)]
+    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq") for w, r in items]
+    monkeypatch.setattr(F, "_ext", lambda: Ext())
+    batched = glm5_core.quantize_projections(items, bits=4, device="cuda:0", codebook="fitq")
+    assert wide                                               # the batch ran, was handed back, and refit alone
+    for a, b in zip(alone, batched):
+        _same(a, b)
