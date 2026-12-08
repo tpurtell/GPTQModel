@@ -27,6 +27,7 @@ from gptqmodel.quantization.rco_formats import (
     RCOFormatError,
     RCOPlan,
     adapter_for,
+    adapter_from_settings,
     allocate,
     awq_runtime_requirement,
     default_resolution,
@@ -124,6 +125,30 @@ def test_exl3_options_are_integer_trellis_widths():
     assert adapter.labels() == tuple(f"k{bits}" for bits in EXL3_STAGED_WIDTHS)
     assert adapter.costs().tolist() == [float(bits) for bits in EXL3_STAGED_WIDTHS]
     assert all(float(option.payload["bits"]).is_integer() for option in adapter.options())
+
+
+@pytest.mark.parametrize("options", [None, (2, 3, 4), (4,), (4, 6, 8)])
+def test_exl3_rco_refuses_fitq_before_width_selection(options):
+    config = EXL3Config(bits=4, codebook=" FITQ ")
+    assert config.codebook == "fitq"  # Ordinary EXL3 config remains valid.
+    with pytest.raises(RCOFormatError, match="RCO does not support FITQ"):
+        adapter_for(config, options=options)
+
+
+@pytest.mark.parametrize("labels", [("k2", "k3", "k4"), ("k4",), ("k4", "k6", "k8")])
+def test_exl3_rco_refuses_fitq_settings(labels):
+    with pytest.raises(RCOFormatError, match="RCO does not support FITQ"):
+        adapter_from_settings("exl3", {"codebook": "fitq", "out_scales": "auto"}, labels)
+
+
+@pytest.mark.parametrize("codebook,marker_bits", [("3inst", 0), ("mcg", 32), ("mul1", 32)])
+def test_exl3_rco_legacy_codebook_widths_and_packed_cost_unchanged(codebook, marker_bits):
+    adapter = adapter_for(EXL3Config(bits=3, codebook=codebook), options=(3, 2, 4))
+    assert adapter.labels() == ("k3", "k2", "k4")
+    assert adapter.costs().tolist() == [3., 2., 4.]
+    assert [adapter.packed_bits(option, 128, 256) for option in adapter.options()] == [
+        bits * 128 * 256 + 16 * (128 + 256) + marker_bits for bits in (3, 2, 4)
+    ]
 
 
 def test_gguf_options_use_the_ggml_block_costs():
@@ -226,6 +251,13 @@ def test_plan_round_trips_through_json():
     assert restored.assignment == plan.assignment
     assert restored.achieved_bits == plan.achieved_bits
     assert restored.runtime_note == plan.runtime_note
+
+    # A plan with previously accepted scores/costs cannot opt into an
+    # unsupported codebook merely by changing its serialized settings.
+    payload = plan.to_dict()
+    payload["settings"]["codebook"] = "fitq"
+    with pytest.raises(RCOFormatError, match="RCO does not support FITQ"):
+        RCOPlan.from_dict(payload)
 
 
 def test_allocation_rejects_a_bad_score_shape():
