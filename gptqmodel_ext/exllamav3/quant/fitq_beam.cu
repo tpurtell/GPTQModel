@@ -38,7 +38,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -1539,7 +1538,6 @@ BeamArgs make_args(int64_t f_bits, int64_t sc, int64_t delta, int64_t K, const a
   a.centre = (float)centre;
   a.unit = (float)unit;
   a.tmul = 1.3f;
-  if (const char* e = getenv("FITQ_BEAM_TMUL")) a.tmul = (float)atof(e);  // DEV
   return a;
 }
 
@@ -1548,8 +1546,7 @@ BeamArgs make_args(int64_t f_bits, int64_t sc, int64_t delta, int64_t K, const a
 template <bool ROWS>
 void dispatch(const at::Tensor& like, const float* X, const float* srow, int out_dim, int B, int n, int K,
               const BeamArgs& a, int64_t* states_p, float* bq_p, int64_t* words_p, int* status_p, bool status_acc) {
-  bool wide = B <= sm_count(like.get_device());
-  if (const char* e = getenv("FITQ_BEAM_NT")) wide = atoi(e) == 1024;  // DEV
+  const bool wide = B <= sm_count(like.get_device());
   if (K <= 1024) {
     if (wide) launch<1024, 1024, ROWS>(like, X, srow, out_dim, B, n, K, a, states_p, bq_p, words_p, status_p, status_acc);
     else launch<1024, 512, ROWS>(like, X, srow, out_dim, B, n, K, a, states_p, bq_p, words_p, status_p, status_acc);
