@@ -12,6 +12,7 @@ whole quantizer on a random 256 x 256 matrix with a synthetic Hessian.
 import base64
 import json
 import struct
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -405,3 +406,234 @@ def test_cuda_operands_are_checked_before_launch():
     tensors["fitq_srow"] = tensors["fitq_srow"].cuda()
     with pytest.raises(ValueError, match="different devices"):
         F.validate_fitq_tensors(tensors)
+
+
+def test_encode_tiles_batch_contract_cpu():
+    code = F.CODES[4]
+    empty = torch.empty(0, 64, 4, dtype=torch.float32)
+    out_empty = F.encode_tiles_batch(empty, code, 64, segments=[])
+    assert out_empty.shape == (0, 64) and out_empty.dtype == torch.int64
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
+    segs = [1, X.shape[0] - 1]
+    batched = F.encode_tiles_batch(X, code, 64, segments=segs)
+    ref = torch.cat([F.encode_tiles(X[:1], code, 64), F.encode_tiles(X[1:], code, 64)])
+    assert torch.equal(batched, ref)
+    with pytest.raises(ValueError, match="segments"):
+        F.encode_tiles_batch(X, code, 64, segments=[1, 1])
+    with pytest.raises(ValueError, match="segments"):
+        F.encode_tiles_batch(X, code, 64, segments=[-1, X.shape[0] + 1])
+    with pytest.raises(TypeError, match="SplitCode"):
+        F.encode_tiles_batch(X, "not_a_code", 64)
+    with pytest.raises(ValueError, match="keep"):
+        F.encode_tiles_batch(X, code, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bits", [4, 6])
+def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
+    code = F.CODES[bits]
+    g = torch.Generator().manual_seed(20261208 + bits)
+    # Cover small (B <= sm_count), medium, and persistent-CTA (B > nres) batches plus tie-heavy tiles.
+    X = torch.cat([
+        torch.randn(500, 64, 4, generator=g),
+        torch.zeros(4, 64, 4),
+        torch.full((4, 64, 4), -1.75),
+        torch.randint(-2, 3, (4, 64, 4), generator=g).float() * 0.25,
+    ]).cuda()
+    segs = [128, 128, 256]
+    for keep in (1024, 2048):
+        st_batch = F.encode_tiles_batch(X, code, keep, segments=segs)
+        st_ref = torch.cat([F.encode_tiles(X[:128], code, keep, reference=True),
+                            F.encode_tiles(X[128:256], code, keep, reference=True),
+                            F.encode_tiles(X[256:], code, keep, reference=True)])
+        assert torch.equal(st_batch, st_ref)
+        assert F.check_tailbiting(st_batch)
+
+    # Fused LDLQ path must be bit-identical to the pmsplit LDLQ fallback for both words and direct trellis.
+    W, raw = _synthetic(seed=7 + bits, n=256, rows=2048)
+    Wd = W.cuda()
+    L = torch.tril(torch.randn(256, 256, generator=g) * 0.01, diagonal=-1).cuda()
+    for direct in (False, True):
+        wq_fast, tr_fast, sr_fast = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=True)
+        wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=False)
+        assert torch.equal(wq_fast.view(torch.int32), wq_ref.view(torch.int32))
+        assert torch.equal(tr_fast, tr_ref)
+        assert torch.equal(sr_fast.view(torch.int32), sr_ref.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bits", [4, 6])
+def test_cuda_persistent_ldlq_exact(bits):
+    """Exercise persistent-CTA dynamic tile work-stealing in fused LDLQ (B > nres on both SM121 and SM120)."""
+    code = F.CODES[bits]
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    # On 48-SM SM121 nres=96 and on 188-SM SM120 nres=376; B >= max(512, 2*sm_count + 64) forces persistent=1.
+    B = max(512, sm_count * 2 + 64)
+    n = B * 16
+    g = torch.Generator().manual_seed(20261209 + bits)
+    Wd = (torch.randn(32, n, generator=g) * 0.05).cuda()
+    L = torch.tril(torch.randn(32, 32, generator=g) * 0.01, diagonal=-1).cuda()
+    for direct in (False, True):
+        wq_fast, tr_fast, sr_fast = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=True)
+        wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(Wd, L, code, 1024, direct_trellis=direct, use_beam=False)
+        assert torch.equal(wq_fast.view(torch.int32), wq_ref.view(torch.int32))
+        assert torch.equal(tr_fast, tr_ref)
+        assert torch.equal(sr_fast.view(torch.int32), sr_ref.view(torch.int32))
+    if bits == 4:
+        # Also cover the KM=2048 persistent LDLQ specialization (16-row single block keeps runtime tiny).
+        wq_fast, tr_fast, sr_fast = F._ldlq_split_impl(Wd[:16], None, code, 2048, direct_trellis=True, use_beam=True)
+        wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(Wd[:16], None, code, 2048, direct_trellis=True, use_beam=False)
+        assert torch.equal(wq_fast.view(torch.int32), wq_ref.view(torch.int32))
+        assert torch.equal(tr_fast, tr_ref)
+        assert torch.equal(sr_fast.view(torch.int32), sr_ref.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_cuda_nonfinite_targets_raise(bad_val):
+    code = F.CODES[4]
+    g = torch.Generator().manual_seed(20261210)
+    X = torch.randn(8, 64, 4, generator=g).cuda()
+    X[5, 19, 2] = bad_val
+    with pytest.raises(RuntimeError, match="non-finite"):
+        F.encode_tiles(X, code, 512)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        F.encode_tiles_batch(X, code, 512, segments=[3, 5])
+    # Fused LDLQ status_acc bit 1 path: finite weights/srow with non-finite feedback L -> non-finite target.
+    Wd = (torch.randn(32, 256, generator=g) * 0.05).cuda()
+    L = torch.zeros(32, 32, device="cuda", dtype=torch.float32)
+    L[16, 0] = bad_val
+    with pytest.raises(RuntimeError, match="non-finite"):
+        F._ldlq_split_impl(Wd, L, code, 512, direct_trellis=True, use_beam=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_large_magnitude_retry_path():
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    code = F.CODES[4]
+    g = torch.Generator().manual_seed(20261211)
+    X = torch.randn(8, 64, 4, generator=g).cuda()
+    # Recoverable >1e15 target: triggers fitq_beam.cu X_LIMIT retry while squared error (~4e30) stays finite in fp32.
+    X[5, 11, 2] = 2e15
+    _, retry_idx = ext.fitq_encode_tiles(
+        X, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+    )
+    assert retry_idx.tolist() == [5]
+    ref = F.encode_tiles(X, code, 512, reference=True)
+    assert torch.equal(F.encode_tiles(X, code, 512), ref)
+    assert torch.equal(F.encode_tiles_batch(X, code, 512, segments=[3, 5]), ref)
+
+    # Unrecoverable >1e15 target (1e20^2 overflows fp32 to +inf): retry fails and must report ORIGINAL tile index 5.
+    X_unrec = X.clone()
+    X_unrec[5, 11, 2] = 1e20
+    _, retry_idx_unrec = ext.fitq_encode_tiles(
+        X_unrec, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+    )
+    assert retry_idx_unrec.tolist() == [5]
+    with pytest.raises(RuntimeError, match=r"sequence 5\b"):
+        F.encode_tiles(X_unrec, code, 512)
+    with pytest.raises(RuntimeError, match=r"sequence 5\b"):
+        F.encode_tiles(X_unrec, code, 512, chunk=4)
+    with pytest.raises(RuntimeError, match=r"sequence 5\b"):
+        F.encode_tiles_batch(X_unrec, code, 512, segments=[3, 5])
+
+    # Fused LDLQ transparent retry on |x| > 1e15 via large feedback L (squared error still finite in fp32).
+    Wd = (torch.randn(32, 256, generator=g) + 0.5).cuda()
+    srow_16 = F._row_scale(Wd[:16].square().mean(dim=0).sqrt())
+    comp_big = torch.zeros_like(Wd[:16])
+    comp_big[0, 0] = 2e15
+    bq_tmp = torch.empty_like(Wd[:16])
+    tr_tmp = torch.empty((16, 32), dtype=torch.int32, device="cuda")
+    status_acc = torch.zeros(1, dtype=torch.int32, device="cuda")
+    empty_f32 = F._empty_cached(Wd.device, torch.float32)
+    empty_i64 = F._empty_cached(Wd.device, torch.int64)
+    ext.fitq_encode_ldlq_block(
+        Wd[:16], comp_big, srow_16, bq_tmp, empty_f32, empty_i64, tr_tmp, status_acc,
+        code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+    )
+    assert int(status_acc.item()) == 2
+
+    L = torch.zeros(32, 32, device="cuda", dtype=torch.float32)
+    L[16, 0] = 2e16
+    wq_fast, tr_fast, sr_fast = F._ldlq_split_impl(Wd, L, code, 512, direct_trellis=True, use_beam=True)
+    wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(Wd, L, code, 512, direct_trellis=True, use_beam=False)
+    assert torch.equal(wq_fast.view(torch.int32), wq_ref.view(torch.int32))
+    assert torch.equal(tr_fast, tr_ref)
+    assert torch.equal(sr_fast.view(torch.int32), sr_ref.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_noncontiguous_inputs_exact():
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    code = F.CODES[4]
+    g = torch.Generator().manual_seed(20261212)
+    X_big = torch.randn(16, 64, 4, generator=g).cuda()
+    X_slice = X_big[::2]
+    X_trans = torch.randn(64, 8, 4, generator=g).cuda().transpose(0, 1)
+    assert not X_slice.is_contiguous() and not X_trans.is_contiguous()
+
+    for X_nc in (X_slice, X_trans):
+        X_c = X_nc.contiguous()
+        ref = F.encode_tiles(X_c, code, 512)
+        assert torch.equal(F.encode_tiles(X_nc, code, 512), ref)
+        assert torch.equal(F.encode_tiles_batch(X_nc, code, 512, segments=[3, 5]), ref)
+        st_nc, retry_nc = ext.fitq_encode_tiles(
+            X_nc, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+        )
+        assert retry_nc.numel() == 0 and torch.equal(st_nc, ref)
+
+    # Non-contiguous LDLQ inputs (b_w, comp, srow).
+    W_big = torch.randn(32, 512, generator=g).cuda()
+    W_nc = W_big[:, ::2]
+    assert not W_nc.is_contiguous()
+    wq_nc, tr_nc, sr_nc = F._ldlq_split_impl(W_nc, None, code, 512, direct_trellis=True, use_beam=True)
+    wq_c, tr_c, sr_c = F._ldlq_split_impl(W_nc.contiguous(), None, code, 512, direct_trellis=True, use_beam=False)
+    assert torch.equal(wq_nc.view(torch.int32), wq_c.view(torch.int32))
+    assert torch.equal(tr_nc, tr_c)
+    assert torch.equal(sr_nc.view(torch.int32), sr_c.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_concurrent_same_stream_thread_safety():
+    """Verify BeamWorkspace per-workspace mutex serializes concurrent host threads sharing (dev, stream)."""
+    code = F.CODES[4]
+    n_threads = 4
+    inputs = []
+    expected = []
+    for t in range(n_threads):
+        g = torch.Generator().manual_seed(20261220 + t)
+        X = torch.randn(16, 64, 4, generator=g).cuda()
+        if t == 1:
+            # Exercise concurrent h_hdr/retry readback alongside normal tiles on the same stream.
+            X[3, 5, 1] = 2e15
+        inputs.append(X)
+        expected.append(F.encode_tiles(X, code, 512))
+    torch.cuda.synchronize()
+
+    barrier = threading.Barrier(n_threads)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            torch.cuda.set_device(0)
+            X = inputs[idx]
+            ref = expected[idx]
+            barrier.wait()
+            for it in range(4):
+                out = (
+                    F.encode_tiles(X, code, 512)
+                    if (it & 1) == 0
+                    else F.encode_tiles_batch(X, code, 512, segments=[4, 12])
+                )
+                assert torch.equal(out, ref), f"thread {idx} iter {it} mismatch"
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors, f"concurrent same-stream errors: {errors!r}"

@@ -93,6 +93,7 @@ def _source_files() -> list[str]:
         "quant/exl3_devctx.cu",
         "quant/exl3_gemm.cu",
         "quant/exl3_kernel_map.cu",
+        "quant/fitq_beam.cu",
         "quant/fitq_pmsplit.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
@@ -169,6 +170,8 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "had_r_128",
         "hgemm",
         "fitq_encode_pass",
+        "fitq_encode_tiles",
+        "fitq_encode_ldlq_block",
         "bc_linear_exl3_run",
     ),
     sources=_source_files,
@@ -337,6 +340,47 @@ class _ExllamaV3TorchOpsFacade:
             fv, float(centre), float(unit), bool(reference),
         )
         return states, status
+
+    def fitq_encode_tiles(
+        self,
+        X: torch.Tensor,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+    ):
+        """Tail-biting FITQ Q3 split-trellis encode (fused two-pass class-list kernel): returns (states, retry_idx)."""
+        states, retry_idx = _runtime_op("fitq_encode_tiles")(
+            X, int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+        )
+        return states, retry_idx
+
+    def fitq_encode_ldlq_block(
+        self,
+        b_w: torch.Tensor,
+        comp: torch.Tensor,
+        srow: torch.Tensor,
+        b_q_out: torch.Tensor,
+        diff_out: torch.Tensor,
+        words_out: torch.Tensor,
+        trellis_u32_out: torch.Tensor,
+        status_acc: torch.Tensor,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+    ) -> None:
+        """Zero-sync fused two-pass FITQ LDLQ 16-row block quantizer."""
+        _runtime_op("fitq_encode_ldlq_block")(
+            b_w, comp, srow, b_q_out, diff_out, words_out, trellis_u32_out, status_acc,
+            int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+        )
 
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)
