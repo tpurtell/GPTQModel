@@ -294,10 +294,15 @@ def test_fitq_storage_entry_meta_shell(bits):
         assert entry["codebook"] == F.CODEBOOK_NAMES[bits]
         with pytest.raises(ValueError, match="not materialized"):
             F.validate_fitq_tensors(dict(layer.named_buffers()))
-        # Even metadata must have the correct structural FITQ layout.
-        layer.fitq_srow = layer.fitq_srow[:-1]
-        with pytest.raises(ValueError, match="fitq_srow"):
-            layer.tensor_storage_entry()
+        # Every metadata part is still subject to dtype and shape checks.
+        for name in ("trellis", "suh", "svh", "fitq", "fitq_srow"):
+            original = getattr(layer, name)
+            for malformed in (original.float() if original.dtype != torch.float32 else original.long(),
+                              original.reshape(-1).repeat(2)):
+                setattr(layer, name, malformed)
+                with pytest.raises(ValueError, match=name):
+                    layer.tensor_storage_entry()
+            setattr(layer, name, original)
 
 
 def test_fitq_meta_storage_validation_is_not_materialized_validation():
@@ -313,6 +318,21 @@ def test_fitq_meta_storage_validation_is_not_materialized_validation():
         # Partially materialized shells also preserve the checkpoint geometry.
         shell.fitq = packed["fitq"].clone()
         assert shell.tensor_storage_entry() == entry
+        shell.fitq_srow = packed["fitq_srow"].clone()
+        assert shell.tensor_storage_entry() == entry
+        assert shell.trellis.device.type == "meta"
+        # Do not defer available value checks merely because trellis is meta.
+        for name, malformed in (
+            ("fitq", packed["fitq"] + 2),
+            ("fitq_srow", packed["fitq_srow"].clone().fill_(0)),
+            ("suh", packed["suh"].clone().fill_(0)),
+            ("svh", packed["svh"].clone().fill_(2)),
+        ):
+            setattr(shell, name, malformed)
+            with pytest.raises(ValueError, match=name):
+                shell.tensor_storage_entry()
+            setattr(shell, name, packed[name].clone())
+            assert shell.tensor_storage_entry() == entry
         for name, value in packed.items():
             setattr(shell, name, value.clone())
         assert shell.tensor_storage_entry() == entry
@@ -320,6 +340,29 @@ def test_fitq_meta_storage_validation_is_not_materialized_validation():
         shell.fitq = packed["fitq"] + 2
         with pytest.raises(ValueError, match="does not match the packed width"):
             shell.tensor_storage_entry()
+
+
+@pytest.mark.parametrize("codebook,multiplier", [("mcg", 0xCBAC1FED), ("mul1", 0x83DCD12D)])
+@pytest.mark.parametrize("include_multiplier", [False, True])
+def test_exl3_meta_multiplier_storage(codebook, multiplier, include_multiplier):
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    stored_tensors = {
+        "p.trellis": {"shape": [8, 8, 64], "torch_dtype": "int16"},
+        f"p.{codebook}": {"shape": [], "torch_dtype": "int32"},
+    }
+    storage = {"stored_tensors": stored_tensors}
+    key = f"{codebook}_multiplier"
+    if include_multiplier:
+        storage[key] = multiplier
+    for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
+        shell = cls(in_features=128, out_features=128, name="p", tensor_storage=storage)
+        entry = shell.tensor_storage_entry()
+        assert entry["stored_tensors"] == stored_tensors
+        assert entry.get(key) == (multiplier if include_multiplier else None)
+        setattr(shell, codebook, torch.tensor(multiplier, dtype=torch.uint32).view(torch.int32))
+        assert shell.tensor_storage_entry()[key] == multiplier
 
 
 def _malformed():

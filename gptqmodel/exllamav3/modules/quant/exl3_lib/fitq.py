@@ -250,8 +250,9 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
       - all of them are materialized on one device.
 
     Only storage metadata callers may pass allow_meta=True. If any required
-    tensor is meta, validate the layout and infer K from the packed width;
-    actual values must be validated again after materialization before decoding.
+    tensor is meta, validate the layout and infer K from the packed width.
+    All materialized parts still undergo value validation and must share one
+    device; only unavailable values are deferred until materialization.
     Fully materialized sets always undergo the complete validation."""
     def fail(why):
         raise ValueError(f"invalid MC-FITQ tensors for `{name}`: {why}")
@@ -268,8 +269,7 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
             fail(f"`{key}` is not materialized")
         parts[key] = t
     trellis, suh, svh, marker, srow = (parts[k] for k in ("trellis", "suh", "svh", "fitq", "fitq_srow"))
-    metadata_only = allow_meta and any(t.device.type == "meta" for t in parts.values())
-    if not metadata_only and len({t.device for t in parts.values()}) != 1:
+    if len({t.device for t in parts.values() if t.device.type != "meta"}) > 1:
         fail("tensors are on different devices")
     if trellis.dtype != torch.int16 or trellis.ndim != 3 or trellis.shape[-1] not in (64, 96, 128):
         fail("`trellis` must be int16 [in/16, out/16, 16*K] with K in (4, 6, 8)")
@@ -285,15 +285,13 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         fail("`svh` must be fp16 [out] of +-1 or 0")
     if srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
-    if metadata_only:
-        return bits
-    if int(marker.reshape(()).item()) != bits:
+    if marker.device.type != "meta" and int(marker.reshape(()).item()) != bits:
         fail(f"`fitq` marker {int(marker.reshape(()).item())} does not match the packed width K={bits}")
-    if not bool((suh.abs() == 1).all()):
+    if suh.device.type != "meta" and not bool((suh.abs() == 1).all()):
         fail("`suh` must be fp16 [in] of +-1")
-    if not bool(((svh.abs() == 1) | (svh == 0)).all()):
+    if svh.device.type != "meta" and not bool(((svh.abs() == 1) | (svh == 0)).all()):
         fail("`svh` must be fp16 [out] of +-1 or 0")
-    if not bool((torch.isfinite(srow) & (srow > 0)).all()):
+    if srow.device.type != "meta" and not bool((torch.isfinite(srow) & (srow > 0)).all()):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
     return bits
 
