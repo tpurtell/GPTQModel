@@ -99,29 +99,38 @@ def section_digest(quick):
         ("expert-down-fp32", 2048, torch.float32, [2048] * 8 + [1, 2048, 255]),
         ("odd-width", 1000, torch.float32, [300, 5]),
         ("narrow", 17, torch.float16, [1, 2, 3, 500]),
+        ("kv-b", 512, torch.bfloat16, [2048, 6, 133, 1]),
+        ("expert-down-tails", 2048, torch.float32, [2048, 5, 6, 7, 2048 + 6, 1]),
     ]
     if not quick:
         cases.append(("dense-bf16-down", 12288, torch.bfloat16, [2048, 300]))
     for name, width, dtype, counts in cases:
         chunks = [rows_for(n, width, dtype, seed=i + 17 * width) for i, n in enumerate(counts)]
-        out = {}
-        for kernel in ("torch", "fused"):
+        out, kernels = {}, {}
+        for kernel in ("torch", "auto"):
             acc = accumulate(kernel, width, chunks)
             out[kernel] = digest(acc.snapshot())
+            kernels[kernel] = acc.kernel
             assert acc.count == sum(counts)
-        noncontig = Accumulator(width, device="cuda", kernel="fused", fail_stop=True)
+        strided = Accumulator(width, device="cuda", fail_stop=True)
         for chunk in chunks:
-            noncontig.add(torch.cat([chunk, chunk], dim=1)[:, ::2] if width > 1 else chunk)
-        out["fused-strided"] = digest(noncontig.snapshot())
-        partial = Accumulator(width, device="cuda", kernel="fused", fail_stop=True, max_rows=100)
+            strided.add(torch.stack((chunk, chunk), dim=-1)[..., 0])
+        out["auto-strided"] = digest(strided.snapshot())
+        hosted = Accumulator(width, device="cuda", fail_stop=True)
+        for chunk in chunks:
+            hosted.add(chunk.cpu())
+        out["auto-host-rows"] = digest(hosted.snapshot())
+        partial = Accumulator(width, device="cuda", fail_stop=True, max_rows=100)
         reference = Accumulator(width, device="cuda", kernel="torch", fail_stop=True, max_rows=100)
         for chunk in chunks:
             partial.add(chunk)
             reference.add(chunk)
+        trusted = module._SELF_CHECK.get((torch.device("cuda", 0), width, 128), frozenset())
         emit(section="digest", case=name, width=width, dtype=str(dtype), rows=counts, digests=out,
+             kernels=kernels, untrusted_rows=sorted(set(range(1, 129)) - set(trusted))[:40],
              identical=len(set(out.values())) == 1,
              identical_max_rows_100=digest(partial.snapshot()) == digest(reference.snapshot()))
-    empty_fused = Accumulator(64, device="cuda", kernel="fused").snapshot()
+    empty_fused = Accumulator(64, device="cuda").snapshot()
     empty_torch = Accumulator(64, device="cuda", kernel="torch").snapshot()
     emit(section="digest", case="zero-row", identical=digest(empty_fused) == digest(empty_torch))
 
