@@ -99,10 +99,32 @@ ssh "$host" "touch $stage_rel/src/$short/.built"
 remote_out=\$HOME/$stage_rel/out/$label-$host
 cmd="bash $stage_rel/bench/host.sh bench $short $remote_out ${bench_args[*]} $*"
 log "bench: $cmd"
+# Pressure-only grant check (AGENTS.md: CPU PSI avg10 <= 10, memory <= 5): the encoder loop syncs the host once
+# per call, so a loaded host (cpu-gates on maxq) inflates FITQ times several-fold. Wait for a calm host before
+# queueing and re-check at grant; after FITQ_CALM_MAX seconds run anyway, the results record the PSI samples.
+psi_ok="bash $stage_rel/bench/host.sh calm"
+calm_wait() {
+  local t0=$(date +%s)
+  until ssh "$host" "$psi_ok"; do
+    if [ $(( $(date +%s) - t0 )) -ge "${FITQ_CALM_MAX:-1800}" ]; then
+      log "host still under pressure after ${FITQ_CALM_MAX:-1800}s: running anyway (see psi in results)"; return 0
+    fi
+    sleep 30
+  done
+  log "host pressure ok: $(ssh "$host" "head -1 /proc/pressure/cpu")"
+}
 rc=0
 if [ -n "$lock" ]; then
-  "$PS" --root "$PS_ROOT" resource exec "${locks[@]}" --max-run 5400 --task fitq-enc-452 --sha "$full" -- \
-    ssh "$host" "$cmd" || rc=$?
+  for attempt in 1 2 3; do
+    calm_wait
+    rc=0
+    pre=()
+    [ "$attempt" -lt 3 ] && pre=(--preflight "ssh $host $psi_ok" --preflight-at-grant)
+    "$PS" --root "$PS_ROOT" resource exec "${locks[@]}" "${pre[@]}" --max-run 5400 --task fitq-enc-452 \
+      --sha "$full" -- ssh "$host" "$cmd" || rc=$?
+    [ "$rc" -eq 78 ] || break
+    log "pressure rose before the grant (attempt $attempt): waiting again"
+  done
 else
   ssh "$host" "$cmd" || rc=$?
 fi

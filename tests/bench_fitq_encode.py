@@ -192,9 +192,19 @@ def environment(dev, src: Path, sha: str):
     )
 
 
+def psi():
+    out = {}
+    for k in ("cpu", "memory"):
+        try:
+            out[k] = Path(f"/proc/pressure/{k}").read_text().splitlines()[0]
+        except OSError:
+            out[k] = None
+    return out
+
+
 def gpu_sample():
     return _run(["nvidia-smi", "--query-gpu=clocks.sm,clocks.mem,temperature.gpu,power.draw,utilization.gpu",
-                 "--format=csv,noheader"])
+                 "--format=csv,noheader"]) + f"  psi cpu: {psi()['cpu']}"
 
 
 # --------------------------------------------------------------------------------------------- cases

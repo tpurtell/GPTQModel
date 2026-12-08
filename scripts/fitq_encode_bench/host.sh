@@ -10,6 +10,7 @@
 #   host.sh venv                      create the pinned venv if missing (CPU only, no lock)
 #   host.sh build <sha>               JIT-build the extension of src/<sha> for this host's GPU arch (no lock)
 #   host.sh bench <sha> <out> [args]  run the bench (hold the host GPU lock around this step only)
+#   host.sh calm                      exit 0 if CPU / memory pressure allow a timed run
 set -euo pipefail
 stage=$(cd "$(dirname "$0")/.." && pwd)
 cmd=$1; shift
@@ -53,5 +54,9 @@ case "$cmd" in
       --golden "$stage/bench/golden.json" "$@" \
       2> >(grep -v -E "nanobind|leaked|skipped remainder|refleaks|_pytree|frozen" >&2)
     ;;
-  *) echo "usage: host.sh venv | build <sha> | bench <sha> <out> [bench args]" >&2; exit 2 ;;
+  calm)  # exit 0 when CPU PSI some avg10 <= 10 and memory PSI some avg10 <= 5 (AGENTS.md grant check)
+    awk -v c=10 -v m=5 'FNR == 1 { split($2, a, "="); lim = (FILENAME ~ /cpu/) ? c : m; if (a[2] + 0 > lim) bad = 1 }
+      END { exit bad }' /proc/pressure/cpu /proc/pressure/memory
+    ;;
+  *) echo "usage: host.sh venv | build <sha> | bench <sha> <out> [bench args] | calm" >&2; exit 2 ;;
 esac

@@ -42,6 +42,12 @@ Block LDLQ encodes one 16-row block at a time, so each encoder call gets `out / 
   (3 runs, median / min), tiles/s, `layer est` = batch seconds x LDLQ steps per projection (in/16: 256 for
   gate/up, 128 for down), and MUL1's tile encoder (`quantize.quantize_tiles`, looped per projection) on the same
   tiles. The whole projection cannot be one call: LDLQ feeds each step's quantization error into the next.
+- **sweep** (`--sweep`, opt-in, keep 1024): the same layer step split into calls of 1, 8, 16, 32, 64 or 288 experts
+  (`sweep/<batch>/t4/k1024/e<E>/<variant>`): seconds per layer step (all chunks), tiles/s and the allocator peak over
+  the inputs, for `fitq_loop` (base: `encode_tiles` per projection), `fitq_onecall` (one `encode_tiles` per chunk;
+  the base kernel's `bt` scratch is `tiles x 64 x keep x 4` bytes, 18 GiB at 288 experts), `fitq_batch_api`
+  (`encode_tiles_batch` per chunk, when present) and `mul1_onecall` (`quantize_tiles` per chunk). Every FITQ
+  variant must reproduce the 288-expert batch golden (tiles are independent), so the sweep adds no goldens.
 - **real expert**: `real_e241_*` are GLM-5.3-Flash layer 23 routed expert 241 with the exact raw Hessians of the
   #443 pilot (the fixture `real_expert_l23.safetensors`, 134 MB, made by `scripts/fitq_encode_bench/dump_real_expert.py`;
   kept in the duel data directory, not in the repo). Runs only when `--fixture` is given (run.sh passes it
@@ -79,7 +85,10 @@ From any checkout at the bench commit (the bench and golden are always the organ
 `peerswarm resource exec --locks <host>` (`--exclusive` on the Sparks) and copies `results.json` and
 `results.md` back to `--out` (default `peerswarm.state/work/data/2026/12/08/fitq-enc-duel-452/runs/<label>-<host>`).
 Speedups are against `fitq-enc-duel-452/baseline/<host>/results.json` (kakapo and cassowary share one GB10
-baseline; `--baseline none` to skip). run.sh executes from a private copy of itself, so editing the checkout never
+baseline; `--baseline none` to skip). Before queueing for the GPU lock, and again at the grant, run.sh waits
+(up to `FITQ_CALM_MAX`, default 1800 s) for CPU PSI some avg10 <= 10 and memory <= 5 on the host (`host.sh calm`):
+the encoder loop syncs the host once per call, so CPU load from gates inflates FITQ times several-fold; every
+result records PSI in `gpu_samples`. run.sh executes from a private copy of itself, so editing the checkout never
 disturbs a run in flight.
 Bench arguments go after `--`, e.g. `-- --quick --cases exp_down` (`--quick`: 3 kernel reps, 1 e2e rep;
 `--cases`: comma-separated substrings of case ids; `--skip-e2e`, `--skip-kernel`). Wrap it in
