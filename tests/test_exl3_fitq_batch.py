@@ -64,8 +64,10 @@ def test_mixed_widths_and_plain8_in_one_call_match_quantize_fitq():
         _, err, packed = F.quantize_fitq(weight, raw, args)
         alone.append((err, packed, args["error_metrics"]))
     many_entries = entries()
+    many_args = [args for _, _, args in many_entries]
     many = F.quantize_fitq_many(many_entries)
-    for (err, packed, metrics), (_, err_b, packed_b), (_, _, args) in zip(alone, many, many_entries):
+    assert many_entries == [None] * len(many_args)          # the batch takes each entry from the caller's list
+    for (err, packed, metrics), (_, err_b, packed_b), args in zip(alone, many, many_args):
         assert err == err_b and metrics == args["error_metrics"]
         assert packed.keys() == packed_b.keys() and all(torch.equal(packed[k], packed_b[k]) for k in packed)
 
