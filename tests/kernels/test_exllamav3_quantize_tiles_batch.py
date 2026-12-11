@@ -37,9 +37,10 @@ def _rows(count, size_n, seed, *, k=64, outliers=False):
     g = torch.Generator(device="cpu").manual_seed(seed)
     stack = torch.randn((count, k, size_n), generator=g) * 1.5
     if outliers:
-        stack[0, 3, 5] = 3.0e4       # FP16 cost saturation -> rescaled fallback
+        # Rows 16..31 are the step under test (block 1).
+        stack[0, 19, 5] = 3.0e4
         if count > 1:
-            stack[count - 1, 17, size_n - 1] = -7.5e4
+            stack[count - 1, 17, size_n - 1] = -7.5e4   # FP16 cost saturation -> rescaled fallback
     return stack.cuda()
 
 
@@ -146,7 +147,7 @@ def run_matrix(bits=range(1, 9), shapes=SHAPES, codebooks=CODEBOOKS, oracle=True
                 cases.append(case)
                 ok = case["bytes_equal"] and case["untouched"] and case["nonfinite_flags_match"]
                 if extra.get("outliers"):
-                    ok = ok and case["saturated"][0] and not any(case["fallback_failed"])
+                    ok = ok and case["saturated"][-1] and not any(case["fallback_failed"])
                 if extra.get("nonfinite"):
                     ok = ok and case["status"][3] & 1 and sum(bool(v & 1) for v in case["status"]) == 1
                 if not ok:
