@@ -31,6 +31,7 @@ EXL3_OUT_SCALE_LIVE_RATIO = 0.10
 EXL3_OUT_SCALE_MIN = 0.10
 EXL3_UNDAMPED_CANCEL_REL_TOL = 1e-4
 codebook_scale = 1.24371088
+EXL3_LDLQ_NONFINITE = "EXL3 ldlq encountered non-finite (NaN/Inf) weights during quantization."
 
 @lru_cache
 def tensor_core_perm(device):
@@ -199,6 +200,12 @@ def quantize_tiles(tiles, quant_args: dict):
     if tiles.shape[0] > 0 and not torch.isfinite(quantized_tiles[:, 0]).all():
         raise RuntimeError("EXL3 quantize_tiles received non-finite (NaN/Inf) input weights.")
     return quantized_tiles, quantized_idx
+
+
+EXL3_TILE_STATUS_NONFINITE = 1          # a tile had non-finite input (written NaN): terminal
+EXL3_TILE_STATUS_SATURATED = 2          # a tile was re-solved by the rescaled fallback: informational
+EXL3_TILE_STATUS_FALLBACK_FAILED = 4    # the rescaled fallback could not settle a tile (left NaN): terminal
+EXL3_TILE_STATUS_TERMINAL = EXL3_TILE_STATUS_NONFINITE | EXL3_TILE_STATUS_FALLBACK_FAILED
 
 
 def _quantize_rows_batch_reference(rows, out_rows, out_indices, K, codebook, status=None):
@@ -717,10 +724,81 @@ def ldlq(
                 prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
 
         if not _all_finite(weight_q):
-            raise RuntimeError("EXL3 ldlq encountered non-finite (NaN/Inf) weights during quantization.")
+            raise RuntimeError(EXL3_LDLQ_NONFINITE)
 
     outer_stream.wait_stream(main_stream)
     return weight_q, encoded
+
+
+@torch.no_grad()
+def ldlq_many(weights: list, Ls: list, quant_args: dict):
+    """Block LDLQ of several matrices of one shape in lockstep, bit-identical to :func:`ldlq` on each.
+
+    Every matrix keeps its own product cache and feedback GEMMs, issued with the operands, shapes and order
+    of :func:`ldlq`; its reconstruction and indices are the ``m``-th slices of ``[M, k, n]`` /
+    ``[M, k/16, n/16, 256]`` stacks. At each 16-row step the rows of all matrices go to
+    :func:`quantize_rows_batch` in one call (tiles are independent, so every tile's values and indices are the
+    ones the per-matrix step produces).
+
+    weights: regularized ``[k, n]`` FP32 matrices on one CUDA device, one shape for all; L: their block-LDL
+    factors ``[k, k]`` with a zero diagonal. quant_args: ``K``, the codebook and ``buf_size_k``, shared by all.
+
+    Runs on the current stream and never waits on the host. Returns ``(weights_q, encoded, ok)``: the FP32
+    reconstructions, the int16 indices, and a device bool vector, one entry per matrix, that is False when the
+    reconstruction holds a NaN/Inf (the condition on which :func:`ldlq` raises) or the tile encoder reported a
+    terminal status. The caller reads ``ok`` once for the whole batch.
+    """
+    count = len(weights)
+    if count == 0 or len(Ls) != count:
+        raise ValueError("ldlq_many needs one L per weight")
+    device = Ls[0].device
+    size_k, size_n = weights[0].shape
+    for weight, L in zip(weights, Ls):
+        if (weight.device != device or L.device != device or weight.dtype != torch.float
+                or tuple(weight.shape) != (size_k, size_n) or tuple(L.shape) != (size_k, size_k)):
+            raise ValueError("ldlq_many needs FP32 matrices of one shape and their L on one device")
+    assert size_k % 16 == 0
+    assert size_n % 128 == 0
+    tiles_k = size_k // 16
+    tiles_n = size_n // 16
+    buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
+    assert buf_size_k % 16 == 0
+    assert size_n % buf_size_k == 0
+    K = quant_args["K"]
+    codebook = codebook_for_quant_args(quant_args)
+
+    # ``prod`` is accumulated into from zero, as in ``ldlq``; ``quant`` and ``encoded`` are write-once (every
+    # row block of every matrix is written by its step before any read), ``rows`` is per-step staging.
+    prod = torch.zeros((count, size_k, size_n), dtype = torch.float, device = device)
+    quant = torch.empty((count, size_k, size_n), dtype = torch.float, device = device)
+    encoded = torch.empty((count, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+    rows = torch.empty((count, 16, size_n), dtype = torch.float, device = device)
+    status = torch.zeros((count,), dtype = torch.int32, device = device)
+
+    for j in range(size_k, 0, -buf_size_k):
+        i = j - buf_size_k
+        for bj in range(buf_size_k, 0, -16):
+            bi = bj - 16
+            for m in range(count):
+                b_weight = weights[m][i:j]
+                compensation_term = prod[m][i:j][bi:bj]
+                if bj < buf_size_k:
+                    # Error so far for the current span, through this matrix's slice of its LDL factor
+                    bb_err = b_weight[bj:] - quant[m][i:j][bj:]
+                    bb_L = Ls[m][i:j][bj:, i + bi:i + bj]
+                    compensation_term.addmm_(bb_L.T, bb_err, alpha = 1.0, beta = 1.0)
+                torch.add(b_weight[bi:bj], compensation_term, out = rows[m])
+            quantize_rows_batch(rows, quant[:, i + bi:i + bj], encoded[:, (i + bi) // 16], K, codebook, status)
+
+        # Cache error term for remaining earlier spans 0:i, as ``ldlq`` does.
+        if i > 0:
+            for m in range(count):
+                b_err = weights[m][i:j] - quant[m][i:j]
+                prod[m][:i].addmm_(Ls[m][i:j][:, :i].T, b_err, alpha = 1.0, beta = 1.0)
+
+    del prod, rows
+    ok = torch.isfinite(quant).view(count, -1).all(dim = 1) & ((status & EXL3_TILE_STATUS_TERMINAL) == 0)
+    return list(quant.unbind(0)), list(encoded.unbind(0)), ok
 
 
 def fallback_quant(
@@ -1927,7 +2005,8 @@ def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bo
 
     entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them; a batched codebook clears the
     list's items as it takes them. A codebook that defines
-    ``quantize_many`` (FITQ: one fused encoder launch per LDLQ block for all matrices) gets the whole list on
+    ``quantize_many`` (FITQ: one fused encoder launch per LDLQ block for all matrices; MCG / MUL1 / 3INST:
+    :func:`quantize_trellis_many`, one :func:`quantize_rows_batch` per LDLQ block) gets the whole list on
     this thread's quantization stream; any other codebook quantizes each entry in order. Either way the packed
     tensors and every ``quant_args`` are bit-identical to calling ``quantize_exl3`` on each entry in order.
     ``swap_to_device`` and ``save_reg`` are ``quantize_exl3``'s; when either is given, no entry is batched:
@@ -1988,6 +2067,110 @@ def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bo
             finally:
                 outer_stream.wait_stream(quant_stream)
 
+
+TRELLIS_MANY_MAX_BATCH = 64             # matrices per lockstep LDLQ batch
+
+
+def trellis_batch_entry_bytes(k: int, n: int) -> int:
+    """Device bytes one prepared matrix holds through a lockstep LDLQ: the regularized weight, its
+    reconstruction and product cache ([k, n] FP32 each), its indices ([k, n] int16), its 16-row step
+    staging ([16, n] FP32) and its block-LDL factor ([k, k] FP32)."""
+    return 3 * 4 * k * n + 2 * k * n + 4 * 16 * n + 4 * k * k
+
+
+def _trellis_batch_key(weight: torch.Tensor, quant_args: dict):
+    """The lockstep batch a matrix can join, from its arguments alone (before any mutation); None = alone.
+
+    Lockstep needs one device per matrix, the device-resident work buffers (no CPU offload), the
+    projection-local seeded generator (an unseeded matrix draws from the process generator, whose
+    order the batch would change) and one shape and 16-row step plan (``k``, ``n`` and ``buf_size_k``):
+    a batched tile step takes ``[M, 16, n]`` rows."""
+    devices = quant_args.get("devices") or ()
+    if len(devices) != 1 or "seed" not in quant_args or weight.ndim != 2:
+        return None
+    device = torch.device(devices[0])
+    k, n = weight.shape
+    buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
+    if (device.type != "cuda" or k % 16 or n % 128 or buf_size_k % 16 or n % buf_size_k or k % buf_size_k
+            or exl3_uses_cpu_offload(k, n)):
+        return None
+    return int(quant_args["K"]), k, n, buf_size_k, str(device)
+
+
+@torch.no_grad()
+def quantize_trellis_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
+                          max_batch: int = TRELLIS_MANY_MAX_BATCH, max_batch_bytes: int | None = None) -> list:
+    """The shared EXL3 body (``quantize_exl3``) of several matrices, bit-identical to calling it on each in order.
+
+    entries: ``[(weight, H_data, quant_args)]`` (weights consumed; the list's items are cleared as they are
+    taken). Matrices that share a ``K``, shape, ``buf_size_k`` and device and are seeded run their block
+    LDLQ in lockstep through :func:`ldlq_many` (one batched tile encode per 16-row step for the whole batch),
+    in batches of at most ``max_batch`` matrices and ``max_batch_bytes`` of prepared state
+    (:func:`trellis_batch_entry_bytes`; default half the device's free memory). Each is prepared and finished
+    exactly as the single-matrix body does it. A batch reads its finite status once, after its last step:
+    the matrices are then finished in entry order, and the first one whose reconstruction is not finite
+    raises the error :func:`ldlq` raises. Everything else (a Hessian that fell back, CPU offload, several
+    devices, unseeded or verbose calls, and any call whose entries share a ``quant_args`` or ``H_data``
+    mapping) runs as the single-matrix body runs it, one matrix at a time.
+    Returns ``[(weight_q or None, proxy_err, packed tensors)]`` in entry order.
+    """
+    if not isinstance(entries, list):
+        entries = list(entries)
+    if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
+        raise ValueError("max_batch must be a positive integer")
+    arguments = [args for _, _, args in entries]
+    out = [None] * len(entries)
+    shared = (len({id(args) for _, _, args in entries}) != len(entries)
+              or len({id(H_data) for _, H_data, _ in entries}) != len(entries))
+    groups, alone = {}, []
+    for index in range(len(entries)):
+        key = None if (shared or verbose) else _trellis_batch_key(entries[index][0], entries[index][2])
+        (alone.append(index) if key is None else groups.setdefault(key, []).append(index))
+    for index in alone:
+        weight, H_data, args = entries[index]
+        entries[index] = None
+        out[index] = _quantize_exl3_body(weight, H_data, args, return_weight_q, verbose=verbose)
+        del weight, H_data, args
+    for (_bits, k, n, _buf, device), members in groups.items():
+        budget = max_batch_bytes
+        if budget is None:
+            budget = torch.cuda.mem_get_info(torch.device(device))[0] // 2
+        size = max(1, min(max_batch, budget // trellis_batch_entry_bytes(k, n)))
+        for start in range(0, len(members), size):
+            chunk = members[start:start + size]
+            states = {}
+            for index in chunk:
+                weight, H_data, args = entries[index]
+                entries[index] = None
+                states[index] = _exl3_prepare(weight, H_data, args, None)
+                del weight, H_data
+            # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as the body would.
+            lockstep = [index for index in chunk if not states[index]["q_fallback"]]
+            fitted = {}
+            if len(lockstep) > 1:
+                Ls = [states[index].pop("L") for index in lockstep]
+                quant, encoded, ok = ldlq_many([states[index]["weight_r"] for index in lockstep], Ls,
+                                               arguments[lockstep[0]])
+                del Ls
+                # The batch's one host read of its LDLQ status.
+                ok = ok.tolist()
+                fitted = {index: (quant[m], encoded[m], ok[m]) for m, index in enumerate(lockstep)}
+                del quant, encoded
+            for index in chunk:
+                state = states.pop(index)
+                fit = fitted.pop(index, None)
+                if fit is None:
+                    weight_q, encoded_q = _exl3_encode(state, arguments[index], None)
+                else:
+                    weight_q, encoded_q, ok = fit
+                    del fit
+                    if not ok:
+                        raise RuntimeError(EXL3_LDLQ_NONFINITE)
+                out[index] = _exl3_finish(state, weight_q, encoded_q, arguments[index], return_weight_q)
+                del state, weight_q, encoded_q
+    return out
+
+
 def _quantize_exl3_body(
     weight: torch.Tensor,
     H_data: dict,
@@ -2001,329 +2184,392 @@ def _quantize_exl3_body(
     """Runs the shared EXL3 quantization body; see :func:`quantize_exl3`.
 
     This is the default :meth:`Codebook.quantize`: the codebook supplies the
-    scale plan, the tile encoder and its packed tensors.
+    scale plan, the tile encoder and its packed tensors. The body is three
+    phases, :func:`_exl3_prepare`, :func:`_exl3_encode` and
+    :func:`_exl3_finish`; :func:`quantize_trellis_many` runs the same phases
+    with the block LDLQ of several matrices in lockstep.
     """
-
-    codebook = codebook_for_quant_args(quant_args)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with (ProgressBar(progress_text, 100) as pb):
-
-        assert weight.dtype == torch.float
-        tiles_k = weight.shape[0] // 16
-
-        devices = quant_args["devices"]
-        if weight.device != torch.device(devices[0]):
-            weight = weight.to(devices[0])
-
-        device = weight.device if swap_to_device is None else swap_to_device
-        k, n = weight.shape
-
-        # Never mutate the process-global CUDA generators from free-threaded
-        # projection workers. Concurrent ``torch.manual_seed`` calls reseed all
-        # devices while kernels are active on peer workers, making the sign
-        # transforms nondeterministic and, under sustained dual-GPU execution,
-        # corrupting the scale-search result. A projection-local generator keeps
-        # the established seed/sequence while isolating devices and threads.
-        generator = None
-        if "seed" in quant_args:
-            seed = quant_args["seed"]
-            if isinstance(seed, bool) or not isinstance(seed, int):
-                raise ValueError("EXL3 quantizer seed must be an integer")
-            generator = torch.Generator(device=device)
-            generator.manual_seed(seed)
-
-        # Phase 1: Normalize raw H and obtain input signs + raw activation-energy
-        # diagonal BEFORE regularize(), so regularize() can determine D_u = |su|
-        # and D_v = |sv| before we conjugate H_t and factor L.
-        q_fallback, su_signs, H_diag_skew, _H_diag_reg = prepare_capture_H(
-            H_data,
-            quant_args,
-            verbose,
-            generator=generator,
-        )
-        if su_signs.is_cuda:
-            su_signs = su_signs.to(device)
-        if H_diag_skew.is_cuda:
-            H_diag_skew = H_diag_skew.to(device)
-        sv = (
-            (torch.randn(n, device=device, generator=generator).sign() + 1e-5)
-            .sign()
-            .to(torch.float)
-            .unsqueeze(0)
-        )
-
-        if swap_to_device is not None:
-            weight = weight.to(swap_to_device)
-        if verbose:
-            weight_copy = weight.cpu()
-        weight_r = weight
+        state = _exl3_prepare(weight, H_data, quant_args, pb, verbose=verbose,
+                              swap_to_device=swap_to_device, save_reg=save_reg)
         del weight
-
-        if verbose:
-            rms = block_rms_n(weight_r, dim = 0)
-            print(f"     - input tensor rms: {rms:.6f}")
-
-        # Phase 2: Regularize weights -> compute channel scales su, sv and search-space W_r
-        scale_plan = codebook.scales(weight_r, quant_args["K"])
-        apply_out_scales, weight_r, g_scale, scale_search_mse, su, sv = regularize(
-            weight_r,
-            su_signs,
-            sv,
-            quant_args,
-            verbose,
-            H_diag_skew,
-            pb,
-            skip_g_scale = not scale_plan.global_scale_search,
-            q_fallback = q_fallback,
-            fixed_out_scales = scale_plan.out_scales
-        )
-
-        # Phase 3: Build D_u-conjugated H_t and block-LDL L using unit-RMS su_norm
-        # so LDLQ optimizes true post-dequant output error (D_u S_u Q_k E Q_n S_v D_v).
-        su_norm, su_rms = _normalize_su_for_hessian(su, su_signs)
-        had_unfinalized_or_hmean = (not H_data["finalized"]) or ("H_mean" in H_data)
-        cached_scale_before = H_data.get("su_scale")
-        cached_scale_matches = (
-            cached_scale_before is not None
-            and torch.equal(cached_scale_before, su_norm.detach().cpu())
-        )
-        q_fallback, H, L, _su_cached, _H_diag = finalize_capture_H(
-            H_data,
-            quant_args,
-            verbose,
-            generator=generator,
-            su_scale=su_norm,
-        )
-        hessian_uses_su_scale = had_unfinalized_or_hmean or cached_scale_matches
-        if H.is_cuda:
-            H = H.to(device)
-        if L is not None and L.is_cuda:
-            L = L.to(device)
-
-        # ``finalize_capture_H`` returns the very tensor it cached in ``H_data``, so the
-        # working copy below aliases the caller's stored reference. Replacing the cached
-        # entry (rather than only rebinding the local) is what lets ``del L`` further
-        # down release the device buffer. A single-use dict never reads the cache again,
-        # so drop the reference instead of duplicating ``L`` onto the host; reusable
-        # dicts keep a host copy so they stay cheap to re-quantize.
-        if H_data.get("L") is not None:
-            if H_data.get("single_use"):
-                H_data["L"] = None
-            elif H_data["L"].is_cuda:
-                H_data["L"] = H_data["L"].cpu()
-        if L is not None:
-            L = L.to(device)
-
-        if save_reg:
-            save_tensor_image(weight_r, save_reg)
-
-        if verbose:
-            rms = weight_r.square().mean().sqrt()
-            print(f"     - regularized rms:  {rms:.6f}")
+        tiles_k = state["tiles_k"]
 
         progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
         pb.update(0)
         pb.new_task(progress_text, tiles_k)
 
-        # Select device for work buffers (CPU is slower for small tensors but saves a lot of VRAM on big ones)
-        # TODO: Use pynvml or mem_get_info to predict whether CPU buffer is needed
-        if exl3_uses_cpu_offload(*weight_r.shape):
-            weight_r = weight_r.cpu()
-
-        # Quantize
-        if not q_fallback:
-            weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
-            if L.is_cuda:
-                L.record_stream(torch.cuda.current_stream(L.device))
-            del L
-        else:
-            weight_q, encoded_q = fallback_quant(weight_r, device, quant_args, pb)  # zxc
-
+        weight_q, encoded_q = _exl3_encode(state, quant_args, pb)
         pb.update(tiles_k)
 
-        # Metrics. Keep every component needed to compare K values; a lone
-        # proxy number is insufficient because the fallback and Hessian paths
-        # do not have the same meaning.
-        E = weight_r - weight_q  # may run on CPU
-        if not return_weight_q and not verbose:
-            weight_q = None
-        error_metrics = reconstruction_error_metrics(E, weight_r)
-        hessian_num = None
-        hessian_den = None
-        hessian_ratio = None
-        hessian_status = "not_applicable_fallback" if q_fallback else "ok"
-        hessian_domain = (
-            "dequantized_weight_space"
-            if (not q_fallback and hessian_uses_su_scale)
-            else "regularized_exl3_search_space"
-        )
-        if not q_fallback:
-            W = weight_r
+        return _exl3_finish(state, weight_q, encoded_q, quant_args, return_weight_q, verbose)
+
+
+def _exl3_prepare(
+    weight: torch.Tensor,
+    H_data: dict,
+    quant_args: dict,
+    pb: ProgressBar | None,
+    *,
+    verbose: bool = False,
+    swap_to_device: torch.device | None = None,
+    save_reg: str | None = None,
+) -> dict:
+    """Phase 1 of the shared body: sign streams, regularization and the finalized
+    Hessian and block-LDL factor of one matrix. Returns the prepared state."""
+
+    codebook = codebook_for_quant_args(quant_args)
+
+    assert weight.dtype == torch.float
+    tiles_k = weight.shape[0] // 16
+
+    devices = quant_args["devices"]
+    if weight.device != torch.device(devices[0]):
+        weight = weight.to(devices[0])
+
+    device = weight.device if swap_to_device is None else swap_to_device
+    k, n = weight.shape
+
+    # Never mutate the process-global CUDA generators from free-threaded
+    # projection workers. Concurrent ``torch.manual_seed`` calls reseed all
+    # devices while kernels are active on peer workers, making the sign
+    # transforms nondeterministic and, under sustained dual-GPU execution,
+    # corrupting the scale-search result. A projection-local generator keeps
+    # the established seed/sequence while isolating devices and threads.
+    generator = None
+    if "seed" in quant_args:
+        seed = quant_args["seed"]
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("EXL3 quantizer seed must be an integer")
+        generator = torch.Generator(device=device)
+        generator.manual_seed(seed)
+
+    # Phase 1: Normalize raw H and obtain input signs + raw activation-energy
+    # diagonal BEFORE regularize(), so regularize() can determine D_u = |su|
+    # and D_v = |sv| before we conjugate H_t and factor L.
+    q_fallback, su_signs, H_diag_skew, _H_diag_reg = prepare_capture_H(
+        H_data,
+        quant_args,
+        verbose,
+        generator=generator,
+    )
+    if su_signs.is_cuda:
+        su_signs = su_signs.to(device)
+    if H_diag_skew.is_cuda:
+        H_diag_skew = H_diag_skew.to(device)
+    sv = (
+        (torch.randn(n, device=device, generator=generator).sign() + 1e-5)
+        .sign()
+        .to(torch.float)
+        .unsqueeze(0)
+    )
+
+    if swap_to_device is not None:
+        weight = weight.to(swap_to_device)
+    weight_copy = weight.cpu() if verbose else None
+    weight_r = weight
+    del weight
+
+    if verbose:
+        rms = block_rms_n(weight_r, dim = 0)
+        print(f"     - input tensor rms: {rms:.6f}")
+
+    # Phase 2: Regularize weights -> compute channel scales su, sv and search-space W_r
+    scale_plan = codebook.scales(weight_r, quant_args["K"])
+    apply_out_scales, weight_r, g_scale, scale_search_mse, su, sv = regularize(
+        weight_r,
+        su_signs,
+        sv,
+        quant_args,
+        verbose,
+        H_diag_skew,
+        pb,
+        skip_g_scale = not scale_plan.global_scale_search,
+        q_fallback = q_fallback,
+        fixed_out_scales = scale_plan.out_scales
+    )
+
+    # Phase 3: Build D_u-conjugated H_t and block-LDL L using unit-RMS su_norm
+    # so LDLQ optimizes true post-dequant output error (D_u S_u Q_k E Q_n S_v D_v).
+    su_norm, su_rms = _normalize_su_for_hessian(su, su_signs)
+    had_unfinalized_or_hmean = (not H_data["finalized"]) or ("H_mean" in H_data)
+    cached_scale_before = H_data.get("su_scale")
+    cached_scale_matches = (
+        cached_scale_before is not None
+        and torch.equal(cached_scale_before, su_norm.detach().cpu())
+    )
+    q_fallback, H, L, _su_cached, _H_diag = finalize_capture_H(
+        H_data,
+        quant_args,
+        verbose,
+        generator=generator,
+        su_scale=su_norm,
+    )
+    hessian_uses_su_scale = had_unfinalized_or_hmean or cached_scale_matches
+    if H.is_cuda:
+        H = H.to(device)
+    if L is not None and L.is_cuda:
+        L = L.to(device)
+
+    # ``finalize_capture_H`` returns the very tensor it cached in ``H_data``, so the
+    # working copy below aliases the caller's stored reference. Replacing the cached
+    # entry (rather than only rebinding the local) is what lets ``del L`` further
+    # down release the device buffer. A single-use dict never reads the cache again,
+    # so drop the reference instead of duplicating ``L`` onto the host; reusable
+    # dicts keep a host copy so they stay cheap to re-quantize.
+    if H_data.get("L") is not None:
+        if H_data.get("single_use"):
+            H_data["L"] = None
+        elif H_data["L"].is_cuda:
+            H_data["L"] = H_data["L"].cpu()
+    if L is not None:
+        L = L.to(device)
+
+    if save_reg:
+        save_tensor_image(weight_r, save_reg)
+
+    if verbose:
+        rms = weight_r.square().mean().sqrt()
+        print(f"     - regularized rms:  {rms:.6f}")
+
+    # Select device for work buffers (CPU is slower for small tensors but saves a lot of VRAM on big ones)
+    # TODO: Use pynvml or mem_get_info to predict whether CPU buffer is needed
+    if exl3_uses_cpu_offload(*weight_r.shape):
+        weight_r = weight_r.cpu()
+
+    return dict(
+        codebook=codebook, device=device, tiles_k=tiles_k, weight_r=weight_r, weight_copy=weight_copy,
+        su=su, sv=sv, H=H, L=L, q_fallback=q_fallback, apply_out_scales=apply_out_scales, g_scale=g_scale,
+        scale_search_mse=scale_search_mse, su_rms=su_rms, hessian_uses_su_scale=hessian_uses_su_scale,
+        count=H_data["count"],
+    )
+
+
+def _exl3_encode(state: dict, quant_args: dict, pb: ProgressBar | None):
+    """Phase 2 of the shared body for one prepared matrix: block LDLQ, or the
+    unweighted fallback when the Hessian fell back. Returns (weight_q, encoded)."""
+
+    weight_r = state["weight_r"]
+    L = state.pop("L")
+    if not state["q_fallback"]:
+        weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
+        if L.is_cuda:
+            L.record_stream(torch.cuda.current_stream(L.device))
+        del L
+    else:
+        weight_q, encoded_q = fallback_quant(weight_r, state["device"], quant_args, pb)  # zxc
+    return weight_q, encoded_q
+
+
+def _exl3_finish(
+    state: dict,
+    weight_q: torch.Tensor,
+    encoded_q: torch.Tensor,
+    quant_args: dict,
+    return_weight_q: bool,
+    verbose: bool = False,
+):
+    """Phase 3 of the shared body: error metrics and the packed tensors of one
+    matrix. Releases the prepared state. Returns (weight_q or None, proxy_err, packed)."""
+
+    codebook = state["codebook"]
+    device = state["device"]
+    weight_r = state["weight_r"]
+    weight_copy = state["weight_copy"]
+    su, sv, H = state["su"], state["sv"], state["H"]
+    q_fallback = state["q_fallback"]
+    apply_out_scales = state["apply_out_scales"]
+    g_scale = state["g_scale"]
+    scale_search_mse = state["scale_search_mse"]
+    su_rms = state["su_rms"]
+    hessian_uses_su_scale = state["hessian_uses_su_scale"]
+    sample_count = state["count"]
+    state.clear()
+
+    # Metrics. Keep every component needed to compare K values; a lone
+    # proxy number is insufficient because the fallback and Hessian paths
+    # do not have the same meaning.
+    E = weight_r - weight_q  # may run on CPU
+    if not return_weight_q and not verbose:
+        weight_q = None
+    error_metrics = reconstruction_error_metrics(E, weight_r)
+    hessian_num = None
+    hessian_den = None
+    hessian_ratio = None
+    hessian_status = "not_applicable_fallback" if q_fallback else "ok"
+    hessian_domain = (
+        "dequantized_weight_space"
+        if (not q_fallback and hessian_uses_su_scale)
+        else "regularized_exl3_search_space"
+    )
+    if not q_fallback:
+        W = weight_r
+        Hd = None
+        try:
+            Hd = H.to(device)
+            sv_device = sv.to(device=device, dtype=torch.float32)
+            has_zero_out_scales = bool((sv_device == 0).any().item())
+            need_output_transform = bool(apply_out_scales) or has_zero_out_scales
+            reg_addend = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
+
+            # Evaluate Hessian-weighted error in pre-FP16-cast dequantized
+            # weight space (using FP32 su/sv before casting to FP16 suh/svh):
+            #   Delta_W = diag(su) @ Q_k @ E @ Q_n @ diag(sv)
+            #   W       = diag(su) @ Q_k @ W_r @ Q_n @ diag(sv)
+            # Note: at high bitrates (e.g. K=8, NMSE ~ 2e-6), FP16 rounding
+            # of serialized suh/svh (~2.4e-4 relative step) adds a packed
+            # replay scale-cast floor outside this pre-cast trellis proxy.
+            # Since H_t = Q_k (diag(su_norm) H_mean diag(su_norm) + reg_addend I) Q_k
+            # and Q_k is orthogonal, letting E_out = E @ Q_n @ diag(sv):
+            #   tr(E_out^T H_t E_out) - reg_addend * ||E_out||_F^2
+            #     = (1 / su_rms^2) * tr(Delta_W^T H_mean Delta_W)
+            # Both E and weight_r are dropped right after this block, so
+            # transforming E_device and W_device in-place avoids an extra
+            # (k, n) GPU allocation, and chunked squared-norm accumulation
+            # avoids a full (k, n) temporary. When apply_out_scales is False
+            # and there are no zero output columns, Q_n @ diag(sv) is
+            # orthogonal so the output transform is an exact identity and
+            # skipped.
+            need_unreg_norm = reg_addend > 0.0 and hessian_uses_su_scale
+            E_device = E.to(device)
+            if need_output_transform:
+                blockwise_preapply_had_r_(E_device, had_n)
+                E_device *= sv_device
+            num_reg = block_trace(E_device, Hd)
+            e_sq = _chunked_frobenius_sq(E_device) if need_unreg_norm else None
+            E_device = None
+
+            W_device = W.to(device)
+            if need_output_transform:
+                blockwise_preapply_had_r_(W_device, had_n)
+                W_device *= sv_device
+            den_reg = block_trace(W_device, Hd)
+            w_sq = _chunked_frobenius_sq(W_device) if need_unreg_norm else None
+            W_device = None
+
+            (
+                hessian_status,
+                hessian_domain,
+                hessian_num,
+                hessian_den,
+                hessian_ratio,
+                proxy_err,
+            ) = _resolve_hessian_proxy_metrics(
+                num_reg_val=float(num_reg.item()),
+                den_reg_val=float(den_reg.item()),
+                reg_addend=reg_addend,
+                hessian_uses_su_scale=hessian_uses_su_scale,
+                su_rms=su_rms,
+                e_sq_val=None if e_sq is None else float(e_sq.item()),
+                w_sq_val=None if w_sq is None else float(w_sq.item()),
+            )
+        except torch.OutOfMemoryError:
+            hessian_status = "out_of_memory"
+            proxy_err = -1.0
+        finally:
             Hd = None
-            try:
-                Hd = H.to(device)
-                sv_device = sv.to(device=device, dtype=torch.float32)
-                has_zero_out_scales = bool((sv_device == 0).any().item())
-                need_output_transform = bool(apply_out_scales) or has_zero_out_scales
-                reg_addend = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
+            W = None
+    else:
+        proxy_err = error_metrics["mse"]
 
-                # Evaluate Hessian-weighted error in pre-FP16-cast dequantized
-                # weight space (using FP32 su/sv before casting to FP16 suh/svh):
-                #   Delta_W = diag(su) @ Q_k @ E @ Q_n @ diag(sv)
-                #   W       = diag(su) @ Q_k @ W_r @ Q_n @ diag(sv)
-                # Note: at high bitrates (e.g. K=8, NMSE ~ 2e-6), FP16 rounding
-                # of serialized suh/svh (~2.4e-4 relative step) adds a packed
-                # replay scale-cast floor outside this pre-cast trellis proxy.
-                # Since H_t = Q_k (diag(su_norm) H_mean diag(su_norm) + reg_addend I) Q_k
-                # and Q_k is orthogonal, letting E_out = E @ Q_n @ diag(sv):
-                #   tr(E_out^T H_t E_out) - reg_addend * ||E_out||_F^2
-                #     = (1 / su_rms^2) * tr(Delta_W^T H_mean Delta_W)
-                # Both E and weight_r are dropped right after this block, so
-                # transforming E_device and W_device in-place avoids an extra
-                # (k, n) GPU allocation, and chunked squared-norm accumulation
-                # avoids a full (k, n) temporary. When apply_out_scales is False
-                # and there are no zero output columns, Q_n @ diag(sv) is
-                # orthogonal so the output transform is an exact identity and
-                # skipped.
-                need_unreg_norm = reg_addend > 0.0 and hessian_uses_su_scale
-                E_device = E.to(device)
-                if need_output_transform:
-                    blockwise_preapply_had_r_(E_device, had_n)
-                    E_device *= sv_device
-                num_reg = block_trace(E_device, Hd)
-                e_sq = _chunked_frobenius_sq(E_device) if need_unreg_norm else None
-                E_device = None
+    quant_args["error_metrics"] = {
+        "schema": "gptqmodel.exl3-trellis-error",
+        "schema_version": 1,
+        "quantizer_path": "fallback" if q_fallback else "hessian_ldlq",
+        "reported_metric_kind": (
+            "unweighted_reconstruction_mse"
+            if q_fallback
+            else (
+                "regularized_hessian_weighted_relative_error"
+                if hessian_status == "regularized_fallback"
+                else "hessian_weighted_relative_error"
+            )
+        ),
+        "reported_metric_value": (
+            error_metrics["mse"] if q_fallback else hessian_ratio
+        ),
+        "hessian_domain": hessian_domain,
+        "hessian_proxy_precision": (
+            None if q_fallback else "fp32_pre_fp16_cast"
+        ),
+        "hessian_sample_count": int(sample_count),
+        "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),
+        "hessian_numerical_contract": quant_args.get(
+            "hessian_numerical_contract"
+        ),
+        "hessian_transform_compute_dtype": quant_args.get(
+            "hessian_transform_compute_dtype"
+        ),
+        "hessian_storage_dtype": quant_args.get("hessian_storage_dtype"),
+        "hessian_regularization_placement": quant_args.get(
+            "hessian_regularization_placement"
+        ),
+        "hessian_regularization_diagonal_addend": quant_args.get(
+            "hessian_regularization_diagonal_addend"
+        ),
+        "hessian_symmetry_restoration": quant_args.get(
+            "hessian_symmetry_restoration"
+        ),
+        "hessian_symmetry_correction_max_abs": quant_args.get(
+            "hessian_symmetry_correction_max_abs"
+        ),
+        "hessian_weighted_error_numerator": hessian_num,
+        "hessian_weighted_reference_denominator": hessian_den,
+        "hessian_weighted_relative_error": hessian_ratio,
+        "hessian_metric_status": hessian_status,
+        "selected_global_scale": g_scale,
+        "scale_search_mse": scale_search_mse,
+        "apply_out_scales": bool(apply_out_scales),
+        "reconstruction": error_metrics,
+    }
+    weight_r = None
+    E = None
 
-                W_device = W.to(device)
-                if need_output_transform:
-                    blockwise_preapply_had_r_(W_device, had_n)
-                    W_device *= sv_device
-                den_reg = block_trace(W_device, Hd)
-                w_sq = _chunked_frobenius_sq(W_device) if need_unreg_norm else None
-                W_device = None
+    # free_mem()
 
-                (
-                    hessian_status,
-                    hessian_domain,
-                    hessian_num,
-                    hessian_den,
-                    hessian_ratio,
-                    proxy_err,
-                ) = _resolve_hessian_proxy_metrics(
-                    num_reg_val=float(num_reg.item()),
-                    den_reg_val=float(den_reg.item()),
-                    reg_addend=reg_addend,
-                    hessian_uses_su_scale=hessian_uses_su_scale,
-                    su_rms=su_rms,
-                    e_sq_val=None if e_sq is None else float(e_sq.item()),
-                    w_sq_val=None if w_sq is None else float(w_sq.item()),
-                )
-            except torch.OutOfMemoryError:
-                hessian_status = "out_of_memory"
-                proxy_err = -1.0
-            finally:
-                Hd = None
-                W = None
-        else:
-            proxy_err = error_metrics["mse"]
+    if return_weight_q or verbose:
+        weight_q = weight_q.to(device)
+        weight_q = preapply_had_l(weight_q, had_k)
+        weight_q *= su
+        weight_q = preapply_had_r(weight_q, had_n)
+        weight_q *= sv
 
-        quant_args["error_metrics"] = {
-            "schema": "gptqmodel.exl3-trellis-error",
-            "schema_version": 1,
-            "quantizer_path": "fallback" if q_fallback else "hessian_ldlq",
-            "reported_metric_kind": (
-                "unweighted_reconstruction_mse"
-                if q_fallback
-                else (
-                    "regularized_hessian_weighted_relative_error"
-                    if hessian_status == "regularized_fallback"
-                    else "hessian_weighted_relative_error"
-                )
-            ),
-            "reported_metric_value": (
-                error_metrics["mse"] if q_fallback else hessian_ratio
-            ),
-            "hessian_domain": hessian_domain,
-            "hessian_proxy_precision": (
-                None if q_fallback else "fp32_pre_fp16_cast"
-            ),
-            "hessian_sample_count": int(H_data["count"]),
-            "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),
-            "hessian_numerical_contract": quant_args.get(
-                "hessian_numerical_contract"
-            ),
-            "hessian_transform_compute_dtype": quant_args.get(
-                "hessian_transform_compute_dtype"
-            ),
-            "hessian_storage_dtype": quant_args.get("hessian_storage_dtype"),
-            "hessian_regularization_placement": quant_args.get(
-                "hessian_regularization_placement"
-            ),
-            "hessian_regularization_diagonal_addend": quant_args.get(
-                "hessian_regularization_diagonal_addend"
-            ),
-            "hessian_symmetry_restoration": quant_args.get(
-                "hessian_symmetry_restoration"
-            ),
-            "hessian_symmetry_correction_max_abs": quant_args.get(
-                "hessian_symmetry_correction_max_abs"
-            ),
-            "hessian_weighted_error_numerator": hessian_num,
-            "hessian_weighted_reference_denominator": hessian_den,
-            "hessian_weighted_relative_error": hessian_ratio,
-            "hessian_metric_status": hessian_status,
-            "selected_global_scale": g_scale,
-            "scale_search_mse": scale_search_mse,
-            "apply_out_scales": bool(apply_out_scales),
-            "reconstruction": error_metrics,
-        }
-        weight_r = None
-        E = None
+        if verbose:
+            weight = weight_copy.to(device)
+            nmse = block_nmse(weight_q, weight)
+            print(f"     - quant nmse: {nmse:.6f}")
 
-        # free_mem()
+    # Compile packed tensor
+    suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
+    svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+    trellis = pack_trellis(encoded_q.to(device), quant_args)
 
-        if return_weight_q or verbose:
-            weight_q = weight_q.to(device)
-            weight_q = preapply_had_l(weight_q, had_k)
-            weight_q *= su
-            weight_q = preapply_had_r(weight_q, had_n)
-            weight_q *= sv
+    out_tensors = {
+        # "scale": weight_scale.to(dtype = torch.float, copy = True),
+        # "su": pack_signs(su, quant_args),
+        "suh": suh,
+        # "sv": pack_signs(sv, quant_args),
+        "svh": svh,
+        "trellis": trellis,
+    }
 
-            if verbose:
-                weight = weight_copy.to(device)
-                nmse = block_nmse(weight_q, weight)
-                print(f"     - quant nmse: {nmse:.6f}")
+    # The marker indicates which codebook to use during inference, per individual tensor.
+    out_tensors.update(codebook.marker_tensors(quant_args["K"]))
+    out_tensors.update(codebook.extra_tensors({
+        "bits": quant_args["K"],
+        "su": su,
+        "sv": sv,
+        "apply_out_scales": apply_out_scales,
+        "g_scale": g_scale,
+        "q_fallback": q_fallback,
+    }))
 
-        # Compile packed tensor
-        suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
-        svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
-        trellis = pack_trellis(encoded_q.to(device), quant_args)
-
-        out_tensors = {
-            # "scale": weight_scale.to(dtype = torch.float, copy = True),
-            # "su": pack_signs(su, quant_args),
-            "suh": suh,
-            # "sv": pack_signs(sv, quant_args),
-            "svh": svh,
-            "trellis": trellis,
-        }
-
-        # The marker indicates which codebook to use during inference, per individual tensor.
-        out_tensors.update(codebook.marker_tensors(quant_args["K"]))
-        out_tensors.update(codebook.extra_tensors({
-            "bits": quant_args["K"],
-            "su": su,
-            "sv": sv,
-            "apply_out_scales": apply_out_scales,
-            "g_scale": g_scale,
-            "q_fallback": q_fallback,
-        }))
-
-        quant_args.update({
-            "apply_out_scales": apply_out_scales,
-            "g_scale": g_scale,
-            "q_fallback": q_fallback,
-        })
+    quant_args.update({
+        "apply_out_scales": apply_out_scales,
+        "g_scale": g_scale,
+        "q_fallback": q_fallback,
+    })
 
     return weight_q, proxy_err, out_tensors
