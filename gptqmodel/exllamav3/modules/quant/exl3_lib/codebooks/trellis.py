@@ -47,6 +47,13 @@ class TrellisCodebook(Codebook):
         )
         return workspace.values, workspace.indices
 
+    def quantize_many(self, entries: list, return_weight_q: bool, *, verbose: bool = False) -> list:
+        """Several matrices at once (``quantize_exl3_many``), bit-identical to :meth:`quantize` on each:
+        the shared body with the block LDLQ of compatible matrices in lockstep."""
+        from .. import quantize as shared
+
+        return shared.quantize_trellis_many(entries, return_weight_q, verbose = verbose)
+
     def reconstruct(
         self,
         tensors: dict[str, torch.Tensor],
