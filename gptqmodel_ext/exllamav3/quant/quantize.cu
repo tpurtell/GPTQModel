@@ -198,6 +198,10 @@ struct QuantizeLaunchCache
                 device, ": ", cudaGetErrorString(err)
             );
         }
+#ifdef EXL3_QUANTIZE_TEST_LDS_LIMIT
+        // Test builds emulate a smaller-LDS part (e.g. 65536 selects the compact K=2 layout of 64 KiB devices).
+        val = MIN(val, EXL3_QUANTIZE_TEST_LDS_LIMIT);
+#endif
         if (cacheable && val > 0)
             max_shmem[device].store(val, std::memory_order_release);
         return val;
