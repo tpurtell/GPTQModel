@@ -506,6 +506,23 @@ def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
         _cuda_linalg_initialized = True
 
 
+def _host_copy(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor.cpu()``, copied into host pages the CPU has already faulted in.
+
+    A device-to-host copy into fresh pageable memory is very slow on unified-memory
+    hosts (GB10: ~0.6 s for a 64 MiB Hessian, against ~2 ms when the pages exist),
+    and a lockstep cohort keeps every prepared Hessian on the host, so its pages are
+    always fresh. Filling the buffer on the CPU first makes the copy cheap; the bytes
+    are those of ``tensor.cpu()``.
+    """
+    if not tensor.is_cuda:
+        return tensor
+    out = torch.empty_like(tensor, device="cpu")
+    out.zero_()
+    out.copy_(tensor)
+    return out
+
+
 def block_ldl(H: torch.Tensor, b: int, verbose: bool):
 
     n, _ = H.shape
@@ -521,8 +538,8 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
         L = torch.linalg.cholesky(H)
         # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
         # free up that VRAM as the tensor is referenced by the parent frame. A CPU input keeps its own copy:
-        # ``H.cpu()`` would alias it and the overwrite below would return L as H.
-        H_cpu = H.cpu() if H.is_cuda else H.clone()
+        # ``_host_copy(H)`` would alias it and the overwrite below would return L as H.
+        H_cpu = _host_copy(H) if H.is_cuda else H.clone()
         H.copy_(L)  # VRAM copy, tiny overhead
         L = H
         H = H_cpu
@@ -1182,7 +1199,7 @@ def finalize_capture_H(
                 else:
                     L, H_work = block_ldl(H_work, 16, verbose)
                     L.diagonal().zero_()
-                H_work = H_work.cpu()
+                H_work = _host_copy(H_work)
                 return raw_q_fallback, H_work, L, H_data["su"], H_data["diag"]
 
             su_scale_cpu = su_scale.detach().cpu()
@@ -1213,7 +1230,7 @@ def finalize_capture_H(
                 else:
                     L, H_work = block_ldl(H_work, 16, verbose)
                     L.diagonal().zero_()
-                H_work = H_work.cpu()
+                H_work = _host_copy(H_work)
                 return q_fallback, H_work, L, H_data["su"], H_data["diag"]
 
             _restore_hessian_meta(H_data, quant_args)
@@ -1255,7 +1272,7 @@ def finalize_capture_H(
         H_data["L"] = L
 
         # H is no longer needed except to compute proxy error so move to CPU
-        H = H.cpu()
+        H = _host_copy(H)
         H_data["H"] = H
 
         single_use = bool(H_data.get("single_use"))

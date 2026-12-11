@@ -126,6 +126,16 @@ def test_reference_step_status_flags_nonfinite_rows(monkeypatch):
     assert status.tolist() == [0, Q.EXL3_TILE_STATUS_NONFINITE]
 
 
+@cuda
+def test_host_copy_is_a_cpu_copy():
+    source = torch.randn(48, 32, device="cuda").t()
+    copy = Q._host_copy(source)
+    assert copy.device.type == "cpu" and copy.stride() == source.cpu().stride()
+    assert torch.equal(copy.view(torch.int32), source.cpu().view(torch.int32))
+    host = torch.randn(4, 4)
+    assert Q._host_copy(host) is host
+
+
 def test_batch_key_admits_only_lockstep_safe_matrices():
     args = {"K": 4, "seed": 787, "devices": [torch.device("cuda:0")], "codebook": "mul1"}
     weight = torch.empty((4096, 2048), device="meta")
