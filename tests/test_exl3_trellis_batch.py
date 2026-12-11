@@ -213,7 +213,7 @@ def _entries(codebook, bits_list, *, shapes=((256, 384),), seed=400, args=None, 
         raw["single_use"] = single_use
         entry_args = args if args is not None else {}
         entry_args.update({"K": bits, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")],
-                           "codebook": codebook})
+                           "codebook": codebook, "apply_out_scales": None})
         out.append((weight, raw, entry_args))
     return out
 
