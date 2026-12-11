@@ -101,11 +101,40 @@ def _torch_oracle_case(name, K, seed):
                 oracle_indices=bool(torch.equal(idx[0].cpu(), indices)))
 
 
+def _refusal(name, K):
+    """None when K fits this device; otherwise whether both paths refuse it with the LDS message."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as q
+
+    props = torch.cuda.get_device_properties(0)
+    limit = getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    if 2 * (65536 >> K) * 2 + 704 <= limit or (K == 2 and limit >= 65536):
+        return None
+    rows = _rows(1, 32, 1, k=16)
+    out, idx = torch.empty_like(rows), torch.empty((1, 2, 256), dtype=torch.int16, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    messages = []
+    for fn in (q.quantize_rows_batch, q._quantize_rows_batch_reference):
+        try:
+            fn(rows, out, idx, K, _codebook(name), status)
+            messages.append(None)
+        except RuntimeError as error:
+            messages.append(str(error))
+    both = all(m is not None and "dynamic shared memory" in m for m in messages)
+    return dict(codebook=name, K=K, lds_limit=limit, both_refused=both)
+
+
 def run_matrix(bits=range(1, 9), shapes=SHAPES, codebooks=CODEBOOKS, oracle=True):
     torch.manual_seed(0)
     cases, failures = [], []
     for name in codebooks:
         for K in bits:
+            refused = _refusal(name, K)
+            if refused is not None:
+                # Neither path fits this K's LDS on this device; both must refuse it identically.
+                cases.append(refused)
+                if not refused["both_refused"]:
+                    failures.append(refused)
+                continue
             for i, (count, size_n) in enumerate(shapes):
                 case = _run_case(name, K, count, size_n, seed=1000 * K + i)
                 cases.append(case)
