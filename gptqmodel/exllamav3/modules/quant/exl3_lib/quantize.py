@@ -2146,28 +2146,25 @@ def quantize_trellis_many(entries: list, return_weight_q: bool = False, verbose:
                 del weight, H_data
             # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as the body would.
             lockstep = [index for index in chunk if not states[index]["q_fallback"]]
-            fitted = {}
+            ok = {}
             if len(lockstep) > 1:
                 Ls = [states[index].pop("L") for index in lockstep]
-                quant, encoded, ok = ldlq_many([states[index]["weight_r"] for index in lockstep], Ls,
-                                               arguments[lockstep[0]])
+                quant, encoded, verdict = ldlq_many([states[index]["weight_r"] for index in lockstep], Ls,
+                                                    arguments[lockstep[0]])
                 del Ls
                 # The batch's one host read of its LDLQ status.
-                ok = ok.tolist()
-                fitted = {index: (quant[m], encoded[m], ok[m]) for m, index in enumerate(lockstep)}
-                del quant, encoded
+                ok = dict(zip(lockstep, verdict.tolist()))
+                for m, index in enumerate(lockstep):
+                    states[index]["weight_q"], states[index]["encoded_q"] = quant[m], encoded[m]
+                del quant, encoded, verdict
             for index in chunk:
                 state = states.pop(index)
-                fit = fitted.pop(index, None)
-                if fit is None:
-                    weight_q, encoded_q = _exl3_encode(state, arguments[index], None)
-                else:
-                    weight_q, encoded_q, ok = fit
-                    del fit
-                    if not ok:
-                        raise RuntimeError(EXL3_LDLQ_NONFINITE)
-                out[index] = _exl3_finish(state, weight_q, encoded_q, arguments[index], return_weight_q)
-                del state, weight_q, encoded_q
+                if index not in ok:
+                    _exl3_encode(state, arguments[index], None)
+                elif not ok[index]:
+                    raise RuntimeError(EXL3_LDLQ_NONFINITE)
+                out[index] = _exl3_finish(state, arguments[index], return_weight_q)
+                del state
     return out
 
 
@@ -2201,10 +2198,10 @@ def _quantize_exl3_body(
         pb.update(0)
         pb.new_task(progress_text, tiles_k)
 
-        weight_q, encoded_q = _exl3_encode(state, quant_args, pb)
+        _exl3_encode(state, quant_args, pb)
         pb.update(tiles_k)
 
-        return _exl3_finish(state, weight_q, encoded_q, quant_args, return_weight_q, verbose)
+        return _exl3_finish(state, quant_args, return_weight_q, verbose)
 
 
 def _exl3_prepare(
@@ -2347,9 +2344,11 @@ def _exl3_prepare(
     )
 
 
-def _exl3_encode(state: dict, quant_args: dict, pb: ProgressBar | None):
+def _exl3_encode(state: dict, quant_args: dict, pb: ProgressBar | None) -> None:
     """Phase 2 of the shared body for one prepared matrix: block LDLQ, or the
-    unweighted fallback when the Hessian fell back. Returns (weight_q, encoded)."""
+    unweighted fallback when the Hessian fell back. Stores ``weight_q`` and
+    ``encoded_q`` in the state (the state is their only owner, so the finish
+    phase can release the dense reconstruction before its diagnostics)."""
 
     weight_r = state["weight_r"]
     L = state.pop("L")
@@ -2360,19 +2359,17 @@ def _exl3_encode(state: dict, quant_args: dict, pb: ProgressBar | None):
         del L
     else:
         weight_q, encoded_q = fallback_quant(weight_r, state["device"], quant_args, pb)  # zxc
-    return weight_q, encoded_q
+    state["weight_q"], state["encoded_q"] = weight_q, encoded_q
 
 
 def _exl3_finish(
     state: dict,
-    weight_q: torch.Tensor,
-    encoded_q: torch.Tensor,
     quant_args: dict,
     return_weight_q: bool,
     verbose: bool = False,
 ):
     """Phase 3 of the shared body: error metrics and the packed tensors of one
-    matrix. Releases the prepared state. Returns (weight_q or None, proxy_err, packed)."""
+    encoded matrix. Releases the state. Returns (weight_q or None, proxy_err, packed)."""
 
     codebook = state["codebook"]
     device = state["device"]
@@ -2386,6 +2383,7 @@ def _exl3_finish(
     su_rms = state["su_rms"]
     hessian_uses_su_scale = state["hessian_uses_su_scale"]
     sample_count = state["count"]
+    weight_q, encoded_q = state["weight_q"], state["encoded_q"]
     state.clear()
 
     # Metrics. Keep every component needed to compare K values; a lone
