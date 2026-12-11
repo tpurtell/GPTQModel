@@ -143,18 +143,20 @@ __device__ __forceinline__ uint32_t argmin_tie_key(int e)
 
 struct QuantizeLaunchCache
 {
-    static constexpr int kNumAttrSlots = 27; // 24 standard (K=1..8, cb=0..2) + 3 compact (K=2, cb=0..2)
+    // Per tile layout: 24 standard (K=1..8, cb=0..2) + 3 compact (K=2, cb=0..2).
+    static constexpr int kNumAttrSlots = 27;
+    static constexpr int kNumLayouts = 2;   // FlatTileIO, RowsTileIO
 
     std::mutex mtx;
     std::atomic<int> max_shmem[MAX_DEVICES];
-    std::atomic<bool> attr_set[MAX_DEVICES][kNumAttrSlots];
+    std::atomic<bool> attr_set[MAX_DEVICES][kNumAttrSlots * kNumLayouts];
 
     QuantizeLaunchCache()
     {
         for (int d = 0; d < MAX_DEVICES; ++d)
         {
             max_shmem[d].store(0, std::memory_order_relaxed);
-            for (int s = 0; s < kNumAttrSlots; ++s)
+            for (int s = 0; s < kNumAttrSlots * kNumLayouts; ++s)
                 attr_set[d][s].store(false, std::memory_order_relaxed);
         }
     }
@@ -207,7 +209,7 @@ struct QuantizeLaunchCache
         // calling cudaFuncSetAttribute with small shmem on SM120 shrinks the
         // SMEM carveout and can cap active CTAs/SM.
         if (shmem <= 49152) return;
-        const bool cacheable = (device >= 0 && device < MAX_DEVICES && slot >= 0 && slot < kNumAttrSlots);
+        const bool cacheable = (device >= 0 && device < MAX_DEVICES && slot >= 0 && slot < kNumAttrSlots * kNumLayouts);
         if (cacheable && attr_set[device][slot].load(std::memory_order_acquire))
             return;
         std::lock_guard<std::mutex> lock(mtx);
@@ -330,20 +332,104 @@ __device__ __forceinline__ half decode_3inst_rt(int cb, uint32_t state)
     return decode_3inst<2>(state);
 }
 
+// Tile addressing. Every launch encodes independent 256-element tiles; the
+// Viterbi arithmetic never depends on where a tile's elements live, only on
+// their values in tile order ri = 0..255, so both layouts below produce the
+// same bytes for the same element values.
+//
+// FlatTileIO: the classic [num_tiles, 256] tile-order tensors (quantize_tiles).
+struct FlatTileIO
+{
+    const float* __restrict__ input;
+    float* __restrict__ output;
+    uint16_t* __restrict__ indices;
+
+    __device__ __forceinline__ float load(int tile, int ri) const
+    {
+        return input[(size_t) 256 * tile + ri];
+    }
+    __device__ __forceinline__ void store(int tile, int ri, float value, uint16_t index) const
+    {
+        output[(size_t) 256 * tile + ri] = value;
+        indices[(size_t) 256 * tile + ri] = index;
+    }
+    __device__ __forceinline__ float output0(int tile) const
+    {
+        return output[(size_t) 256 * tile];
+    }
+    __device__ __forceinline__ void flag(int, int) const {}
+};
+
+// RowsTileIO: one 16-row LDLQ step of M projections of width n, read and
+// written in row-major [M, 16, n] (any projection and row stride, unit column
+// stride), with indices in [M, n / 16, 256]. Tile t is projection
+// t / tiles_n, column block t % tiles_n; element ri of a tile is the
+// tensor-core permutation that ldlq() applies on the host:
+//   ri = (((c1 * 4 + r1) * 2 + c0) * 2 + r0) * 2 + r2
+//   row = r0 * 8 + r1 * 2 + r2, col = 16 * tn + c0 * 8 + c1.
+struct RowsTileIO
+{
+    const float* __restrict__ input;
+    float* __restrict__ output;
+    uint16_t* __restrict__ indices;
+    int64_t in_proj_stride;
+    int64_t in_row_stride;
+    int64_t out_proj_stride;
+    int64_t out_row_stride;
+    int64_t idx_proj_stride;
+    int tiles_n;
+    int* __restrict__ proj_status;
+
+    __device__ __forceinline__ static int row_of(int ri)
+    {
+        return ((ri >> 1) & 1) * 8 + ((ri >> 3) & 3) * 2 + (ri & 1);
+    }
+    __device__ __forceinline__ static int col_of(int ri)
+    {
+        return ((ri >> 2) & 1) * 8 + (ri >> 5);
+    }
+    __device__ __forceinline__ float load(int tile, int ri) const
+    {
+        const int m = tile / tiles_n;
+        const int tn = tile - m * tiles_n;
+        return input[m * in_proj_stride + row_of(ri) * in_row_stride + 16 * tn + col_of(ri)];
+    }
+    __device__ __forceinline__ void store(int tile, int ri, float value, uint16_t index) const
+    {
+        const int m = tile / tiles_n;
+        const int tn = tile - m * tiles_n;
+        output[m * out_proj_stride + row_of(ri) * out_row_stride + 16 * tn + col_of(ri)] = value;
+        indices[m * idx_proj_stride + (int64_t) 256 * tn + ri] = index;
+    }
+    __device__ __forceinline__ float output0(int tile) const
+    {
+        const int m = tile / tiles_n;
+        const int tn = tile - m * tiles_n;
+        return output[m * out_proj_stride + 16 * tn];
+    }
+    __device__ __forceinline__ void flag(int tile, int bits) const
+    {
+        atomicOr(proj_status + tile / tiles_n, bits);
+    }
+};
+
+enum : int
+{
+    EXL3_STATUS_FALLBACK_FAILED = 4,
+};
+
 } // namespace
 
-template <int K, int cb, bool compact = false>
+template <int K, int cb, bool compact, typename IO>
 __global__ __launch_bounds__(NUM_THREADS, 1)
 void quantize_tiles_kernel
 (
-    const float* __restrict__ input_tiles_ptr,
-    float* __restrict__ output_tiles_ptr,
-    uint16_t* __restrict__ output_indices_ptr,
+    const IO io,
     half* __restrict__ temp_costs_ptr,
     uint8_t* __restrict__ temp_edges_ptr,
     size_t tile_edge_stride_bytes,
     int num_tiles,
-    int* __restrict__ status_flags = nullptr
+    int* __restrict__ status_flags
 )
 {
     extern __shared__ uint8_t shbuf[];
@@ -460,11 +546,10 @@ void quantize_tiles_kernel
     for (int tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x)
     {
         {
-            const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
             int nonfinite = 0;
             if (thread < 256)
             {
-                const float v = input_tile[thread];
+                const float v = io.load(tile_idx, thread);
                 nonfinite = !isfinite(v);
                 if constexpr (!compact) sh_input_tile[thread] = __float2half_rn(v);
             }
@@ -472,15 +557,11 @@ void quantize_tiles_kernel
             {
                 if (thread == 0)
                 {
-                    float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-                    uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
                     #pragma unroll 1
                     for (int ri = 0; ri < 256; ++ri)
-                    {
-                        out_tile[ri] = __int_as_float(0x7fc00000);
-                        out_idx[ri] = 0;
-                    }
+                        io.store(tile_idx, ri, __int_as_float(0x7fc00000), 0);
                     if (status_flags) atomicOr(status_flags, EXL3_STATUS_NONFINITE);
+                    io.flag(tile_idx, EXL3_STATUS_NONFINITE);
                 }
                 __syncthreads();
                 continue;
@@ -489,7 +570,7 @@ void quantize_tiles_kernel
 
         auto input_half_at = [&](int ri) -> half
         {
-            if constexpr (compact) return __float2half_rn(input_tiles_ptr[(size_t) 256 * tile_idx + ri]);
+            if constexpr (compact) return __float2half_rn(io.load(tile_idx, ri));
             else return sh_input_tile[ri];
         };
 
@@ -602,8 +683,6 @@ void quantize_tiles_kernel
         {
             if (thread == 0)
             {
-                float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-                uint16_t* out_indices = output_indices_ptr + (size_t) 256 * tile_idx;
                 for (int i = 255; i >= 0; --i)
                 {
                     const int ri = (i + roll) & 255;
@@ -622,10 +701,7 @@ void quantize_tiles_kernel
                     edge = encoded >> K;
 
                     if (write)
-                    {
-                        out_indices[ri] = (uint16_t) encoded;
-                        out_tile[ri] = __half2float(decode_3inst<cb>(encoded));
-                    }
+                        io.store(tile_idx, ri, __half2float(decode_3inst<cb>(encoded)), (uint16_t) encoded);
                     else if (ri == 0) break;
                 }
                 sh_idx[0] = edge;
@@ -1151,15 +1227,11 @@ void quantize_tiles_kernel
                 {
                     if (thread == 0)
                     {
-                        float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-                        uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
                         #pragma unroll 1
                         for (int ri = 0; ri < 256; ++ri)
-                        {
-                            out_tile[ri] = __int_as_float(0x7fc00000);
-                            out_idx[ri] = 0;
-                        }
+                            io.store(tile_idx, ri, __int_as_float(0x7fc00000), 0);
                         if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
+                        io.flag(tile_idx, EXL3_STATUS_SATURATED);
                     }
                     __syncthreads();
                     break;
@@ -1186,15 +1258,11 @@ void quantize_tiles_kernel
                 {
                     if (thread == 0)
                     {
-                        float* out_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-                        uint16_t* out_idx = output_indices_ptr + (size_t) 256 * tile_idx;
                         #pragma unroll 1
                         for (int ri = 0; ri < 256; ++ri)
-                        {
-                            out_tile[ri] = __int_as_float(0x7fc00000);
-                            out_idx[ri] = 0;
-                        }
+                            io.store(tile_idx, ri, __int_as_float(0x7fc00000), 0);
                         if (status_flags) atomicOr(status_flags, EXL3_STATUS_SATURATED);
+                        io.flag(tile_idx, EXL3_STATUS_SATURATED);
                     }
                     __syncthreads();
                 }
@@ -1212,12 +1280,11 @@ void quantize_tiles_kernel
 // Dividing by S = max(1.0, sum(M_ri) / 16384.0) guarantees every 256-step
 // cumulative cost stays in [0, 16384 + rounding] << 65504 (FP16 max) inside the
 // existing half temp_costs buffer for all finite float32 inputs in [-FLT_MAX, +FLT_MAX].
+template <typename IO>
 __global__ __launch_bounds__(NUM_THREADS, 1)
 void quantize_tiles_rescaled_kernel
 (
-    const float* __restrict__ input_tiles_ptr,
-    float* __restrict__ output_tiles_ptr,
-    uint16_t* __restrict__ output_indices_ptr,
+    const IO io,
     half* __restrict__ temp_costs_ptr,
     uint8_t* __restrict__ temp_edges_ptr,
     int num_tiles,
@@ -1256,24 +1323,20 @@ void quantize_tiles_rescaled_kernel
 
     for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx)
     {
-        float* output_tile = output_tiles_ptr + (size_t) 256 * tile_idx;
-        if (!isnan(output_tile[0])) continue;
-
-        const float* input_tile = input_tiles_ptr + (size_t) 256 * tile_idx;
-        uint16_t* output_indices = output_indices_ptr + (size_t) 256 * tile_idx;
+        if (!isnan(io.output0(tile_idx))) continue;
 
         // Both failure modes produce a NaN sentinel. Keep the non-finite
         // tile poisoned, and retry only finite tiles that saturated.
         if ((flags & EXL3_STATUS_NONFINITE) != 0)
         {
-            const int bad = (thread < 256) ? (!isfinite(input_tile[thread])) : 0;
+            const int bad = (thread < 256) ? (!isfinite(io.load(tile_idx, thread))) : 0;
             if (__syncthreads_or(bad)) continue;
         }
 
         double m_val = 0.0;
         if (thread < 256)
         {
-            const float v = input_tile[thread];
+            const float v = io.load(tile_idx, thread);
             sh_in[thread] = v;
             const double aw = fabs((double) v);
             m_val = (aw <= 4.0) ? ((aw + 4.0) * (aw + 4.0)) : (16.0 * aw);
@@ -1463,18 +1526,15 @@ void quantize_tiles_rescaled_kernel
                             }
                             const int encoded = (k_val << Kr) | edge;
                             edge = encoded >> K;
-                            output_indices[ri] = (uint16_t) encoded;
-                            output_tile[ri] = __half2float(decode_3inst_rt(cb, (uint32_t) encoded));
+                            io.store(tile_idx, ri, __half2float(decode_3inst_rt(cb, (uint32_t) encoded)), (uint16_t) encoded);
                         }
                         if (edge != end_state) ok = false;
                     }
                     if (!ok)
                     {
                         for (int ri = 0; ri < 256; ++ri)
-                        {
-                            output_tile[ri] = __int_as_float(0x7fc00000);
-                            output_indices[ri] = 0;
-                        }
+                            io.store(tile_idx, ri, __int_as_float(0x7fc00000), 0);
+                        io.flag(tile_idx, EXL3_STATUS_FALLBACK_FAILED);
                     }
                 }
                 __syncthreads();
@@ -1483,8 +1543,8 @@ void quantize_tiles_rescaled_kernel
 
         if (failed && thread < 256)
         {
-            output_tile[thread] = __int_as_float(0x7fc00000);
-            output_indices[thread] = 0;
+            io.store(tile_idx, thread, __int_as_float(0x7fc00000), 0);
+            if (thread == 0) io.flag(tile_idx, EXL3_STATUS_FALLBACK_FAILED);
         }
         __syncthreads();
     }
@@ -1492,21 +1552,206 @@ void quantize_tiles_rescaled_kernel
     if (thread == 0) *status_flags = 0;
 }
 
-#define __(i, cb) quantize_tiles_kernel<i, cb>
-constexpr auto quantize_tiles_kernel_instances = std::array
-{
-    __(1, 0), __(2, 0), __(3, 0), __(4, 0), __(5, 0), __(6, 0), __(7, 0), __(8, 0),
-    __(1, 1), __(2, 1), __(3, 1), __(4, 1), __(5, 1), __(6, 1), __(7, 1), __(8, 1),
-    __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2)
-};
-#undef __
+template <typename IO>
+using QuantizeKernelFn = void (*)(const IO, half*, uint8_t*, size_t, int, int*);
 
-constexpr auto quantize_tiles_compact_instances = std::array
+template <typename IO>
+QuantizeKernelFn<IO> quantize_kernel_for(int K, int cb, bool compact)
 {
-    quantize_tiles_kernel<2, 0, true>,
-    quantize_tiles_kernel<2, 1, true>,
-    quantize_tiles_kernel<2, 2, true>
+#define __(i, c) quantize_tiles_kernel<i, c, false, IO>
+    static constexpr QuantizeKernelFn<IO> standard[24] =
+    {
+        __(1, 0), __(2, 0), __(3, 0), __(4, 0), __(5, 0), __(6, 0), __(7, 0), __(8, 0),
+        __(1, 1), __(2, 1), __(3, 1), __(4, 1), __(5, 1), __(6, 1), __(7, 1), __(8, 1),
+        __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2)
+    };
+#undef __
+    static constexpr QuantizeKernelFn<IO> compact_fns[3] =
+    {
+        quantize_tiles_kernel<2, 0, true, IO>,
+        quantize_tiles_kernel<2, 1, true, IO>,
+        quantize_tiles_kernel<2, 2, true, IO>
+    };
+    return compact ? compact_fns[cb] : standard[K - 1 + 8 * cb];
+}
+
+namespace
+{
+
+// Launch geometry shared by quantize_tiles and quantize_tiles_batch: one
+// persistent grid of min(tiles, scratch slots, SMs) CTAs over the caller's
+// stream-private scratch, the same LDS layout for both tile layouts.
+struct QuantizeLaunchPlan
+{
+    int device;
+    int K;
+    int cb;
+    bool compact;
+    int shmem;
+    int grid;
+    int attr_slot;
+    size_t tile_edge_stride_bytes;
 };
+
+QuantizeLaunchPlan plan_quantize_launch
+(
+    const at::Tensor& temp_costs,
+    const at::Tensor& temp_edges,
+    int K,
+    bool mcg,
+    bool mul1,
+    int64_t num_tiles
+)
+{
+    const int edges = 65536 >> K;
+    const int row_bytes = quantize_edge_row_bytes(K);
+
+    TORCH_CHECK_DTYPE(temp_costs, kHalf);
+    TORCH_CHECK_DIM(temp_costs, 3);
+    TORCH_CHECK_SIZE(temp_costs, 1, 2);
+    TORCH_CHECK_SIZE(temp_costs, 2, edges);
+    TORCH_CHECK(temp_costs.is_contiguous(), "temp_costs must be contiguous");
+
+    TORCH_CHECK_DIM(temp_edges, 3);
+    TORCH_CHECK_SIZE(temp_edges, 1, 256);
+    TORCH_CHECK(temp_edges.is_contiguous(), "temp_edges must be contiguous");
+    const bool compact_edges_buf = (temp_edges.dtype() == at::kByte);
+    if (compact_edges_buf)
+    {
+        TORCH_CHECK_SIZE(temp_edges, 2, row_bytes);
+    }
+    else
+    {
+        TORCH_CHECK_DTYPE(temp_edges, kShort);
+        TORCH_CHECK_SIZE(temp_edges, 2, edges);
+    }
+
+    QuantizeLaunchPlan plan;
+    plan.K = K;
+    plan.tile_edge_stride_bytes = (size_t) temp_edges.stride(0) * (size_t) temp_edges.element_size();
+
+    int device = -1;
+    cudaError_t dev_err = cudaGetDevice(&device);
+    if (dev_err != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        TORCH_CHECK(false, "EXL3 quantize_tiles cudaGetDevice failed: ", cudaGetErrorString(dev_err));
+    }
+    plan.device = device;
+    const int num_sms = DevCtx::instance().get_num_sms(device);
+    const int scratch_slots = (int) MIN(temp_costs.size(0), temp_edges.size(0));
+    TORCH_CHECK(scratch_slots > 0, "temp scratch buffers must have positive batch size");
+    plan.grid = (int) MIN(num_tiles, (int64_t) MIN(scratch_slots, num_sms));
+
+    plan.cb = 0;
+    if (mcg) plan.cb = 1;
+    if (mul1) plan.cb = 2;
+
+    auto& cache = quantize_launch_cache();
+    const int max_shmem = cache.get_max_shmem(device);
+    TORCH_CHECK(max_shmem > 0, "EXL3 quantize_tiles could not query the device shared-memory limit.");
+
+    // Resolve the kernel and its LDS layout once.
+    plan.compact = K == 2 && max_shmem >= 65536 && max_shmem < 66240;
+    // K=7,8 allocate 5 KiB (1024*float + 1024*uint8) for warp-uniform split-k reduction
+    const int split_k_scratch = (K >= 7) ? (NUM_THREADS * (sizeof(float) + sizeof(uint8_t))) : 0;
+    plan.shmem = 2 * (65536 >> K) * sizeof(half) + (plan.compact ? 0 : 704) + split_k_scratch;
+
+    // Reject unsupported configurations before the runtime can abort the process.
+    TORCH_CHECK
+    (
+        plan.shmem <= max_shmem,
+        "EXL3 quantize_tiles needs ", plan.shmem, " B of dynamic shared memory "
+        "for K=", K, ", but this device allows at most ", max_shmem,
+        " B per block. Use bits >= 3 for this codebook on this GPU."
+    );
+    plan.attr_slot = plan.compact ? (24 + plan.cb) : (K - 1 + 8 * plan.cb);
+    return plan;
+}
+
+template <typename IO>
+void launch_quantize
+(
+    const IO& io,
+    const QuantizeLaunchPlan& plan,
+    const at::Tensor& temp_costs,
+    const at::Tensor& temp_edges,
+    int num_tiles,
+    const c10::cuda::CUDAStream& cuda_stream,
+    int attr_slot_base,
+    const char* what
+)
+{
+    cudaStream_t stream = cuda_stream.stream();
+    auto fn = quantize_kernel_for<IO>(plan.K, plan.cb, plan.compact);
+    quantize_launch_cache().ensure_dynamic_shmem(
+        plan.device, attr_slot_base + plan.attr_slot, (const void*) fn, plan.shmem);
+
+    auto* status_entry = quantize_stream_status_cache().get_entry(plan.device, cuda_stream);
+    // Serialize the host-side [fast, rescaled] launch pair on this (device, stream)
+    // so concurrent threads sharing a CUDA stream never interleave across *d_flag.
+    // Distinct streams own distinct Entry::launch_mtx (zero cross-stream contention).
+    std::lock_guard<std::mutex> stream_pair_lock(status_entry->launch_mtx);
+
+    // Persistent-CTA single launch processes all num_tiles while keeping the
+    // temp_edges working set bounded to grid <= num_sms (L2-resident).
+    fn<<<plan.grid, NUM_THREADS, plan.shmem, stream>>>
+    (
+        io,
+        (half*) temp_costs.data_ptr(),
+        (uint8_t*) temp_edges.data_ptr(),
+        plan.tile_edge_stride_bytes,
+        num_tiles,
+        status_entry->d_flag
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
+        (void) cudaGetLastError();
+        TORCH_CHECK(false, "EXL3 ", what, " fast kernel launch failed: ", cudaGetErrorString(err));
+    }
+
+    // Async 1-CTA bounded-rescaled fallback: on normal tiles (*d_flag == 0)
+    // exits immediately (~1.5 us, zero host sync); on saturated extreme-outlier
+    // tiles recomputes flagged tiles with proven-bounded rescaled DP and clears *d_flag.
+    quantize_tiles_rescaled_kernel<IO><<<1, NUM_THREADS, 0, stream>>>
+    (
+        io,
+        (half*) temp_costs.data_ptr(),
+        (uint8_t*) temp_edges.data_ptr(),
+        num_tiles,
+        plan.K,
+        plan.cb,
+        status_entry->d_flag
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
+        (void) cudaGetLastError();
+        TORCH_CHECK(false, "EXL3 ", what, " rescaled fallback launch failed: ", cudaGetErrorString(err));
+    }
+}
+
+// Byte range [first, last) a strided tensor view can touch.
+std::pair<uintptr_t, uintptr_t> tensor_byte_span(const at::Tensor& t)
+{
+    uintptr_t first = (uintptr_t) t.data_ptr();
+    uintptr_t extent = t.element_size();
+    for (int d = 0; d < t.dim(); ++d)
+        extent += (uintptr_t) (t.size(d) - 1) * (uintptr_t) t.stride(d) * t.element_size();
+    return {first, first + extent};
+}
+
+bool spans_overlap(const at::Tensor& a, const at::Tensor& b)
+{
+    auto x = tensor_byte_span(a);
+    auto y = tensor_byte_span(b);
+    return x.first < y.second && y.first < x.second;
+}
+
+} // namespace
 
 /*
 Quantize batch of tiles
@@ -1540,7 +1785,6 @@ void quantize_tiles
 
     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
     const c10::cuda::CUDAStream cuda_stream = at::cuda::getCurrentCUDAStream();
-    cudaStream_t stream = cuda_stream.stream();
 
     TORCH_CHECK(K >= 1 && K <= 8, "EXL3 quantize_tiles requires K in 1..8, got ", K);
     TORCH_CHECK_DIM(input_tiles, 2);
@@ -1554,134 +1798,108 @@ void quantize_tiles
     TORCH_CHECK(output_tiles.is_contiguous(), "output_tiles must be contiguous");
     TORCH_CHECK(output_indices.is_contiguous(), "output_indices must be contiguous");
 
-    const int edges = 65536 >> K;
-    const int row_bytes = quantize_edge_row_bytes(K);
-    const int threads = NUM_THREADS;
-
     const int num_tiles = input_tiles.size(0);
     if (!num_tiles) return;
 
-    TORCH_CHECK_DTYPE(temp_costs, kHalf);
-    TORCH_CHECK_DIM(temp_costs, 3);
-    TORCH_CHECK_SIZE(temp_costs, 1, 2);
-    TORCH_CHECK_SIZE(temp_costs, 2, edges);
-    TORCH_CHECK(temp_costs.is_contiguous(), "temp_costs must be contiguous");
-
-    TORCH_CHECK_DIM(temp_edges, 3);
-    TORCH_CHECK_SIZE(temp_edges, 1, 256);
-    TORCH_CHECK(temp_edges.is_contiguous(), "temp_edges must be contiguous");
-    const bool compact_edges_buf = (temp_edges.dtype() == at::kByte);
-    if (compact_edges_buf)
+    const QuantizeLaunchPlan plan = plan_quantize_launch(temp_costs, temp_edges, K, mcg, mul1, num_tiles);
+    const FlatTileIO io
     {
-        TORCH_CHECK_SIZE(temp_edges, 2, row_bytes);
-    }
-    else
+        (const float*) input_tiles.data_ptr(),
+        (float*) output_tiles.data_ptr(),
+        (uint16_t*) output_indices.data_ptr()
+    };
+    launch_quantize(io, plan, temp_costs, temp_edges, num_tiles, cuda_stream, 0, "quantize_tiles");
+}
+
+/*
+Quantize one 16-row LDLQ step of M independent projections of width n in one launch pair
+
+input_rows: shape (M, 16, n), float; unit column stride, any row / projection stride
+output_rows: shape (M, 16, n), float; same layout rules, must not overlap input_rows
+output_indices: shape (M, n / 16, 256), int16; unit element stride, tile stride 256, any projection stride
+status: shape (M), int32; per projection sticky OR of 1 (non-finite input), 2 (saturated, re-solved by the
+        rescaled fallback), 4 (fallback failed, tile left NaN)
+temp_costs, temp_edges, K, mcg, mul1: as quantize_tiles
+
+Bytes are identical to quantize_tiles on each projection's tensor-core permuted tiles (ldlq()'s permutation),
+with the quantized tiles permuted back to rows.
+*/
+
+void quantize_tiles_batch
+(
+    at::Tensor input_rows,
+    at::Tensor output_rows,
+    at::Tensor output_indices,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    at::Tensor status,
+    int K,
+    bool mcg,
+    bool mul1
+)
+{
+    TORCH_CHECK(input_rows.is_cuda(), "input_rows must be CUDA/HIP");
+    for (const at::Tensor* t : {&output_rows, &output_indices, &temp_costs, &temp_edges, &status})
+        TORCH_CHECK(t->device() == input_rows.device(), "quantize_tiles_batch tensors must share input_rows' device");
+
+    const at::cuda::OptionalCUDAGuard device_guard(input_rows.device());
+    const c10::cuda::CUDAStream cuda_stream = at::cuda::getCurrentCUDAStream();
+
+    TORCH_CHECK(K >= 1 && K <= 8, "EXL3 quantize_tiles_batch requires K in 1..8, got ", K);
+    TORCH_CHECK_DIM(input_rows, 3);
+    TORCH_CHECK_DIM(output_rows, 3);
+    TORCH_CHECK_DIM(output_indices, 3);
+    TORCH_CHECK_DIM(status, 1);
+    TORCH_CHECK_DTYPE(input_rows, kFloat);
+    TORCH_CHECK_DTYPE(output_rows, kFloat);
+    TORCH_CHECK_DTYPE(output_indices, kShort);
+    TORCH_CHECK_DTYPE(status, kInt);
+
+    const int64_t M = input_rows.size(0);
+    const int64_t n = input_rows.size(2);
+    TORCH_CHECK_SIZE(input_rows, 1, 16);
+    TORCH_CHECK(n % 16 == 0, "quantize_tiles_batch width must be a multiple of 16, got ", n);
+    TORCH_CHECK(output_rows.size(0) == M && output_rows.size(1) == 16 && output_rows.size(2) == n,
+                "output_rows must have input_rows' shape");
+    TORCH_CHECK(output_indices.size(0) == M && output_indices.size(1) == n / 16 && output_indices.size(2) == 256,
+                "output_indices must be [M, n / 16, 256]");
+    TORCH_CHECK(status.size(0) == M && status.is_contiguous(), "status must be a contiguous [M] int32 tensor");
+
+    const int64_t tiles_n = n / 16;
+    const int64_t num_tiles = M * tiles_n;
+    if (!num_tiles) return;
+    TORCH_CHECK(num_tiles <= (int64_t) INT32_MAX, "quantize_tiles_batch tile count exceeds int32");
+
+    for (const at::Tensor* t : {&input_rows, &output_rows})
     {
-        TORCH_CHECK_DTYPE(temp_edges, kShort);
-        TORCH_CHECK_SIZE(temp_edges, 2, edges);
+        TORCH_CHECK(t->stride(2) == 1, "rows need a unit column stride");
+        TORCH_CHECK(t->stride(1) >= n, "rows of one projection must not overlap");
+        TORCH_CHECK(M == 1 || t->stride(0) >= 16 * t->stride(1), "projections must not overlap");
     }
-    const size_t tile_edge_stride_bytes = (size_t) temp_edges.stride(0) * (size_t) temp_edges.element_size();
+    TORCH_CHECK(output_indices.stride(2) == 1 && output_indices.stride(1) == 256,
+                "output_indices tiles must be contiguous 256-element rows");
+    TORCH_CHECK(M == 1 || output_indices.stride(0) >= 256 * tiles_n, "index projections must not overlap");
+    TORCH_CHECK(!spans_overlap(input_rows, output_rows), "input_rows must not alias output_rows");
+    TORCH_CHECK(!spans_overlap(input_rows, output_indices) && !spans_overlap(output_rows, output_indices)
+                && !spans_overlap(status, output_rows) && !spans_overlap(status, output_indices),
+                "quantize_tiles_batch outputs must not alias");
 
-    int device = -1;
-    cudaError_t dev_err = cudaGetDevice(&device);
-    if (dev_err != cudaSuccess)
+    const QuantizeLaunchPlan plan = plan_quantize_launch(temp_costs, temp_edges, K, mcg, mul1, num_tiles);
+    const RowsTileIO io
     {
-        (void) cudaGetLastError();
-        TORCH_CHECK(false, "EXL3 quantize_tiles cudaGetDevice failed: ", cudaGetErrorString(dev_err));
-    }
-    const int num_sms = DevCtx::instance().get_num_sms(device);
-    const int scratch_slots = (int) MIN(temp_costs.size(0), temp_edges.size(0));
-    TORCH_CHECK(scratch_slots > 0, "temp scratch buffers must have positive batch size");
-    const int grid_blocks = MIN(num_tiles, MIN(scratch_slots, num_sms));
-
-    int cb = 0;
-    if (mcg) cb = 1;
-    if (mul1) cb = 2;
-
-    auto& cache = quantize_launch_cache();
-    const int max_shmem = cache.get_max_shmem(device);
-    TORCH_CHECK(max_shmem > 0, "EXL3 quantize_tiles could not query the device shared-memory limit.");
-
-    // Resolve the kernel and its LDS layout once.
-    const int kernel_idx = K - 1 + 8 * cb;
-    const bool compact = K == 2 && max_shmem >= 65536 && max_shmem < 66240;
-    // K=7,8 allocate 5 KiB (1024*float + 1024*uint8) for warp-uniform split-k reduction
-    const int split_k_scratch = (K >= 7) ? (NUM_THREADS * (sizeof(float) + sizeof(uint8_t))) : 0;
-    const int shmem = 2 * (65536 >> K) * sizeof(half) + (compact ? 0 : 704) + split_k_scratch;
-    auto quantize_tiles_kernel_fn = compact ? quantize_tiles_compact_instances[cb]
-                                            : quantize_tiles_kernel_instances[kernel_idx];
-
-    // Reject unsupported configurations before the runtime can abort the process.
-    TORCH_CHECK
-    (
-        shmem <= max_shmem,
-        "EXL3 quantize_tiles needs ", shmem, " B of dynamic shared memory "
-        "for K=", K, ", but this device allows at most ", max_shmem,
-        " B per block. Use bits >= 3 for this codebook on this GPU."
-    );
-
-    const int attr_slot = compact ? (24 + cb) : kernel_idx;
-    cache.ensure_dynamic_shmem(device, attr_slot, (const void*) quantize_tiles_kernel_fn, shmem);
-
-    auto* status_entry = quantize_stream_status_cache().get_entry(device, cuda_stream);
-    {
-        // Serialize the host-side [fast, rescaled] launch pair on this (device, stream)
-        // so concurrent threads sharing a CUDA stream never interleave across *d_flag.
-        // Distinct streams own distinct Entry::launch_mtx (zero cross-stream contention).
-        std::lock_guard<std::mutex> stream_pair_lock(status_entry->launch_mtx);
-
-        // Persistent-CTA single launch processes all num_tiles while keeping the
-        // temp_edges working set bounded to grid_blocks <= num_sms (L2-resident).
-        quantize_tiles_kernel_fn<<<grid_blocks, threads, shmem, stream>>>
-        (
-            (const float*) input_tiles.data_ptr(),
-            (float*) output_tiles.data_ptr(),
-            (uint16_t*) output_indices.data_ptr(),
-            (half*) temp_costs.data_ptr(),
-            (uint8_t*) temp_edges.data_ptr(),
-            tile_edge_stride_bytes,
-            num_tiles,
-            status_entry->d_flag
-        );
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
-            (void) cudaGetLastError();
-            TORCH_CHECK(
-                false,
-                "EXL3 quantize_tiles fast kernel launch failed: ",
-                cudaGetErrorString(err)
-            );
-        }
-
-        // Async 1-CTA bounded-rescaled fallback: on normal tiles (*d_flag == 0)
-        // exits immediately (~1.5 us, zero host sync); on saturated extreme-outlier
-        // tiles recomputes flagged tiles with proven-bounded rescaled DP and clears *d_flag.
-        quantize_tiles_rescaled_kernel<<<1, threads, 0, stream>>>
-        (
-            (const float*) input_tiles.data_ptr(),
-            (float*) output_tiles.data_ptr(),
-            (uint16_t*) output_indices.data_ptr(),
-            (half*) temp_costs.data_ptr(),
-            (uint8_t*) temp_edges.data_ptr(),
-            num_tiles,
-            K,
-            cb,
-            status_entry->d_flag
-        );
-        err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            (void) cudaMemsetAsync(status_entry->d_flag, 0, sizeof(int), stream);
-            (void) cudaGetLastError();
-            TORCH_CHECK(
-                false,
-                "EXL3 quantize_tiles rescaled fallback launch failed: ",
-                cudaGetErrorString(err)
-            );
-        }
-    }
+        (const float*) input_rows.data_ptr(),
+        (float*) output_rows.data_ptr(),
+        (uint16_t*) output_indices.data_ptr(),
+        input_rows.stride(0),
+        input_rows.stride(1),
+        output_rows.stride(0),
+        output_rows.stride(1),
+        output_indices.stride(0),
+        (int) tiles_n,
+        status.data_ptr<int>()
+    };
+    launch_quantize(io, plan, temp_costs, temp_edges, (int) num_tiles, cuda_stream,
+                    QuantizeLaunchCache::kNumAttrSlots, "quantize_tiles_batch");
 }
 
 template <typename T>

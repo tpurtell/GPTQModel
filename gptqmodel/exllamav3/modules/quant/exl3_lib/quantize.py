@@ -201,6 +201,67 @@ def quantize_tiles(tiles, quant_args: dict):
     return quantized_tiles, quantized_idx
 
 
+def _quantize_rows_batch_reference(rows, out_rows, out_indices, K, codebook, status=None):
+    """One 16-row LDLQ step of each projection in turn, exactly as the single-GPU ``ldlq`` inner step does it.
+
+    The byte oracle of :func:`quantize_rows_batch` (and a drop-in for it). ``status`` gets bit 1 for a
+    projection with a non-finite input row value, without a host sync.
+    """
+    count, _, size_n = rows.shape
+    tiles_n = size_n // 16
+    if count == 0 or tiles_n == 0:
+        return
+    quant_w_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = rows.device)
+    tiles_buf = torch.empty((tiles_n, 256), dtype = torch.float, device = rows.device)
+    for m in range(count):
+        tiles_buf.view(tiles_n, 8, 4, 2, 2, 2).copy_(
+            rows[m].view(2, 4, 2, tiles_n, 2, 8).permute(3, 5, 1, 4, 0, 2)
+        )
+        codebook.encode_tiles(tiles_buf, K, TileWorkspace(quant_w_buf, out_indices[m]))
+        out_rows[m].view(2, 4, 2, tiles_n, 2, 8).copy_(
+            quant_w_buf.view(tiles_n, 8, 4, 2, 2, 2).permute(4, 2, 5, 0, 3, 1)
+        )
+        if status is not None:
+            status[m : m + 1] |= (~torch.isfinite(rows[m])).any().to(torch.int32)
+
+
+def quantize_rows_batch(rows, out_rows, out_indices, K, codebook, status):
+    """One 16-row LDLQ step of M independent projections of one width, in one native launch pair.
+
+    ``rows`` / ``out_rows``: float32 ``[M, 16, n]`` (unit column stride, any row and projection stride,
+    not aliased); ``out_indices``: int16 ``[M, n / 16, 256]`` (contiguous tiles, any projection stride);
+    ``status``: int32 ``[M]``, a sticky per-projection OR of 1 (non-finite input: terminal), 2 (saturated
+    tile re-solved by the rescaled fallback: informational) and 4 (fallback failed: terminal). No host
+    sync; runs on the current stream with that stream's tile scratch.
+
+    Bytes are identical to :func:`_quantize_rows_batch_reference` (the per-projection ``ldlq`` step).
+    """
+    import os
+
+    if not (hasattr(codebook, "kernel_mcg") and hasattr(codebook, "kernel_mul1")):
+        raise TypeError(f"EXL3 codebook `{getattr(codebook, 'name', codebook)}` has no trellis tile kernel")
+    count, _, size_n = rows.shape
+    tiles_n = size_n // 16
+    if count == 0 or tiles_n == 0:
+        return
+    stream = torch.cuda.current_stream(rows.device)
+    temp_costs, temp_edges = _stream_temp_buffers(rows.device, K, stream)
+    mcg, mul1 = codebook.kernel_mcg, codebook.kernel_mul1
+    if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
+        ext.quantize_tiles_batch(rows, out_rows, out_indices, temp_costs, temp_edges, status, K, mcg, mul1)
+        return
+    # An explicit tile cap bounds the tiles of each launch, as it does for quantize_tiles.
+    batch = _tile_batch_size()
+    if tiles_n > batch:
+        _quantize_rows_batch_reference(rows, out_rows, out_indices, K, codebook, status)
+        return
+    step = max(1, batch // tiles_n)
+    for start in range(0, count, step):
+        stop = min(start + step, count)
+        ext.quantize_tiles_batch(rows[start:stop], out_rows[start:stop], out_indices[start:stop],
+                                 temp_costs, temp_edges, status[start:stop], K, mcg, mul1)
+
+
 _quant_stream_tls = threading.local()
 
 
