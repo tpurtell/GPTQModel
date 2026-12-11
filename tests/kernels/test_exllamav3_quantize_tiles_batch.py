@@ -10,6 +10,7 @@ oracle directly. Native launches run in a child process so a runtime abort is a 
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -92,7 +93,9 @@ def _torch_oracle_case(name, K, seed):
     status = torch.zeros(1, dtype=torch.int32, device="cuda")
     q.quantize_rows_batch(rows, out, idx, K, _codebook(name), status)
     tiles = rows[0].view(2, 4, 2, 2, 2, 8).permute(3, 5, 1, 4, 0, 2).reshape(2, 256)
-    values, indices = _torch_oracle(tiles, K, name, fp16_acc=_uses_native_fp16_cost_acc())
+    # A forced-FP32 build (-DEXL3_VITERBI_FP16_COST=0) declares itself through this variable.
+    fp16_acc = _uses_native_fp16_cost_acc() and os.environ.get("EXL3_TEST_COST_MODE") != "fp32"
+    values, indices = _torch_oracle(tiles, K, name, fp16_acc=fp16_acc)
     got = out[0].view(2, 4, 2, 2, 2, 8).permute(3, 5, 1, 4, 0, 2).reshape(2, 256).cpu()
     return dict(codebook=name, K=K, oracle_values=bool(torch.equal(got, values)),
                 oracle_indices=bool(torch.equal(idx[0].cpu(), indices)))
