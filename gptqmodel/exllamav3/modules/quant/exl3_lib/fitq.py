@@ -851,10 +851,13 @@ def _ldlq_syav_many(weights: list, Ls: list, code: SyavCode, keep: int, pb=None,
     [k, n] geometry and device; L may be None (no feedback). Returns [(weight_q, trellis int16 [k/16, n/16, 16K],
     srow)]."""
     count = len(weights)
+    why = "lockstep SyAv LDLQ needs matrices of one geometry and device, each with its L (or None)"
+    if count == 0 or len(Ls) != count:
+        raise ValueError(why)
     k, n = weights[0].shape
     device = weights[0].device
-    if count == 0 or len(Ls) != count or any(tuple(w.shape) != (k, n) or w.device != device for w in weights):
-        raise ValueError("lockstep SyAv LDLQ needs matrices of one geometry and device, each with its L (or None)")
+    if any(tuple(w.shape) != (k, n) or w.device != device for w in weights):
+        raise ValueError(why)
     tn = n // 16
     buf_k = 128 if k % 128 == 0 else 16
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]

@@ -290,6 +290,9 @@ def test_lockstep_ldlq_equals_one_matrix_at_a_time():
     for w, L, (q, trellis, srow) in zip(Ws, Ls, many):
         q1, t1, s1 = F._ldlq_split_impl(w.clone(), L, code, 16, direct_trellis=True)
         assert torch.equal(q, q1) and torch.equal(trellis, t1) and torch.equal(srow, s1)
+    for bad_weights, bad_Ls in (([], []), (Ws, Ls[:1]), ([Ws[0], Ws[1][:64]], Ls)):
+        with pytest.raises(ValueError, match="lockstep SyAv LDLQ"):
+            F._ldlq_syav_many(bad_weights, bad_Ls, code, 16)
 
 
 def test_registry_widths_and_validation():
