@@ -95,6 +95,7 @@ def _source_files() -> list[str]:
         "quant/exl3_kernel_map.cu",
         "quant/fitq_beam.cu",
         "quant/fitq_pmsplit.cu",
+        "quant/fitq_plain8.cu",
         "quant/fitq_syav.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
@@ -175,6 +176,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_encode_tiles",
         "fitq_encode_ldlq_block",
         "fitq_syav_encode_tiles",
+        "fitq_plain8_block",
         "bc_linear_exl3_run",
     ),
     sources=_source_files,
@@ -425,6 +427,24 @@ class _ExllamaV3TorchOpsFacade:
             X, int(kS), int(K), int(C0), int(C1), fv, float(centre), float(unit),
         )
         return states, status
+
+    def fitq_plain8_block(
+        self,
+        W: torch.Tensor,
+        s: torch.Tensor,
+        U: torch.Tensor | None,
+        u8: torch.Tensor,
+        Q: torch.Tensor,
+        E: torch.Tensor | None,
+        i1: int,
+        i2: int,
+    ) -> None:
+        """One lazy block of FITQ plain8's column loop for every row (see quant/fitq_plain8.cuh)."""
+        has_u = U is not None
+        empty = W.new_empty((0,))
+        _runtime_op("fitq_plain8_block")(
+            W, s, U if has_u else empty, u8, Q, E if has_u else empty, int(i1), int(i2), has_u,
+        )
 
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)

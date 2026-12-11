@@ -1065,7 +1065,8 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
 
 
 @torch.no_grad()
-def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H_refit: torch.Tensor | None = None):
+def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H_refit: torch.Tensor | None = None,
+                *, reference: bool = False):
     """FITQ plain8, op for op (quantizers.Plain8Quantizer driven by rounding._ldlq_steps with 1-feature
     blocks): symmetric absmax / 127 row scale, u = clamp(round(w / s) + 128, 1, 255), GPTQ feedback through the
     upper Cholesky factor of H^-1 (fp64 reverse Cholesky), then the closed-form Hessian-weighted row-scale
@@ -1073,7 +1074,10 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 
     weight [k, n] rotated (our [in, out] orientation); H [k, k] the already damped Hessian, or None (plain
     rounding, no refit); H_refit the Hessian of the refit (default H). Returns (weight_q [k, n],
-    u uint8 [k, n], srow fp32 [n])."""
+    u uint8 [k, n], srow fp32 [n]).
+
+    On CUDA each lazy block's column loop is one ``fitq_plain8_block`` launch, bit-identical to the
+    per-column loop that ``reference=True`` (and any CPU matrix) runs."""
     if not bool(torch.isfinite(weight).all()):
         raise ValueError("FITQ plain8: non-finite weights")
     W = weight.T.contiguous().clone()          # FITQ orientation [out, in]
@@ -1092,8 +1096,15 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
             raise RuntimeError("FITQ plain8: non-finite Hessian inverse factor")
     u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device=W.device)
     Qm = torch.empty_like(W)
+    fused = W.is_cuda and not reference and lazy <= 128
     for i1 in range(0, n_in, lazy):
         i2 = min(i1 + lazy, n_in)
+        if fused:
+            E1 = None if U is None else torch.empty((n_out, i2 - i1), dtype=W.dtype, device=W.device)
+            _ext().fitq_plain8_block(W, s, U, u8, Qm, E1, i1, i2)
+            if U is not None:
+                W[:, i2:] -= E1 @ U[i1:i2, i2:]
+            continue
         W1 = W[:, i1:i2].clone()
         E1 = torch.empty_like(W1)
         U1 = None if U is None else U[i1:i2, i1:i2]
