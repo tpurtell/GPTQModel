@@ -297,6 +297,30 @@ class _ExllamaV3TorchOpsFacade:
             bool(mul1),
         )
 
+    def quantize_tiles_batch(
+        self,
+        input_rows: torch.Tensor,
+        output_rows: torch.Tensor,
+        output_indices: torch.Tensor,
+        temp_costs: torch.Tensor,
+        temp_edges: torch.Tensor,
+        status: torch.Tensor,
+        K: int,
+        mcg: bool,
+        mul1: bool,
+    ) -> None:
+        _runtime_op("quantize_tiles_batch")(
+            input_rows,
+            output_rows,
+            output_indices,
+            temp_costs,
+            temp_edges,
+            status,
+            int(K),
+            bool(mcg),
+            bool(mul1),
+        )
+
     def pack_trellis(self, packed: torch.Tensor, unpacked: torch.Tensor, K: int) -> None:
         _runtime_op("pack_trellis")(packed, unpacked, int(K))
 
