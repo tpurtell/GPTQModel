@@ -775,28 +775,31 @@ def ldlq_many(weights: list, Ls: list, quant_args: dict):
     rows = torch.empty((count, 16, size_n), dtype = torch.float, device = device)
     status = torch.zeros((count,), dtype = torch.int32, device = device)
 
+    # Per-matrix views, made once (the step loop issues count x steps small ops; Python overhead is its cost).
+    W, P, Qm, R = list(weights), list(prod.unbind(0)), list(quant.unbind(0)), list(rows.unbind(0))
     for j in range(size_k, 0, -buf_size_k):
         i = j - buf_size_k
+        span = [(W[m][i:j], Qm[m][i:j], P[m][i:j], Ls[m][i:j], R[m]) for m in range(count)]
         for bj in range(buf_size_k, 0, -16):
             bi = bj - 16
-            for m in range(count):
-                b_weight = weights[m][i:j]
-                compensation_term = prod[m][i:j][bi:bj]
+            for b_weight, b_weight_q, b_prod_cache, b_L, b_rows in span:
+                compensation_term = b_prod_cache[bi:bj]
                 if bj < buf_size_k:
                     # Error so far for the current span, through this matrix's slice of its LDL factor
-                    bb_err = b_weight[bj:] - quant[m][i:j][bj:]
-                    bb_L = Ls[m][i:j][bj:, i + bi:i + bj]
+                    bb_err = b_weight[bj:] - b_weight_q[bj:]
+                    bb_L = b_L[bj:, i + bi:i + bj]
                     compensation_term.addmm_(bb_L.T, bb_err, alpha = 1.0, beta = 1.0)
-                torch.add(b_weight[bi:bj], compensation_term, out = rows[m])
+                torch.add(b_weight[bi:bj], compensation_term, out = b_rows)
             quantize_rows_batch(rows, quant[:, i + bi:i + bj], encoded[:, (i + bi) // 16], K, codebook, status)
 
         # Cache error term for remaining earlier spans 0:i, as ``ldlq`` does.
         if i > 0:
-            for m in range(count):
-                b_err = weights[m][i:j] - quant[m][i:j]
-                prod[m][:i].addmm_(Ls[m][i:j][:, :i].T, b_err, alpha = 1.0, beta = 1.0)
+            for m, (b_weight, b_weight_q, _, b_L, _) in enumerate(span):
+                b_err = b_weight - b_weight_q
+                P[m][:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
+        del span
 
-    del prod, rows
+    del prod, rows, W, P, Qm, R
     ok = torch.isfinite(quant).view(count, -1).all(dim = 1) & ((status & EXL3_TILE_STATUS_TERMINAL) == 0)
     return list(quant.unbind(0)), list(encoded.unbind(0)), ok
 
