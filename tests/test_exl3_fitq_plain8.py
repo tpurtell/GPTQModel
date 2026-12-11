@@ -66,7 +66,7 @@ def test_quantize_fitq_k8_package_is_unchanged(monkeypatch):
     loop, loop_metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, device="cuda:0")
     assert fused.keys() == loop.keys()
     for key in fused:
-        assert torch.equal(fused[key].view(torch.uint8), loop[key].view(torch.uint8)), key
+        assert torch.equal(fused[key].reshape(-1).view(torch.uint8), loop[key].reshape(-1).view(torch.uint8)), key
     assert fused_metrics == loop_metrics
 
 
@@ -84,7 +84,7 @@ def test_fused_plain8_reads_a_column_major_factor():
         u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device="cuda")
         Q, E = torch.empty_like(W), torch.empty((n_out, 128), device="cuda")
         ext.fitq_plain8_block(W, s, factor, u8, Q, E, 0, 128)
-        outs.append((u8, Q, E))
+        outs.append((u8[:, :128], Q[:, :128], E))             # the block's columns; the rest are unwritten
     _same(outs[0], outs[1])
     assert loop[1].shape == (n_in, n_out)
 
