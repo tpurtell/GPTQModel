@@ -70,6 +70,25 @@ def test_quantize_fitq_k8_package_is_unchanged(monkeypatch):
     assert fused_metrics == loop_metrics
 
 
+def test_fused_plain8_reads_a_column_major_factor():
+    weight, H = _case(9, 256, 256)
+    loop = F.ldlq_plain8(weight.clone(), H, reference=True)
+    # The reverse-Cholesky solve hands back a column-major factor; the kernel reads U through its strides.
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+    n_out, n_in = weight.shape[1], weight.shape[0]
+    W = weight.T.contiguous().clone()
+    s = F._row_scale(W.abs().amax(1, keepdim=True) / 127.0)
+    U = torch.randn(n_in, n_in, device="cuda").triu_() + 4 * torch.eye(n_in, device="cuda")
+    outs = []
+    for factor in (U.contiguous(), U.T.contiguous().T):
+        u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device="cuda")
+        Q, E = torch.empty_like(W), torch.empty((n_out, 128), device="cuda")
+        ext.fitq_plain8_block(W, s, factor, u8, Q, E, 0, 128)
+        outs.append((u8, Q, E))
+    _same(outs[0], outs[1])
+    assert loop[1].shape == (n_in, n_out)
+
+
 def test_fused_plain8_refuses_bad_geometry():
     from gptqmodel.exllamav3.ext import exllamav3_ext as ext
     W = torch.zeros(4, 256, device="cuda")
