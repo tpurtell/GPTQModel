@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""FITQ t4 / t6 / plain8 in the MC tensor layout: marker ``fitq`` (value K)
+"""FITQ t2 / t3 / t4 / t6 / plain8 in the MC tensor layout: marker ``fitq`` (value K)
 and one fp16 row scale per output feature in ``fitq_srow``.
 
 The code math, the split-trellis encoder, plain8 and the reference decode are
@@ -40,7 +40,7 @@ class FitqCodebook(Codebook):
         bits: int,
         workspace: TileWorkspace,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("FITQ encodes 64-step split-trellis streams inside its own quantize()")
+        raise NotImplementedError("FITQ encodes 64-step trellis streams inside its own quantize()")
 
     def reconstruct(
         self,

@@ -13,6 +13,7 @@
 #include "quant/hadamard.cuh"
 #include "quant/fitq_pmsplit.cuh"
 #include "quant/fitq_beam.cuh"
+#include "quant/fitq_syav.cuh"
 
 #include "libtorch/linear.h"
 
@@ -156,6 +157,20 @@ void fitq_encode_ldlq_block_wrapper(
         f_bits, sc, delta, K, fv, centre, unit);
 }
 
+std::vector<torch::Tensor> fitq_syav_encode_tiles_wrapper(
+    torch::Tensor X,
+    int64_t kS,
+    int64_t K,
+    int64_t C0,
+    int64_t C1,
+    torch::Tensor fv,
+    double centre,
+    double unit
+)
+{
+    return fitq_syav_encode_tiles(X, kS, K, C0, C1, fv, centre, unit);
+}
+
 }  // namespace
 
 TORCH_LIBRARY(gptqmodel_exllamav3, m)
@@ -172,6 +187,7 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("fitq_encode_pass(Tensor X, Tensor cstart, Tensor cend, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, int par0, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
     m.def("fitq_encode_tiles(Tensor X, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> Tensor[]");
     m.def("fitq_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) words_out, Tensor(d!) trellis_u32_out, Tensor(e!) status_acc, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
+    m.def("fitq_syav_encode_tiles(Tensor X, int kS, int K, int C0, int C1, Tensor fv, float centre, float unit) -> Tensor[]");
     m.def("bc_linear_exl3_run(Tensor trellis, Tensor suh, Tensor svh, int K, Tensor? bias, bool mcg, bool mul1, Tensor(a!) xh, Tensor x, Tensor(b!) y) -> ()");
 }
 
@@ -193,5 +209,6 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
     m.impl("fitq_encode_pass", &fitq_encode_pass_wrapper);
     m.impl("fitq_encode_tiles", &fitq_encode_tiles_wrapper);
     m.impl("fitq_encode_ldlq_block", &fitq_encode_ldlq_block_wrapper);
+    m.impl("fitq_syav_encode_tiles", &fitq_syav_encode_tiles_wrapper);
     m.impl("bc_linear_exl3_run", &bc_linear_exl3_run_wrapper);
 }

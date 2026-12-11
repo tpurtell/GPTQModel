@@ -256,7 +256,7 @@ def _packed(bits, seed=3):
     return {k.split(".", 1)[1]: v for k, v in packed.items()}
 
 
-@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("bits", [3, 4, 6, 8])
 def test_torch_linear_decodes_fitq(bits):
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
@@ -271,7 +271,7 @@ def test_torch_linear_decodes_fitq(bits):
     assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
 
 
-@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
 def test_fitq_storage_entry_meta_shell(bits):
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
@@ -451,8 +451,8 @@ def test_fitq_is_a_registry_codebook():
     fitq = cb.get_codebook("fitq")
     assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq"}) is fitq
     assert (fitq.marker_suffix, fitq.extra_suffixes) == ("fitq", ("fitq_srow",))
-    assert [bits for bits in range(10) if fitq.supports(bits)] == [4, 6, 8] and not fitq.supports(True)
-    assert [fitq.code(bits) for bits in (4, 6, 8)] == [F.CODEBOOK_NAMES[bits] for bits in (4, 6, 8)]
+    assert [bits for bits in range(10) if fitq.supports(bits)] == [2, 3, 4, 6, 8] and not fitq.supports(True)
+    assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_t2", "fitq_t3", "fitq_t4", "fitq_t6", "fitq_plain8"]
     assert EXL3Config(bits=6, codebook="fitq").codebook == "fitq"
     for bits in (4, 6, 8):
         marker = fitq.marker_tensors(bits)["fitq"]
