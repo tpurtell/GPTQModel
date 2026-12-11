@@ -43,6 +43,22 @@ void quantize_tiles_wrapper(
     quantize_tiles(input_tiles, output_tiles, output_indices, temp_costs, temp_edges, static_cast<int>(K), mcg, mul1);
 }
 
+void quantize_tiles_batch_wrapper(
+    torch::Tensor input_rows,
+    torch::Tensor& output_rows,
+    torch::Tensor& output_indices,
+    torch::Tensor& temp_costs,
+    torch::Tensor& temp_edges,
+    torch::Tensor& status,
+    int64_t K,
+    bool mcg,
+    bool mul1
+)
+{
+    quantize_tiles_batch(input_rows, output_rows, output_indices, temp_costs, temp_edges, status,
+                         static_cast<int>(K), mcg, mul1);
+}
+
 void pack_trellis_wrapper(torch::Tensor& packed, torch::Tensor unpacked, int64_t K)
 {
     pack_trellis(packed, unpacked, static_cast<int>(K));
@@ -163,6 +179,7 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("had_paley(Tensor(a!) h) -> ()");
     m.def("had_paley2(Tensor(a!) h) -> ()");
     m.def("quantize_tiles(Tensor input_tiles, Tensor(a!) output_tiles, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, int K, bool mcg, bool mul1) -> ()");
+    m.def("quantize_tiles_batch(Tensor input_rows, Tensor(a!) output_rows, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, Tensor(e!) status, int K, bool mcg, bool mul1) -> ()");
     m.def("pack_trellis(Tensor(a!) packed, Tensor unpacked, int K) -> ()");
     m.def("unpack_trellis(Tensor(a!) unpacked, Tensor packed, int K) -> ()");
     m.def("pack_signs(Tensor(a!) packed, Tensor unpacked) -> ()");
@@ -184,6 +201,7 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CPU, m)
 TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
 {
     m.impl("quantize_tiles", &quantize_tiles_wrapper);
+    m.impl("quantize_tiles_batch", &quantize_tiles_batch_wrapper);
     m.impl("pack_trellis", &pack_trellis_wrapper);
     m.impl("unpack_trellis", &unpack_trellis_wrapper);
     m.impl("pack_signs", &pack_signs_wrapper);

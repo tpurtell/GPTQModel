@@ -163,6 +163,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "had_paley",
         "had_paley2",
         "quantize_tiles",
+        "quantize_tiles_batch",
         "pack_trellis",
         "unpack_trellis",
         "pack_signs",

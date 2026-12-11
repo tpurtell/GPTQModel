@@ -14,6 +14,19 @@ void quantize_tiles
     bool mul1
 );
 
+void quantize_tiles_batch
+(
+    at::Tensor input_rows,
+    at::Tensor output_rows,
+    at::Tensor output_indices,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    at::Tensor status,
+    int K,
+    bool mcg,
+    bool mul1
+);
+
 void decode
 (
     at::Tensor input_indices,
