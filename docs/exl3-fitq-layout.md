@@ -207,36 +207,44 @@ not part of this format.
 
 ### SyAv CUDA beam dispatch
 
-The default beams need different amounts of shared memory. A t2 warp reuses all 256 symbol products across
-parents. A t3 block keeps only the 128 parents it needs, leaving room for more independent tiles per SM.
+The default beams need different amounts of shared memory and expansion strategies. For `t2` at `keep = 2048`
+(`dispatch_t2_fast` -> `syav_t2_fast_kern<4096, 512, 2>`), a 512-thread block overlays SMEM (`LayT2Fast`, 49,792 B <= 50,176 B)
+so two blocks stay resident per SM on 99 KB SMEM devices, prefilters candidates with sound unsigned `__dp4a` bounds
+before exact FP32 scoring (`flush_err4m_t2_fast`) with inline mate-ring deduplication, uses a 32-bin 1-warp threshold
+predictor (`t2_warp_conv32_finalize`) overlapped with setup, and selects top-K survivors via a 512-bin parallel histogram
+(`select_beam_t2_fast`). A `t3` block at `keep = 128` keeps only the 128 parents it needs, leaving room for more
+independent tiles per SM.
 
-| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `fd7a373bf` | Current `dispatch_ks` |
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4702–4779`) |
 | --- | --- |
-| t2, lines 3004–3010, 4096 hit slots | Use 5120 slots at keep 2048 when two blocks would exceed the SM budget and the larger block fits. |
-| t3, lines 2949–2956, space for 512 parents | Use 128 parents and 512 hit slots at keep 128 when there are more tiles than SMs. |
+| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4768–4770`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<4096, 512, 2>` -> `syav_t2_fast_kern` (49,792 B SMEM, 2 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
+| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4708–4709`). |
 
 ```mermaid
 flowchart TD
-    A[fitq_syav_encode_tiles] --> B{dispatch_ks}
-    B -->|t2 keep 2048 and only one block fits| C[5120 hit slots]
-    B -->|t3 keep 128 and batch above SM count| D[128 parent slots]
-    B -->|other configurations| E[General launch sizes]
-    C --> F[syav_fused_kern]
-    D --> F
-    E --> F
-    F --> G{encode_one_tile}
-    G -->|success| H[Return states]
-    G -->|large finite input or search failed| I[syav_retry_kern]
-    I -->|success| H
-    G -->|nonfinite input| J[Nonzero tile status]
-    I -->|failure| J
-    J --> K[_encode_syav raises RuntimeError]
+    A["fitq_syav_encode_tiles"] --> B{"dispatch_ks"}
+    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (512 thr, 4096 hits, 2 blk/SM)"]
+    B -->|"t3 keep=128 and B > SM count"| D["128 parent slots (syav_fused_kern)"]
+    B -->|"other configurations or fallback"| E["General launch sizes (syav_fused_kern)"]
+    C --> F{"Per-tile finite, X_LIMIT, and search checks"}
+    D --> G{"encode_one_tile"}
+    E --> G
+    F -->|"success"| H["Return states"]
+    G -->|"success"| H
+    F -->|"|x| > X_LIMIT or search unsettled"| I["syav_retry_kern (exact 256-bin radix)"]
+    G -->|"|x| > X_LIMIT or search unsettled"| I
+    I -->|"success"| H
+    F -->|"nonfinite input"| J["Nonzero tile status (-999999)"]
+    G -->|"nonfinite input"| J
+    I -->|"failure"| J
+    J --> K["_encode_syav raises RuntimeError"]
     classDef failure fill:#fee,stroke:#900,color:#500
     class J,K failure
 ```
 
-Both paths use the same FP32 error chain, successor tie breaks and exact top-K selection. Parent groups with
-duplicate checks still use the general expansion loop. The tile layout and row scales stay unchanged.
+Every path uses the identical FP32 FMA error chain (`err4m`/`err3m`), successor tie-break order (`cost`, parent `M`,
+parent `g`), and exact top-K cutoff; any tile exceeding `X_LIMIT` or failing to settle falls back on-stream to
+`syav_retry_kern`. The tile layout and row scales stay unchanged.
 
 ## 6. Size
 

@@ -330,6 +330,53 @@ def test_cuda_default_beam_expert_batch_matches_golden(name):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
+    """Stress the specialized t2 keep=2048 kernel on ties, large-M, dp4a-off, retry (>X_LIMIT), odd B, n<64, and NaN."""
+    code = F.SYAV_CODES["t2"]
+    keep = 2048
+    g = torch.Generator().manual_seed(20261212)
+    q = torch.randperm(256, generator=g).reshape(64, 4)
+    mid = ((q.double() + 0.5 - code.centre) * code.unit).float()
+    stress = torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.zeros(64, 4),
+        torch.full((64, 4), -0.0),
+        torch.full((64, 4), -2.5),
+        torch.full((64, 4), 19.5),
+        mid,
+        torch.nextafter(mid, mid + 1.0),
+        torch.nextafter(mid, mid - 1.0),
+        ((q.double() - code.centre) * code.unit).float(),
+        torch.randn(64, 4, generator=g) * 1e-6,
+        torch.randn(64, 4, generator=g) * 1e4,
+        torch.randn(64, 4, generator=g) * 1e16,
+        torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25,
+    ]).cuda()
+    ref = F.encode_tiles(stress, code, keep, reference=True)
+    for b in (1, 7, stress.shape[0]):
+        fast = F.encode_tiles(stress[:b], code, keep)
+        assert torch.equal(fast, ref[:b])
+        assert F.check_tailbiting(fast, code)
+    # Persistent grid path (B > 96 on 48-SM 2-blk/SM GPUs) with mixed normal + retry (>X_LIMIT) tiles.
+    rep = 9
+    fast_big = F.encode_tiles(stress.repeat(rep, 1, 1), code, keep)
+    assert torch.equal(fast_big, ref.repeat(rep, 1))
+    # Direct extension checks: non-finite tile status == -999999 and short rings (n = 8, 32).
+    bad = stress[:4].clone()
+    bad[2, 5, 1] = float("nan")
+    bad[3, 1, 0] = float("inf")
+    _, st = F._ext().fitq_syav_encode_tiles(bad.contiguous(), code.kS, keep, F.SYAV_K[0], F.SYAV_K[1],
+                                             F._SYAV_FV_CPU, code.centre, code.unit)
+    assert st.cpu().tolist() == [0, 0, -999999, -999999]
+    for n_short in (8, 32):
+        xs = stress[:3, :n_short, :].contiguous()
+        st_fast, status = F._ext().fitq_syav_encode_tiles(xs, code.kS, keep, F.SYAV_K[0], F.SYAV_K[1],
+                                                          F._SYAV_FV_CPU, code.centre, code.unit)
+        assert int((status != 0).sum()) == 0
+        assert torch.equal(st_fast, F._syav_encode_torch(xs, code, keep))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
     code = F.SYAV_CODES[name]
