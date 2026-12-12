@@ -207,40 +207,50 @@ not part of this format.
 
 ### SyAv CUDA beam dispatch
 
-The default beams need different amounts of shared memory. A t2 warp reuses all 256 symbol products across
-parents. A t3 block keeps only the 128 parents it needs, leaving room for more independent tiles per SM.
+The states-only t2 encoder uses a 320-thread block when the beam keeps 2048 parents and the
+device supports the shared-memory layout. It screens candidates with `__dp4a`, scores survivors
+in FP32, and partitions them for duplicate removal. Partitions above 640 entries use the large-step
+path. Overflow above 2048 entries switches to the cyclic mate ring.
 
-| `dispatch_ks` in `fitq_syav.cu` at `fd7a373bf` | Current `dispatch_ks` |
-| --- | --- |
-| [t2, `K > 1024`](https://github.com/tpurtell/GPTQModel/blob/fd7a373bf9cf0daeacc8343240e43b985ee04a90/gptqmodel_ext/exllamav3/quant/fitq_syav.cu#L3004-L3010) uses 4096 hit slots. | Use 5120 slots when `K == 2048`, `!two_blk_fits` and `smem_5120 <= di.max_smem`. |
-| [t3, `K <= 512`](https://github.com/tpurtell/GPTQModel/blob/fd7a373bf9cf0daeacc8343240e43b985ee04a90/gptqmodel_ext/exllamav3/quant/fitq_syav.cu#L2949-L2956) reserves 512 parent slots. | Use 128 parent slots when `K == 128 && B > di.sm_count`. Keep 2048 hit slots in both cases. |
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` | Before at `1438ee64b` | Current dispatch |
+| --- | --- | --- |
+| t2, keep 2048 | Lines 3086–3094 select the general kernel with 5120 or 4096 hits. | `dispatch_t2_fast<1664, 4480, 320, 8, 3>` for states-only outputs when `LayT2Fast` fits. Other calls retain the general kernel. |
+| t3, keep 128 | Lines 3022–3029 use 128 parent slots when the batch exceeds the SM count and retain 2048 hit slots. | Unchanged, including `t3_e01_cap` in both expansion loops. |
 
 ```mermaid
 flowchart TD
-    A[fitq_syav_encode_tiles] --> B{dispatch_ks}
-    B -->|t2 keep 2048 and only one block fits with 5120 slots available| C[5120 hit slots]
-    B -->|t3 keep 128 and batch above SM count| D[128 parent slots]
-    B -->|other configurations| E[General launch sizes]
-    C --> F[syav_fused_kern]
-    D --> F
-    E --> F
-    F --> G{encode_one_tile}
-    G -->|success| H[Return states]
-    G -->|large finite input or search failed| I[syav_retry_kern]
-    I -->|success| H
-    G -->|nonfinite input| J[Nonzero tile status]
-    I -->|failure| J
-    J --> K[_encode_syav raises RuntimeError]
+    A["fitq_syav_encode_tiles"] --> B{"dispatch_ks"}
+    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (320 thr, 3 blk/SM)"]
+    B -->|"t3 keep=128 and B > SM count"| D["128 parent slots (syav_fused_kern)"]
+    B -->|"other configurations or fallback"| E["General launch sizes (syav_fused_kern)"]
+    C --> P["prepare_t2_fast (zero-ring, 8-warp 16-tap conv32)"]
+    P --> EV["eval_hits_t2_fast (unrolled 64-sym dp4a + flush_err4m_2x_t2_fast)"]
+    EV -->|"normal (p_ovf=0, p_large=0)"| DD["dedup_smem_t2_fast (16-part O(1) p_pref, HT_N=1664)"]
+    EV -->|"partition > 640 (p_large=1)"| DL["dedup_large_step_t2_fast"]
+    EV -->|"partition > 2048 (p_ovf=1)"| DR["eval_and_dedup_ring_t2_fast (cold mate-ring overlay)"]
+    DD --> SB["select_beam_t2_fast (512-bin hist + bitonic cutoff)"]
+    DL --> SB
+    DR --> SB
+    SB --> F{"Per-tile finite, X_LIMIT, and search checks"}
+    D --> G{"encode_one_tile"}
+    E --> G
+    F -->|"success"| H["Return states"]
+    G -->|"success"| H
+    F -->|"|x| > X_LIMIT or search unsettled"| I["syav_retry_kern (exact 256-bin radix)"]
+    G -->|"|x| > X_LIMIT or search unsettled"| I
+    I -->|"success"| H
+    F -->|"nonfinite input"| J["Nonzero tile status (-999999)"]
+    G -->|"nonfinite input"| J
+    I -->|"failure"| J
+    J --> K["_encode_syav raises RuntimeError"]
     classDef failure fill:#fee,stroke:#900,color:#500
     class J,K failure
 ```
 
-Both specializations preserve the general path’s FP32 hit predicate at a given threshold `T`, successor
-tie breaks and top-K selection. The t2 chunk lower bound skips only symbols that cannot beat `T`.
-For t3, both loops also check `e01 <= t3_e01_cap(...)`. Directed rounding can reject a candidate even
-when its final FP32 cost is just below `T`. Keeping the same hit capacity preserves the sequence of
-thresholds across retries, including when `beam_steps` switches to duplicate checks with `mate`.
-Those checks still use the general expansion loop. The tile layout and row scales stay unchanged.
+Both t3 loops check `e01 <= t3_e01_cap(...)`. Directed rounding can reject a candidate even
+when its final FP32 cost is just below `T`. Keeping the same hit capacity preserves the sequence
+of thresholds across retries, including when `beam_steps` switches to duplicate checks with `mate`.
+The tile layout and row scales stay unchanged.
 
 ## 6. Size
 

@@ -378,6 +378,90 @@ def test_cuda_default_beam_t3_dispatch_boundary():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
+    """Stress the specialized t2 keep=2048 kernel on ties, large-M, dp4a-off, retry (>X_LIMIT), odd B, n<64, and NaN."""
+    code = F.SYAV_CODES["t2"]
+    keep = 2048
+    g = torch.Generator().manual_seed(20261212)
+    q = torch.randperm(256, generator=g).reshape(64, 4)
+    mid = ((q.double() + 0.5 - code.centre) * code.unit).float()
+    stress = torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.zeros(64, 4),
+        torch.full((64, 4), -0.0),
+        torch.full((64, 4), -2.5),
+        torch.full((64, 4), 19.5),
+        mid,
+        torch.nextafter(mid, mid + 1.0),
+        torch.nextafter(mid, mid - 1.0),
+        ((q.double() - code.centre) * code.unit).float(),
+        torch.randn(64, 4, generator=g) * 1e-6,
+        torch.randn(64, 4, generator=g) * 1e4,
+        torch.randn(64, 4, generator=g) * 1e16,
+        torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25,
+    ]).cuda()
+    ref = F.encode_tiles(stress, code, keep, reference=True)
+    for b in (1, 7, stress.shape[0]):
+        fast = F.encode_tiles(stress[:b], code, keep)
+        assert torch.equal(fast, ref[:b])
+        assert F.check_tailbiting(fast, code)
+    # Persistent grid path (B > 144 on 48-SM 3-blk/SM GPUs) with mixed normal + retry (>X_LIMIT) tiles.
+    rep = 14
+    fast_big = F.encode_tiles(stress.repeat(rep, 1, 1), code, keep)
+    assert torch.equal(fast_big, ref.repeat(rep, 1))
+    # Non-2048 t2 keeps stay on the general path and match the Torch reference.
+    for other_keep in (1025, 1536, 2047):
+        xs_k = stress[:3].contiguous()
+        assert torch.equal(F.encode_tiles(xs_k, code, other_keep), F.encode_tiles(xs_k, code, other_keep, reference=True))
+    # Direct extension checks: non-finite tile status == -999999 and short rings (n = 8, 32).
+    bad = stress[:4].clone()
+    bad[2, 5, 1] = float("nan")
+    bad[3, 1, 0] = float("inf")
+    _, st = F._ext().fitq_syav_encode_tiles(bad.contiguous(), code.kS, keep, F.SYAV_K[0], F.SYAV_K[1],
+                                             F._SYAV_FV_CPU, code.centre, code.unit)
+    assert st.cpu().tolist() == [0, 0, -999999, -999999]
+    for n_short in (8, 32):
+        xs = stress[:3, :n_short, :].contiguous()
+        st_fast, status = F._ext().fitq_syav_encode_tiles(xs, code.kS, keep, F.SYAV_K[0], F.SYAV_K[1],
+                                                          F._SYAV_FV_CPU, code.centre, code.unit)
+        assert int((status != 0).sum()) == 0
+        assert torch.equal(st_fast, F._syav_encode_torch(xs, code, keep))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_t2_keep2048_supernova_dedup_ties_and_clustering():
+    """Exercise Zero-Ring Supernova SMEM dedup on heavy exact-cost tie tiles and repeated-step mate clustering."""
+    code = F.SYAV_CODES["t2"]
+    keep = 2048
+    g = torch.Generator().manual_seed(20261213)
+    c_val = float(code.centre)
+    u_val = float(code.unit)
+    # Exact lattice midpoints & 2-level / repeated-step tiles trigger frequent exact FP32 ties and mate clustering.
+    row_rep = torch.randn(1, 4, generator=g).expand(64, 4).contiguous()
+    alt_rows = torch.randn(2, 4, generator=g).repeat(32, 1).contiguous()
+    half_step = torch.full((64, 4), (126.5 - c_val) * u_val, dtype=torch.float32)
+    sym_grid = (torch.randint(-1, 2, (64, 4), generator=g).float() * u_val).contiguous()
+    zero_tail = torch.randn(64, 4, generator=g)
+    zero_tail[32:] = 0.0
+    tiles = torch.stack([row_rep, alt_rows, half_step, sym_grid, zero_tail]).cuda()
+    ref = F.encode_tiles(tiles, code, keep, reference=True)
+    fast = F.encode_tiles(tiles, code, keep)
+    assert torch.equal(fast, ref)
+    assert F.check_tailbiting(fast, code)
+    # Also verify under persistent multi-wave launch (> 144 blocks on 48-SM 3-blk/SM GPUs) with mixed tie + high-rho Gaussian tiles.
+    extra = torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.randn(64, 4, generator=g) * 1.5,
+        torch.randn(64, 4, generator=g) * 2.5,
+    ]).cuda()
+    base8 = torch.cat([tiles, extra], dim=0)
+    base8_ref = torch.cat([ref, F.encode_tiles(extra, code, keep, reference=True)], dim=0)
+    mix_fast = F.encode_tiles(base8.repeat(20, 1, 1), code, keep)
+    assert torch.equal(mix_fast, base8_ref.repeat(20, 1))
+    assert F.check_tailbiting(mix_fast, code)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
     code = F.SYAV_CODES[name]
