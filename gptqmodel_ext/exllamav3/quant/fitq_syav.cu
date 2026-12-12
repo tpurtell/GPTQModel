@@ -3,8 +3,8 @@
 //
 // Vendored from FITQ (https://github.com/Morrowmake/fitq, commit e9345aa, fitq/convert/enc/syav_fused.cu,
 // sha256 44e1f1251968cbb6932688d47ddd3629401b35ac989af2bfb6779232265542c8), licensed under the Apache License,
-// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, none to the kernels or the launch
-// logic:
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, including launch and kernel changes:
+//   - specialize the common t2 and t3 beam widths without changing scoring, selection, or retry semantics;
 //   - <torch/extension.h> replaced by <torch/torch.h> (this extension registers torch.ops, not a pybind module);
 //   - the host entry point `encode_tiles` is renamed fitq_syav_encode_tiles and declared in fitq_syav.cuh, without
 //     its optional fused-decode and status-accumulator outputs; `clear_workspace` is renamed
@@ -249,8 +249,8 @@ struct Lay {
   static constexpr int N_PERM_BINS = N_CL << TIER_BITS;
   static constexpr int NW = NT / 32;
   static constexpr int BUF = BUF_V;
-  static constexpr int HB = (KM == 512) ? 9 : ((KM == 1024) ? 10 : 11);
-  static constexpr int HHB = (HS == 1024) ? 10 : ((HS == 2048) ? 11 : 12);
+  static constexpr int HB = (KM == 128) ? 7 : (KM == 512) ? 9 : ((KM == 1024) ? 10 : 11);
+  static constexpr int HHB = (HS == 512) ? 9 : (HS == 1024) ? 10 : ((HS == 2048) ? 11 : 12);
   static constexpr int RMAX = (BUF + NT - 1) / NT;
   static constexpr int RB = (KM + NT - 1) / NT;
   using sym_t = typename std::conditional<(KS == 8), uint8_t, uint16_t>::type;
@@ -902,14 +902,46 @@ __device__ __forceinline__ void eval_hits(
     return;
   }
 
+  // For t2 a warp can keep all 256 symbols' byte-0 errors and products
+  // in registers. Reuse them across parents, skipping every remaining
+  // chunk once its monotone lower bound reaches the exact threshold.
+  if constexpr (KS == 8 && KM == 2048 && NT == 1024) {
+    if (!mate && !cbits) {
+      float e0[8];
+      uint32_t sc[8];
+      #pragma unroll
+      for (int k = 0; k < 8; k++) {
+        e0[k] = F->e0s[k * 32 + lane];
+        sc[k] = F->ro[k * 32 + lane] * Cp;
+      }
+      for (int j = wid; j < Kcur; j += L::NW) {
+        const uint32_t hi = (L::bG()[j] << 8) * Cp;
+        const float M = L::bM()[j];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+          if (!(M + F->e0lb_chunk[k] < T)) break;
+          const uint32_t w = syav_word(sc[k] + hi, a.M1);
+          const float cost = M + err123m(w, e0[k], x1, x2, x3, a.K256, a.u256);
+          if (cost < T) {
+            const uint32_t s = F->ro[k * 32 + lane];
+            const int i = atomicAdd(&F->cnt, 1);
+            if (i < BUF) L::buf()[i] = ((unsigned long long)__float_as_uint(cost) << 32) | ((j << 8) | s);
+          }
+        }
+      }
+      __syncthreads();
+      return;
+    }
+  }
+
   float* const my_e = L::lst_e() + wid * CAP;
   typename L::sym_t* const my_s = L::lst_s() + wid * CAP;
   int nsup = 0;
 
   if constexpr (KS == 12) {
-    // t3 (N_CL=16, N_CH=128): stripe chunks across 8 parallel tasks per cl bin (16 for NT=1024).
-    constexpr int N_STRIPE = (NT >= 1024) ? 16 : 8;
-    constexpr int STRIPE_SH = (N_STRIPE == 16) ? 4 : 3;
+    // t3 (N_CL=16, N_CH=128): stripe chunks across 4, 8 or 16 parallel tasks per cl bin.
+    constexpr int N_STRIPE = KM == 128 ? 4 : (NT >= 1024) ? 16 : 8;
+    constexpr int STRIPE_SH = KM == 128 ? 2 : (N_STRIPE == 16) ? 4 : 3;
     constexpr int STRIPE_MASK = N_STRIPE - 1;
     constexpr int N_TASKS = 16 * N_STRIPE;
     while (true) {
@@ -1001,6 +1033,37 @@ __device__ __forceinline__ void eval_hits(
           }
           if (lst_n == 0) continue;
           __syncwarp(FULL);
+
+          // At t3 keep=128 each group typically has only a handful
+          // of parents. Pad the final group to a power of two so a
+          // warp can enumerate its Cartesian product by shift/mask.
+          if constexpr (KM == 128) {
+            if (!mate) {
+              for (int cur = 0; cur < nv; cur += 16) {
+                const int nr = min(nv - cur, 16);
+                const int bits = 32 - __clz(nr - 1);
+                const int stride = 32 >> bits;
+                const int src = cur + (lane & ((1 << bits) - 1));
+                const int off = lane >> bits;
+                const uint32_t hi = (__shfl_sync(FULL, g, src) << KS) * Cp;
+                const uint32_t jb = __shfl_sync(FULL, j, src);
+                const float Mb = __shfl_sync(FULL, M, src);
+                #pragma unroll 2
+                for (int si = 0; si < lst_n; si += stride) {
+                  const int i = min(si + off, lst_n - 1);
+                  const uint32_t s = my_s[i];
+                  const uint32_t w = syav_word(s * Cp + hi, a.M1);
+                  const float cost = Mb + err23m(w, my_e[i], x2, x3, a.K256, a.u256);
+                  if (src < nv && si + off < lst_n && cost < T) {
+                    const int idx = atomicAdd(&F->cnt, 1);
+                    if (idx < BUF) L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | ((jb << KS) | s);
+                  }
+                }
+              }
+              __syncwarp(FULL);
+              continue;
+            }
+          }
 
           int cur = 0;
           while (cur < nv) {
@@ -2946,7 +3009,9 @@ static void dispatch_ks(
     int64_t* states_p, float* dec_p, float* diff_p, const float* s_row_p,
     int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
   if constexpr (KS == 12) {
-    if (K <= 512) {
+    if (K == 128 && B > di.sm_count) {
+      dispatch_one<KS, 128, 512, 256, 64, 512, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else if (K <= 512) {
       if (B <= di.sm_count) {
         dispatch_one<KS, 512, 2048, 1024, 96, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else if (B <= 3 * di.sm_count) {
@@ -3003,7 +3068,11 @@ static void dispatch_ks(
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
-      if (B <= di.sm_count || !two_blk_fits) {
+      // A larger hit buffer avoids re-expansion with parent rings when
+      // the raw hit count briefly exceeds 2*K on one-block-per-SM devices.
+      if (K == 2048 && !two_blk_fits && Lay<KS, 2048, 5120, 1024, 64, 4096>::total <= di.max_smem) {
+        dispatch_one<KS, 2048, 5120, 1024, 64, 4096, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+      } else if (B <= di.sm_count || !two_blk_fits) {
         dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
         dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
