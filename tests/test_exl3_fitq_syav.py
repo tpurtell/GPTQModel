@@ -367,8 +367,12 @@ def test_t2p5_end_to_end_through_the_core_and_module_readers():
         assert entry["codebook"] == "fitq_t2p5" and entry["bits_per_weight"] == 2.5
         shell = cls(in_features=128, out_features=128, name="p", tensor_storage=entry)
         assert shell.tensor_storage_entry() == entry
+    # the Torch backend runs t2p5 (review 2235): its geometry check takes the 40-int16 FITQ tile
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    assert layer._stored_features() == (128, 128)
     assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
+    x = torch.randn(3, 128)
+    assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
     # int(2.5) would have been t2: a wrong marker or width is refused by every reader
     for bad in (dict(tensors, fitq=torch.tensor(2, dtype=torch.int32)),):
         with pytest.raises(ValueError):

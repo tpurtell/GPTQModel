@@ -256,7 +256,7 @@ def _packed(bits, seed=3):
     return {k.split(".", 1)[1]: v for k, v in packed.items()}
 
 
-@pytest.mark.parametrize("bits", [3, 4, 6, 8])
+@pytest.mark.parametrize("bits", [2, 2.5, 3, 4, 6, 8])
 def test_torch_linear_decodes_fitq(bits):
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
@@ -271,7 +271,7 @@ def test_torch_linear_decodes_fitq(bits):
     assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
 
 
-@pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
+@pytest.mark.parametrize("bits", [2, 2.5, 3, 4, 6, 8])
 def test_fitq_storage_entry_meta_shell(bits):
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
@@ -279,7 +279,7 @@ def test_fitq_storage_entry_meta_shell(bits):
     # Metadata-only shells have no storage values; use the documented layout,
     # not fabricated materialized quantized values.
     stored_tensors = {
-        "p.trellis": {"shape": [8, 8, 16 * bits], "torch_dtype": "int16"},
+        "p.trellis": {"shape": [8, 8, F.tile_width(bits)], "torch_dtype": "int16"},
         "p.suh": {"shape": [128], "torch_dtype": "float16"},
         "p.svh": {"shape": [128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
