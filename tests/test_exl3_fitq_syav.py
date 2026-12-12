@@ -357,10 +357,14 @@ def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
         fast = F.encode_tiles(stress[:b], code, keep)
         assert torch.equal(fast, ref[:b])
         assert F.check_tailbiting(fast, code)
-    # Persistent grid path (B > 96 on 48-SM 2-blk/SM GPUs) with mixed normal + retry (>X_LIMIT) tiles.
-    rep = 9
+    # Persistent grid path (B > 144 on 48-SM 3-blk/SM GPUs) with mixed normal + retry (>X_LIMIT) tiles.
+    rep = 14
     fast_big = F.encode_tiles(stress.repeat(rep, 1, 1), code, keep)
     assert torch.equal(fast_big, ref.repeat(rep, 1))
+    # Non-2048 t2 keeps stay on the general path and match the Torch reference.
+    for other_keep in (1025, 1536, 2047):
+        xs_k = stress[:3].contiguous()
+        assert torch.equal(F.encode_tiles(xs_k, code, other_keep), F.encode_tiles(xs_k, code, other_keep, reference=True))
     # Direct extension checks: non-finite tile status == -999999 and short rings (n = 8, 32).
     bad = stress[:4].clone()
     bad[2, 5, 1] = float("nan")

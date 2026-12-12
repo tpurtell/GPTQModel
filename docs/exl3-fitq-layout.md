@@ -208,22 +208,24 @@ not part of this format.
 ### SyAv CUDA beam dispatch
 
 The default beams need different amounts of shared memory and expansion strategies. For `t2` at `keep = 2048`
-(`dispatch_t2_fast` -> `syav_t2_fast_kern<4096, 512, 2>`), a 512-thread block overlays SMEM (`LayT2Fast`, 49,792 B <= 50,176 B)
-so two blocks stay resident per SM on 99 KB SMEM devices, prefilters candidates with sound unsigned `__dp4a` bounds
-before exact FP32 scoring (`flush_err4m_t2_fast`) with inline mate-ring deduplication, uses a 32-bin 1-warp threshold
-predictor (`t2_warp_conv32_finalize`) overlapped with setup, and selects top-K survivors via a 512-bin parallel histogram
-(`select_beam_t2_fast`). A `t3` block at `keep = 128` keeps only the 128 parents it needs, leaving room for more
-independent tiles per SM.
+(`dispatch_t2_fast` -> `syav_t2_fast_kern<5120, 320, 1488, 24, 3>`), a 320-thread block packs `{bG, bM}` into `uint2`
+(`bGM[2048]`), moves `buf_c`/`buf_low` (`BUF = 5120`) into the per-block L2 workspace, and overlays SMEM (`LayT2Fast`,
+32,672 B <= 32,768 B) so three blocks stay resident per SM on 99 KB SMEM devices. Candidate evaluation runs 64-symbol
+`__dp4a` bitmask scans (`drain64` + `bfind.u32`) with a single circular queue feeding batched exact FP32 scoring
+(`flush_err4m_t2_fast`) and inline mate-ring deduplication (`rhead[1488]`, parallel per-element ring build), while a
+2-warp 1-barrier 32-bin histogram convolution (`t2_warp_conv32_2w_finalize`) overlaps Phase-3 setup and a 512-bin
+parallel histogram (`select_beam_t2_fast`) selects bin-sorted top-K survivors. A `t3` block at `keep = 128` keeps only
+the 128 parents it needs, leaving room for more independent tiles per SM.
 
-| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4702–4779`) |
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4870–4947`) |
 | --- | --- |
-| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4768–4770`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<4096, 512, 2>` -> `syav_t2_fast_kern` (49,792 B SMEM, 2 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
-| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4708–4709`). |
+| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4936–4939`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<5120, 320, 1488, 24, 3>` -> `syav_t2_fast_kern` (32,672 B SMEM, 3 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
+| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4876–4877`). |
 
 ```mermaid
 flowchart TD
     A["fitq_syav_encode_tiles"] --> B{"dispatch_ks"}
-    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (512 thr, 4096 hits, 2 blk/SM)"]
+    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (320 thr, 5120 hits, 3 blk/SM)"]
     B -->|"t3 keep=128 and B > SM count"| D["128 parent slots (syav_fused_kern)"]
     B -->|"other configurations or fallback"| E["General launch sizes (syav_fused_kern)"]
     C --> F{"Per-tile finite, X_LIMIT, and search checks"}
