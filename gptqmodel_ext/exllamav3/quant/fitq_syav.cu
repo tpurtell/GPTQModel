@@ -4,7 +4,8 @@
 // Vendored from FITQ (https://github.com/Morrowmake/fitq, commit e9345aa, fitq/convert/enc/syav_fused.cu,
 // sha256 44e1f1251968cbb6932688d47ddd3629401b35ac989af2bfb6779232265542c8), licensed under the Apache License,
 // Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, including launch and kernel changes:
-//   - specialize the common t2 and t3 beam widths without changing scoring, selection, or retry semantics;
+//   - specialize the default t2 and t3 beams with the same FP32 hit predicate and top-K tie breaks.
+//     For t3 this includes the directed-rounding prune and the same sequence of thresholds T.
 //   - <torch/extension.h> replaced by <torch/torch.h> (this extension registers torch.ops, not a pybind module);
 //   - the host entry point `encode_tiles` is renamed fitq_syav_encode_tiles and declared in fitq_syav.cuh, without
 //     its optional fused-decode and status-accumulator outputs; `clear_workspace` is renamed
@@ -855,6 +856,12 @@ __device__ __forceinline__ void build_rings(int Kcur) {
   __syncthreads();
 }
 
+// Rounding the partial-error cap and the full FMA chain can disagree
+// at the threshold. Both t3 expansion loops must apply this same prune.
+__device__ __forceinline__ float t3_e01_cap(float T, float Mb, float dm2, float dm3) {
+  return __fsub_ru(T, __fadd_rd(Mb, __fadd_rd(__fmul_rd(dm2, dm2), __fmul_rd(dm3, dm3))));
+}
+
 // Unified byte-0+1 run-shared candidate expansion for t2 (KS=8), t2p5 (KS=10), t3 (KS=12).
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int UNR>
 __device__ __forceinline__ void eval_hits(
@@ -908,11 +915,13 @@ __device__ __forceinline__ void eval_hits(
   if constexpr (KS == 8 && KM == 2048 && NT == 1024) {
     if (!mate && !cbits) {
       float e0[8];
+      uint8_t r[8];
       uint32_t sc[8];
       #pragma unroll
       for (int k = 0; k < 8; k++) {
         e0[k] = F->e0s[k * 32 + lane];
-        sc[k] = F->ro[k * 32 + lane] * Cp;
+        r[k] = F->ro[k * 32 + lane];
+        sc[k] = r[k] * Cp;
       }
       for (int j = wid; j < Kcur; j += L::NW) {
         const uint32_t hi = (L::bG()[j] << 8) * Cp;
@@ -923,7 +932,7 @@ __device__ __forceinline__ void eval_hits(
           const uint32_t w = syav_word(sc[k] + hi, a.M1);
           const float cost = M + err123m(w, e0[k], x1, x2, x3, a.K256, a.u256);
           if (cost < T) {
-            const uint32_t s = F->ro[k * 32 + lane];
+            const uint32_t s = r[k];
             const int i = atomicAdd(&F->cnt, 1);
             if (i < BUF) L::buf()[i] = ((unsigned long long)__float_as_uint(cost) << 32) | ((j << 8) | s);
           }
@@ -1048,13 +1057,15 @@ __device__ __forceinline__ void eval_hits(
                 const uint32_t hi = (__shfl_sync(FULL, g, src) << KS) * Cp;
                 const uint32_t jb = __shfl_sync(FULL, j, src);
                 const float Mb = __shfl_sync(FULL, M, src);
+                const float e01_cap = t3_e01_cap(T, Mb, dm2, dm3);
                 #pragma unroll 2
                 for (int si = 0; si < lst_n; si += stride) {
                   const int i = min(si + off, lst_n - 1);
                   const uint32_t s = my_s[i];
                   const uint32_t w = syav_word(s * Cp + hi, a.M1);
-                  const float cost = Mb + err23m(w, my_e[i], x2, x3, a.K256, a.u256);
-                  if (src < nv && si + off < lst_n && cost < T) {
+                  const float e01 = my_e[i];
+                  const float cost = Mb + err23m(w, e01, x2, x3, a.K256, a.u256);
+                  if (src < nv && si + off < lst_n && e01 <= e01_cap && cost < T) {
                     const int idx = atomicAdd(&F->cnt, 1);
                     if (idx < BUF) L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | ((jb << KS) | s);
                   }
@@ -1078,7 +1089,7 @@ __device__ __forceinline__ void eval_hits(
             const uint32_t gb = __shfl_sync(FULL, g, src);
             const uint32_t hiCp = (gb << KS) * Cp;
             const float Mb = __shfl_sync(FULL, M, src);
-            const float e01_cap = __fsub_ru(T, __fadd_rd(Mb, __fadd_rd(__fmul_rd(dm2, dm2), __fmul_rd(dm3, dm3))));
+            const float e01_cap = t3_e01_cap(T, Mb, dm2, dm3);
             const uint32_t jb = __shfl_sync(FULL, j, src);
             const uint32_t rg = __shfl_sync(FULL, rgj, src);
             const bool run_mates = mate && __any_sync(FULL, rg != jb);
@@ -3010,7 +3021,9 @@ static void dispatch_ks(
     int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
   if constexpr (KS == 12) {
     if (K == 128 && B > di.sm_count) {
-      dispatch_one<KS, 128, 512, 256, 64, 512, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+      // Match the K <= 512 hit capacity below. It controls all_fit, mate
+      // and overflow retries, hence the thresholds used by t3_e01_cap.
+      dispatch_one<KS, 128, 2048, 256, 64, 512, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
     } else if (K <= 512) {
       if (B <= di.sm_count) {
         dispatch_one<KS, 512, 2048, 1024, 96, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
@@ -3070,7 +3083,9 @@ static void dispatch_ks(
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       // A larger hit buffer avoids re-expansion with parent rings when
       // the raw hit count briefly exceeds 2*K on one-block-per-SM devices.
-      if (K == 2048 && !two_blk_fits && Lay<KS, 2048, 5120, 1024, 64, 4096>::total <= di.max_smem) {
+      constexpr int smem_5120 = Lay<KS, 2048, 5120, 1024, 64, 4096>::total;
+      static_assert(smem_5120 <= 99 * 1024, "t2 keep=2048 must fit the 99 KiB opt-in limit");
+      if (K == 2048 && !two_blk_fits && smem_5120 <= di.max_smem) {
         dispatch_one<KS, 2048, 5120, 1024, 64, 4096, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else if (B <= di.sm_count || !two_blk_fits) {
         dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);

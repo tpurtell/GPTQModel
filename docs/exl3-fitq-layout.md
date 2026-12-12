@@ -210,15 +210,15 @@ not part of this format.
 The default beams need different amounts of shared memory. A t2 warp reuses all 256 symbol products across
 parents. A t3 block keeps only the 128 parents it needs, leaving room for more independent tiles per SM.
 
-| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `fd7a373bf` | Current `dispatch_ks` |
+| `dispatch_ks` in `fitq_syav.cu` at `fd7a373bf` | Current `dispatch_ks` |
 | --- | --- |
-| t2, lines 3004–3010, 4096 hit slots | Use 5120 slots at keep 2048 when two blocks would exceed the SM budget and the larger block fits. |
-| t3, lines 2949–2956, space for 512 parents | Use 128 parents and 512 hit slots at keep 128 when there are more tiles than SMs. |
+| [t2, `K > 1024`](https://github.com/tpurtell/GPTQModel/blob/fd7a373bf9cf0daeacc8343240e43b985ee04a90/gptqmodel_ext/exllamav3/quant/fitq_syav.cu#L3004-L3010) uses 4096 hit slots. | Use 5120 slots when `K == 2048`, `!two_blk_fits` and `smem_5120 <= di.max_smem`. |
+| [t3, `K <= 512`](https://github.com/tpurtell/GPTQModel/blob/fd7a373bf9cf0daeacc8343240e43b985ee04a90/gptqmodel_ext/exllamav3/quant/fitq_syav.cu#L2949-L2956) reserves 512 parent slots. | Use 128 parent slots when `K == 128 && B > di.sm_count`. Keep 2048 hit slots in both cases. |
 
 ```mermaid
 flowchart TD
     A[fitq_syav_encode_tiles] --> B{dispatch_ks}
-    B -->|t2 keep 2048 and only one block fits| C[5120 hit slots]
+    B -->|t2 keep 2048 and only one block fits with 5120 slots available| C[5120 hit slots]
     B -->|t3 keep 128 and batch above SM count| D[128 parent slots]
     B -->|other configurations| E[General launch sizes]
     C --> F[syav_fused_kern]
@@ -235,8 +235,12 @@ flowchart TD
     class J,K failure
 ```
 
-Both paths use the same FP32 error chain, successor tie breaks and exact top-K selection. Parent groups with
-duplicate checks still use the general expansion loop. The tile layout and row scales stay unchanged.
+Both specializations preserve the general path’s FP32 hit predicate at a given threshold `T`, successor
+tie breaks and top-K selection. The t2 chunk lower bound skips only symbols that cannot beat `T`.
+For t3, both loops also check `e01 <= t3_e01_cap(...)`. Directed rounding can reject a candidate even
+when its final FP32 cost is just below `T`. Keeping the same hit capacity preserves the sequence of
+thresholds across retries, including when `beam_steps` switches to duplicate checks with `mate`.
+Those checks still use the general expansion loop. The tile layout and row scales stay unchanged.
 
 ## 6. Size
 
