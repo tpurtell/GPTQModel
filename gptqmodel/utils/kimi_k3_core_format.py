@@ -49,24 +49,33 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
     if marked is None or inputs % 128 or set(packed) != names:
         raise ValueError(f"expected 128-aligned input and standard EXL3 {codebook.upper()} tensors")
     trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", marked.marker_suffix))
+    fitq = marked.name == "fitq"
+    widths = range(16, 129, 16)
+    if fitq:
+        from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
+        widths = tuple(TILE_WIDTHS.values())  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
             or tuple(trellis.shape[:2]) != (inputs // 16, stored_outputs // 16)
-            or trellis.shape[2] not in range(16, 129, 16)
+            or trellis.shape[2] not in widths
             or suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,)
             or svh.dtype != torch.float16 or tuple(svh.shape) != (stored_outputs,)
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
-    bits = int(trellis.shape[-1] // 16)
+    if fitq:
+        from ..exllamav3.modules.quant.exl3_lib.fitq import bits_of_tile_width
+        bits = bits_of_tile_width(int(trellis.shape[-1]))
+    else:
+        bits = int(trellis.shape[-1] // 16)
     if not marked.supports(bits) or int(marker.reshape(()).view(torch.uint32).item()) != marked.marker(bits)[1]:
         raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
-    if marked.name == "fitq":
+    if fitq:
         validate_fitq_tensors(packed)
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")
     if outputs != stored_outputs and bool(torch.count_nonzero(svh[outputs:])):
         raise ValueError("EXL3 padded output channels must have zero scales")
     return {"native_shape": [outputs, inputs], "stored_shape": [stored_outputs, inputs],
-                "bits": int(trellis.shape[-1] // 16), "output_padding": stored_outputs - outputs}
+                "bits": bits, "output_padding": stored_outputs - outputs}
 
 
 @torch.no_grad()

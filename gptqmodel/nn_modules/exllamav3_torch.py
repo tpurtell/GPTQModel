@@ -381,10 +381,12 @@ class ExllamaV3TorchLinear(nn.Module):
             self._fitq_validated = cached
         return cached[1]
 
-    def _bits_per_weight(self) -> int:
+    def _bits_per_weight(self) -> int | float:
         trellis = getattr(self, "trellis", None)
         if trellis is None:
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
+        if stored_codebook(self).name == "fitq":
+            return self._validate_fitq(allow_meta=True)  # FITQ t2p5: 2.5 (40 int16 per tile)
         return int(trellis.shape[-1] // 16)
 
     def _runtime_weight_dtype(self) -> torch.dtype:
