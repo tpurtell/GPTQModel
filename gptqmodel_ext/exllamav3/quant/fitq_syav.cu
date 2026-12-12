@@ -2999,6 +2999,7 @@ struct LayT2Fast {
   static constexpr int sz_ovl     = (sz_a > sz_b) ? sz_a : sz_b;
   static constexpr int total      = up(o_scratch + sz_ovl);
   static_assert(total <= 32768, "LayT2Fast must fit 3 blocks/SM (<= 32,768 B) on 99 KB SMEM devices");
+  static_assert(NT >= 320 && (NT & 31) == 0 && BUF % NT == 0, "prepare needs warps 0..9; select scans BUF in whole rounds of NT");
 
   static __device__ __forceinline__ FixedT2Fast* F() { return reinterpret_cast<FixedT2Fast*>(g_smem); }
   static __device__ __forceinline__ uint2* bGM() { return reinterpret_cast<uint2*>(g_smem + o_bGM); }
@@ -3309,7 +3310,8 @@ __device__ __noinline__ void prepare_t2_fast() {
       t2_smem_red_min_u32(&F->dm_u[1], k2);
       t2_smem_red_min_u32(&F->dm_u[2], k3);
     }
-  } else {
+  } else if (tid < 320) {
+    // Threads 256..319 cover the 100 byte-0 table values (two each for the first 36); wider blocks idle here.
     const int qi0 = tid - 256;
     const float d0 = fmaf(-t256m<0>((uint32_t)c_t2_q0_val[qi0], K256), u256, x0);
     const uint32_t eu0 = __float_as_uint(fmaf(d0, d0, 0.0f));
@@ -4839,7 +4841,8 @@ static void dispatch_t2_fast(
   int* meta_p = ws.meta.data_ptr<int>();
   C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
   SyAvFusedArgs a_fast = a;
-  a_fast.tmul = 1.18f;
+  // Threshold target over K. Any value is exact (a short step is re-run); 1.22 measured fastest with 4 split tasks.
+  a_fast.tmul = 1.22f;
   KernelIO io{};
   io.X = Xp;
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
@@ -4935,7 +4938,7 @@ static void dispatch_ks(
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       if (K == 2048 && dec_p == nullptr && diff_p == nullptr && s_row_p == nullptr &&
           smem_t2_fast <= di.max_smem) {
-        dispatch_t2_fast<5120, 320, 1488, 24, 3>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+        dispatch_t2_fast<5120, 320, 1488, 4, 3>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else if (K == 2048 && !two_blk_fits && Lay<KS, 2048, 5120, 1024, 64, 4096>::total <= di.max_smem) {
         dispatch_one<KS, 2048, 5120, 1024, 64, 4096, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else if (B <= di.sm_count || !two_blk_fits) {
