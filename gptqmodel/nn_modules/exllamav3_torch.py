@@ -403,8 +403,13 @@ class ExllamaV3TorchLinear(nn.Module):
         # supports 2..16 bits (16 bits -> 256 words), and capping at 128/8 bits
         # rejected every valid 10/12/16-bit checkpoint. ``_bits_per_weight()``
         # derives the same value from this dimension.
-        if (trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16
-                or trellis.shape[-1] <= 0 or trellis.shape[-1] % 16 != 0):
+        # FITQ tiles are 16 * rate int16, which for t2p5 (2.5 bits) is 40: not a multiple of 16. The FITQ
+        # validator (`_validate_fitq`) owns that width check.
+        fitq = trellis is not None and stored_codebook(self).name == "fitq"
+        if fitq:
+            from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
+        if (trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16 or trellis.shape[-1] <= 0
+                or (int(trellis.shape[-1]) not in TILE_WIDTHS.values() if fitq else trellis.shape[-1] % 16 != 0)):
             raise ValueError(f"EXL3 module `{self.name}` has invalid trellis geometry or dtype")
         inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
         padded_outputs = ((self.out_features + 127) // 128) * 128
