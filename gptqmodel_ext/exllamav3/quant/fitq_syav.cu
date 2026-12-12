@@ -260,9 +260,9 @@ struct Lay {
   static constexpr int RB = (KM + NT - 1) / NT;
   // t2 at the widest beam expands ring leaders only (see eval_hits): parents that share a successor bucket are
   // linked in a ring every step, one leader per ring is bucketed by cl, and a warp keeps each run's byte-0+1
-  // survivors in a private LCAP-entry list.
+  // survivors in a private LCAP-entry list (flushed 64 at a time, filled 32 at a time).
   static constexpr bool RINGS = (KS == 8 && KM == 2048);
-  static constexpr int LCAP = 64;
+  static constexpr int LCAP = 96;
   using sym_t = typename std::conditional<(KS == 8), uint8_t, uint16_t>::type;
 
   static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -284,7 +284,7 @@ struct Lay {
   static constexpr int o_lst_s = o_lst_e + NW * CAP * 4;
   static constexpr int u_eval = up(o_lst_s + NW * CAP * (int)sizeof(sym_t));
   static constexpr int u_hhead = up(o_lst_e + HS * 4);
-  static constexpr int u_lists = RINGS ? up(o_lst_e + NW * LCAP * 9) : u_eval;
+  static constexpr int u_lists = RINGS ? up(o_lst_e + NW * LCAP * 5) : u_eval;
   static constexpr int o_roff = (u_lists > u_hhead) ? u_lists : u_hhead;
   static constexpr int total = up(o_roff + (RINGS ? N_CL * 2 : 0));
   static_assert(o_ring - o_head >= BUF * 2, "head must fit BUF u16s for dedup nxt");
@@ -305,8 +305,7 @@ struct Lay {
   static __device__ __forceinline__ int* hhead() { return reinterpret_cast<int*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ uint16_t* nxt() { return reinterpret_cast<uint16_t*>(g_smem + o_head); }
   static __device__ __forceinline__ float* rl_e() { return reinterpret_cast<float*>(g_smem + o_lst_e); }
-  static __device__ __forceinline__ uint32_t* rl_sc() { return reinterpret_cast<uint32_t*>(g_smem + o_lst_e + NW * LCAP * 4); }
-  static __device__ __forceinline__ uint8_t* rl_s() { return g_smem + o_lst_e + NW * LCAP * 8; }
+  static __device__ __forceinline__ uint8_t* rl_s() { return g_smem + o_lst_e + NW * LCAP * 4; }
   static __device__ __forceinline__ uint16_t* roff() { return reinterpret_cast<uint16_t*>(g_smem + o_roff); }
 
   static __device__ __forceinline__ uint32_t hit_u(uint32_t low) {
@@ -959,12 +958,11 @@ __device__ __forceinline__ void eval_hits(
   // t2 at the widest beam (RINGS): every parent ring has one leader in perm[], bucketed by cl. Each warp takes an
   // equal contiguous share of the leaders and walks it one cl run at a time, at most 32 leaders per batch. For a
   // batch it builds the list of symbols whose byte-0+1 error can still reach T under the batch's lowest M (byte 1
-  // depends on cl and the symbol only). One lane holds one list entry, so a leader costs one pass over a full
-  // list: bytes 2+3 for the leader, byte 3 again for each ring mate (mates share bytes 0..2), keeping the best of
-  // the ring by (cost, M, g). A successor is therefore emitted once, already deduplicated.
+  // depends on cl and the symbol only). A lane holds up to two list entries, so a leader costs one pass over up to
+  // 64 of them: bytes 2+3 for the leader, byte 3 again for each ring mate (mates share bytes 0..2), keeping the
+  // best of the ring by (cost, M, g). A successor is therefore emitted once, already deduplicated.
   if constexpr (L::RINGS) {
     float* const my_e = L::rl_e() + wid * L::LCAP;
-    uint32_t* const my_sc = L::rl_sc() + wid * L::LCAP;
     uint8_t* const my_s = L::rl_s() + wid * L::LCAP;
     const uint16_t* const roff = L::roff();
     const int nlead = (int)roff[L::N_CL - 1];
@@ -986,12 +984,11 @@ __device__ __forceinline__ void eval_hits(
       const float mm = warp_min(M);
       int k = 0, np = 0;
       while (true) {
-        while (np < 32 && k < L::N_CH) {
+        while (np < 64 && k < L::N_CH) {
           if (!(mm + F->e0lb_chunk[k] < T)) { k = L::N_CH; break; }
           const int pos = k * 32 + lane;
           const uint32_t r0 = (uint32_t)F->ro[pos];
-          const uint32_t sc = r0 * Cp;
-          const uint32_t w16 = syav_word(sc + clrCp, a.M1);
+          const uint32_t w16 = syav_word(r0 * Cp + clrCp, a.M1);
           const float d1 = fmaf(-t256m<1>(w16, a.K256), a.u256, x1);
           const float e01 = fmaf(d1, d1, F->e0s[pos]);
           const bool pass = (mm + fmaf(dm3, dm3, fmaf(dm2, dm2, e01)) < T);
@@ -999,7 +996,6 @@ __device__ __forceinline__ void eval_hits(
           if (pass) {
             const int o = np + __popc(pm & below);
             my_e[o] = e01;
-            my_sc[o] = sc;
             my_s[o] = (uint8_t)r0;
           }
           np += __popc(pm);
@@ -1007,15 +1003,38 @@ __device__ __forceinline__ void eval_hits(
         }
         if (np == 0) break;
         __syncwarp(FULL);
-        float le = QINF;
-        uint32_t ls = 0u, lsym = 0u;
+        const bool wide = (np > 32);
+        float le0 = QINF, le1 = QINF;
+        uint32_t y0 = 0u, y1 = 0u;
         if (lane < np) {
-          le = my_e[lane];
-          ls = my_sc[lane];
-          lsym = (uint32_t)my_s[lane];
+          le0 = my_e[lane];
+          y0 = (uint32_t)my_s[lane];
         }
+        if (lane + 32 < np) {
+          le1 = my_e[32 + lane];
+          y1 = (uint32_t)my_s[32 + lane];
+        }
+        const uint32_t ls0 = y0 * Cp, ls1 = y1 * Cp;
         // No leader or mate whose M + lb reaches T can place any entry of this list under T.
-        const float lb = fmaf(dm3, dm3, fmaf(dm2, dm2, warp_min(le)));
+        const float lb = fmaf(dm3, dm3, fmaf(dm2, dm2, warp_min(fminf(le0, le1))));
+        // The best of the ring so far is (cost, bj); mate m with cost cm takes over when it is lower, or on a
+        // cost tie (rare) when it has the lower (M, g).
+        auto mate_wins = [&](float cm, float Mm, uint32_t gm, float cost, uint32_t bj) __attribute__((always_inline)) -> bool {
+          if (cm < cost) return true;
+          if (cm == cost && cm < T) {
+            const uint32_t mb = __float_as_uint(Mm), cb = __float_as_uint(L::bM()[bj]);
+            return mb < cb || (mb == cb && gm < L::bG()[bj]);
+          }
+          return false;
+        };
+        auto emit = [&](float cost, uint32_t bj, uint32_t y) __attribute__((always_inline)) {
+          if (cost < T) {
+            const int idx = atomicAdd(&F->cnt, 1);
+            if (idx < BUF) {
+              hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | (unsigned long long)((bj << KS) | y);
+            }
+          }
+        };
         unsigned am = __ballot_sync(FULL, M + lb < T);
         while (am) {
           const int q = __ffs(am) - 1;
@@ -1023,52 +1042,55 @@ __device__ __forceinline__ void eval_hits(
           const float Mq = __shfl_sync(FULL, M, q);
           const uint32_t jq = __shfl_sync(FULL, j, q);
           const uint32_t rq = __shfl_sync(FULL, rg, q);
-          const uint32_t w = syav_word(ls + __shfl_sync(FULL, hi, q), a.M1);
-          const float d2 = fmaf(-t256m<2>(w, a.K256), a.u256, x2);
-          const float e2 = fmaf(d2, d2, le);
-          float cost = Mq + err3m(w, e2, x3, a.K256, a.u256);
-          uint32_t bj = jq;
+          const uint32_t hq = __shfl_sync(FULL, hi, q);
+          const uint32_t w0 = syav_word(ls0 + hq, a.M1);
+          const float d20 = fmaf(-t256m<2>(w0, a.K256), a.u256, x2);
+          const float e20 = fmaf(d20, d20, le0);
+          float c0 = Mq + err3m(w0, e20, x3, a.K256, a.u256), c1 = QINF, e21 = QINF;
+          uint32_t b0 = jq, b1 = jq;
+          if (wide) {
+            const uint32_t w1 = syav_word(ls1 + hq, a.M1);
+            const float d21 = fmaf(-t256m<2>(w1, a.K256), a.u256, x2);
+            e21 = fmaf(d21, d21, le1);
+            c1 = Mq + err3m(w1, e21, x3, a.K256, a.u256);
+          }
           if (rq != jq) {
             uint32_t m = rq;
             do {
               const float Mm = L::bM()[m];
               if (Mm + lb < T) {
                 const uint32_t gm = L::bG()[m];
-                const uint32_t wm = syav_word(ls + (gm << KS) * Cp, a.M1);
-                const float cm = Mm + err3m(wm, e2, x3, a.K256, a.u256);
-                if (cm < cost) {
-                  cost = cm;
-                  bj = m;
-                } else if (cm == cost && cm < T) {
-                  // A cost tie inside the ring (rare): the parent with the lower (M, g) keeps the successor.
-                  const uint32_t mb = __float_as_uint(Mm), cb = __float_as_uint(L::bM()[bj]);
-                  if (mb < cb || (mb == cb && gm < L::bG()[bj])) bj = m;
+                const uint32_t hm = (gm << KS) * Cp;
+                const float cm0 = Mm + err3m(syav_word(ls0 + hm, a.M1), e20, x3, a.K256, a.u256);
+                if (mate_wins(cm0, Mm, gm, c0, b0)) {
+                  c0 = cm0;
+                  b0 = m;
+                }
+                if (wide) {
+                  const float cm1 = Mm + err3m(syav_word(ls1 + hm, a.M1), e21, x3, a.K256, a.u256);
+                  if (mate_wins(cm1, Mm, gm, c1, b1)) {
+                    c1 = cm1;
+                    b1 = m;
+                  }
                 }
               }
               m = (uint32_t)L::ring()[m];
             } while (m != jq);
           }
-          if (cost < T) {
-            const int idx = atomicAdd(&F->cnt, 1);
-            if (idx < BUF) {
-              hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
-                              (unsigned long long)((bj << KS) | lsym);
-            }
-          }
+          emit(c0, b0, y0);
+          if (wide) emit(c1, b1, y1);
         }
-        if (np > 32) {
-          np -= 32;
+        if (np > 64) {
+          np -= 64;
           float ce = 0.0f;
-          uint32_t cs = 0u, cy = 0u;
+          uint32_t cy = 0u;
           if (lane < np) {
-            ce = my_e[32 + lane];
-            cs = my_sc[32 + lane];
-            cy = (uint32_t)my_s[32 + lane];
+            ce = my_e[64 + lane];
+            cy = (uint32_t)my_s[64 + lane];
           }
           __syncwarp(FULL);
           if (lane < np) {
             my_e[lane] = ce;
-            my_sc[lane] = cs;
             my_s[lane] = (uint8_t)cy;
           }
         } else {
