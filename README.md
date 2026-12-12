@@ -1317,7 +1317,7 @@ Staged training currently requires a fully materialized, eval-mode dense Llama m
 The [GSQ CUDA empty-geometry dispatch](docs/gsq-cuda-empty-geometry.md)
 describes how optional fused training kernels handle empty activations.
 
-Non-uniform per-block bit allocation at an exact bits-per-parameter budget — the paper's 2.37 and 2.62 bpp Llama rows — is available through `gptqmodel/quantization/rco.py`, a port of [IST-DASLab's RCO](https://arxiv.org/abs/2605.00649) by Helcig and Alistarh. `scripts/gsq_paper/rco_allocate.py` searches a width assignment and `scripts/gsq_paper/rco_materialize.py` exports it as a mixed-width checkpoint; see [docs/experiments/gsq-paper-reproduction.md](docs/experiments/gsq-paper-reproduction.md) for usage and measured results. The [EXL3 RCO codebook support contract](docs/exl3-rco-codebook-support.md) covers the supported allocation options and the explicit FITQ refusal.
+Non-uniform per-block bit allocation at an exact bits-per-parameter budget — the paper's 2.37 and 2.62 bpp Llama rows — is available through `gptqmodel/quantization/rco.py`, a port of [IST-DASLab's RCO](https://arxiv.org/abs/2605.00649) by Helcig and Alistarh. `scripts/gsq_paper/rco_allocate.py` searches a width assignment and `scripts/gsq_paper/rco_materialize.py` exports it as a mixed-width checkpoint; see [docs/experiments/gsq-paper-reproduction.md](docs/experiments/gsq-paper-reproduction.md) for usage and measured results. The [EXL3 RCO codebook support contract](docs/exl3-rco-codebook-support.md) covers the supported allocation options and the explicit FITQ refusal. For MC-FITQ tensor encoding, see the [SyAv CUDA beam dispatch](docs/exl3-fitq-layout.md#syav-cuda-beam-dispatch).
 
 ### Migrating from AutoGPTQ and AutoAWQ 🔄
 

@@ -318,6 +318,18 @@ def test_registry_widths_and_validation():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("name", ["t2", "t3"])
+def test_cuda_default_beam_expert_batch_matches_golden(name):
+    """The eight reference tiles alone miss the large-batch t3 dispatch and persistent tile loop."""
+    code = F.SYAV_CODES[name]
+    keep = code.default_keep
+    X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
+    gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
+    states = F.encode_tiles(X.repeat(64, 1, 1), code, keep)
+    assert torch.equal(states.cpu(), gold.repeat(64, 1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
     code = F.SYAV_CODES[name]

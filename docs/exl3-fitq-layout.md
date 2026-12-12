@@ -205,6 +205,39 @@ not part of this format.
   feature to the first (the direction of our block LDLQ).
 - Codes are fixed: no codebook parameter is fitted or stored. `unit` and `centre` are the constants above.
 
+### SyAv CUDA beam dispatch
+
+The default beams need different amounts of shared memory. A t2 warp reuses all 256 symbol products across
+parents. A t3 block keeps only the 128 parents it needs, leaving room for more independent tiles per SM.
+
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `fd7a373bf` | Current `dispatch_ks` |
+| --- | --- |
+| t2, lines 3004–3010, 4096 hit slots | Use 5120 slots at keep 2048 when two blocks would exceed the SM budget and the larger block fits. |
+| t3, lines 2949–2956, space for 512 parents | Use 128 parents and 512 hit slots at keep 128 when there are more tiles than SMs. |
+
+```mermaid
+flowchart TD
+    A[fitq_syav_encode_tiles] --> B{dispatch_ks}
+    B -->|t2 keep 2048 and only one block fits| C[5120 hit slots]
+    B -->|t3 keep 128 and batch above SM count| D[128 parent slots]
+    B -->|other configurations| E[General launch sizes]
+    C --> F[syav_fused_kern]
+    D --> F
+    E --> F
+    F --> G{encode_one_tile}
+    G -->|success| H[Return states]
+    G -->|large finite input or search failed| I[syav_retry_kern]
+    I -->|success| H
+    G -->|nonfinite input| J[Nonzero tile status]
+    I -->|failure| J
+    J --> K[_encode_syav raises RuntimeError]
+    classDef failure fill:#fee,stroke:#900,color:#500
+    class J,K failure
+```
+
+Both paths use the same FP32 error chain, successor tie breaks and exact top-K selection. Parent groups with
+duplicate checks still use the general expansion loop. The tile layout and row scales stay unchanged.
+
 ## 6. Size
 
 Per weight: exactly `K` bits in `trellis`, plus 16 bits per output feature for `fitq_srow` (and the unchanged
