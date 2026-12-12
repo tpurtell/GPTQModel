@@ -208,27 +208,51 @@ not part of this format.
 ### SyAv CUDA beam dispatch
 
 The default beams need different amounts of shared memory and expansion strategies. For `t2` at `keep = 2048`
-(`dispatch_t2_fast` -> `syav_t2_fast_kern<5120, 320, 1488, 24, 3>`), a 320-thread block packs `{bG, bM}` into `uint2`
-(`bGM[2048]`), moves `buf_c`/`buf_low` (`BUF = 5120`) into the per-block L2 workspace, and overlays SMEM (`LayT2Fast`,
-32,672 B <= 32,768 B) so three blocks stay resident per SM on 99 KB SMEM devices. Candidate evaluation runs 64-symbol
-`__dp4a` bitmask scans (`drain64` + `bfind.u32`) with a single circular queue feeding batched exact FP32 scoring
-(`flush_err4m_t2_fast`) and inline mate-ring deduplication (`rhead[1488]`, parallel per-element ring build), while a
-2-warp 1-barrier 32-bin histogram convolution (`t2_warp_conv32_2w_finalize`) overlaps Phase-3 setup and a 512-bin
-parallel histogram (`select_beam_t2_fast`) selects bin-sorted top-K survivors. A `t3` block at `keep = 128` keeps only
-the 128 parents it needs, leaving room for more independent tiles per SM.
+(`dispatch_t2_fast` -> `syav_t2_fast_kern<1664, 4480, 320, 8, 3>`), a 320-thread block packs `{bG, bM}` into `uint2`
+(`bGM[2048]`), overlays SMEM (`LayT2Fast`, 32,608 B <= 32,768 B; `REG:64`, `LOCAL:0`) so three blocks stay resident
+per SM on 99 KB SMEM devices, and splits survivor evaluation and deduplication into zero-ring phases:
 
-| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4870–4947`) |
-| --- | --- |
-| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4936–4939`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<5120, 320, 1488, 24, 3>` -> `syav_t2_fast_kern` (32,672 B SMEM, 3 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
-| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4876–4877`). |
+- `prepare_t2_fast` (`fitq_syav.cu:3243`): skips mate-ring construction on the hot path and overlaps `ro`/`ro_sc`/`e0s`
+  scatter (warps 0..1) with an 8-warp 16-tap tree 32-bin histogram convolution (warps 2..9, `bar.sync 2, 256`).
+- `eval_hits_t2_fast` (`fitq_syav.cu:4118`) + `flush_err4m_2x_t2_fast` (`fitq_syav.cu:4046`): runs an unrolled 64-symbol
+  ping-pong `__dp4a` scan (`t2_dp4a_neg_thr` folded negated threshold, opaque `t2_syav_word_std`, `NSP = 8`), drains
+  64-bit survivor masks via branchless `cur & (cur - 1u)` into a linear per-warp queue (`qlow[NW * 96]`), and calls
+  64-item 2x-ILP exact FP32 scoring (`flush_err4m_2x_t2_fast`) into 16 L2-resident hash partitions (`P_CAP = 2048`),
+  summarizing partition counts and exclusive prefix sums (`p_pref[17]`) via a warp-0 shuffle scan.
+- `dedup_smem_t2_fast` (`fitq_syav.cu:3520`): greedily packs the 16 partitions into batches of `<= M_MAX = 640` items
+  using an O(1) `__ballot_sync`/`__clz` lookup on `p_pref`, resolves partition cutoffs uniformly while overlapping
+  `clear_ht`, and deduplicates in a 32-bit native-atomic SMEM open-addressed table (`ht_u[1664]` + `ht_uc[1664]`) with
+  interleaved `bGM` loads, interleaved `ht_uc`/winner-claim CAS, and in-place exact FP32 tie-break fixup (`tie_tmp`),
+  writing up to `BUF_UNIQ = 4480` unique survivors into `buf_uniq`.
+- Rare high-`rho` fallbacks: if any partition exceeds `M_MAX = 640` (`F->p_large`), `dedup_large_step_t2_fast`
+  (`fitq_syav.cu:3720`) processes partitions in 1 pass or 2 hash sub-splits; if any partition overflows `P_CAP = 2048`
+  (`F->p_ovf`), `eval_and_dedup_ring_t2_fast` (`fitq_syav.cu:3873`) builds an exact cyclic mate ring inside the 12,288 B
+  SMEM overlay and handles the remainder of that step without triggering host/device tile retries.
+- `select_beam_t2_fast` (`fitq_syav.cu:4437`): selects bin-sorted exact top-K survivors via a 512-bin parallel
+  histogram (`t2_parallel_scan_hist512`) and warp bitonic edge cutoff (`warp_bitonic_sort32`/`warp_bitonic_sort64`).
+
+A `t3` block at `keep = 128` keeps only the 128 parents it needs, leaving room for more independent tiles per SM.
+
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` | Prior (`ed6f4d04c` / `cd65c825b`) | Current `dispatch_ks` (`fitq_syav.cu:5404–5482`) |
+| --- | --- | --- |
+| `t2`, `keep = 2048` (states-only) | `ed6f4d04c:3073–3079`: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern`. `cd65c825b:4936–4939`: `dispatch_t2_fast<5120, 320, 1488, 24, 3>` with inline mate-ring dedup (`rhead[1488]`), 2-warp `conv32`, and 32-item flush. | `fitq_syav.cu:5467–5472`: dispatches `dispatch_t2_fast<1664, 4480, 320, 8, 3>` -> `syav_t2_fast_kern` (32,608 B SMEM, 3 blocks/SM on SM121, `REG:64`, `LOCAL:0`, 0 spills in hot helpers) with zero-ring 8-warp `conv32`, unrolled 64-symbol `__dp4a` scan + 64-item 2x-ILP flush, O(1) `p_pref` SMEM Supernova dedup (`HT_N = 1664`), and cold large-step / mate-ring fallbacks whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
+| `t3`, `keep = 128` (`B > sm_count`) | `ed6f4d04c:3012–3013`: 128 parent slots, 512 hit slots (`NT=256`, 4 blocks/SM). | Unchanged (`fitq_syav.cu:5410–5411`). |
 
 ```mermaid
 flowchart TD
     A["fitq_syav_encode_tiles"] --> B{"dispatch_ks"}
-    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (320 thr, 5120 hits, 3 blk/SM)"]
+    B -->|"t2 keep=2048, states-only, LayT2Fast fits SMEM"| C["dispatch_t2_fast -> syav_t2_fast_kern (320 thr, 3 blk/SM)"]
     B -->|"t3 keep=128 and B > SM count"| D["128 parent slots (syav_fused_kern)"]
     B -->|"other configurations or fallback"| E["General launch sizes (syav_fused_kern)"]
-    C --> F{"Per-tile finite, X_LIMIT, and search checks"}
+    C --> P["prepare_t2_fast (zero-ring, 8-warp 16-tap conv32)"]
+    P --> EV["eval_hits_t2_fast (unrolled 64-sym dp4a + flush_err4m_2x_t2_fast)"]
+    EV -->|"normal (p_ovf=0, p_large=0)"| DD["dedup_smem_t2_fast (16-part O(1) p_pref, HT_N=1664)"]
+    EV -->|"partition > 640 (p_large=1)"| DL["dedup_large_step_t2_fast"]
+    EV -->|"partition > 2048 (p_ovf=1)"| DR["eval_and_dedup_ring_t2_fast (cold mate-ring overlay)"]
+    DD --> SB["select_beam_t2_fast (512-bin hist + bitonic cutoff)"]
+    DL --> SB
+    DR --> SB
+    SB --> F{"Per-tile finite, X_LIMIT, and search checks"}
     D --> G{"encode_one_tile"}
     E --> G
     F -->|"success"| H["Return states"]
@@ -243,6 +267,15 @@ flowchart TD
     classDef failure fill:#fee,stroke:#900,color:#500
     class J,K failure
 ```
+
+Matched 16-expert `encode_many` benchmark (`NVIDIA GB10`, SM121, `NVIDIA_TF32_OVERRIDE=0`, `clocks_event_reasons=0x0`,
+median of 3 reps after 1 warm-up; 60/60 packed SHA-256 exact match vs `cd65c825b` and 20/20 vs `ed6f4d04c`):
+
+| Variant | `t2` tile encode (s) | `t2` gate+up (s) | `t2` down (s) | `t2` vs `ed6f4d04c` | `t3` tile encode (s) |
+| --- | --- | --- | --- | --- | --- |
+| `ed6f4d04c` (`syav_fused_kern`) | 28.251 | 19.006 | 9.245 | 1.000x | 6.940 |
+| `cd65c825b` (mate-ring `syav_t2_fast_kern`) | 11.193 | 7.593 | 3.602 | 2.524x | 6.895 |
+| Current (zero-ring Supernova `syav_t2_fast_kern`) | 9.753 | 6.593 | 3.157 | 2.897x | 6.903 |
 
 Every path uses the identical FP32 FMA error chain (`err4m`/`err3m`), successor tie-break order (`cost`, parent `M`,
 parent `g`), and exact top-K cutoff; any tile exceeding `X_LIMIT` or failing to settle falls back on-stream to

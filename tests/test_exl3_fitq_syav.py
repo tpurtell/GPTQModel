@@ -381,6 +381,39 @@ def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_t2_keep2048_supernova_dedup_ties_and_clustering():
+    """Exercise Zero-Ring Supernova SMEM dedup on heavy exact-cost tie tiles and repeated-step mate clustering."""
+    code = F.SYAV_CODES["t2"]
+    keep = 2048
+    g = torch.Generator().manual_seed(20261213)
+    c_val = float(code.centre)
+    u_val = float(code.unit)
+    # Exact lattice midpoints & 2-level / repeated-step tiles trigger frequent exact FP32 ties and mate clustering.
+    row_rep = torch.randn(1, 4, generator=g).expand(64, 4).contiguous()
+    alt_rows = torch.randn(2, 4, generator=g).repeat(32, 1).contiguous()
+    half_step = torch.full((64, 4), (126.5 - c_val) * u_val, dtype=torch.float32)
+    sym_grid = (torch.randint(-1, 2, (64, 4), generator=g).float() * u_val).contiguous()
+    zero_tail = torch.randn(64, 4, generator=g)
+    zero_tail[32:] = 0.0
+    tiles = torch.stack([row_rep, alt_rows, half_step, sym_grid, zero_tail]).cuda()
+    ref = F.encode_tiles(tiles, code, keep, reference=True)
+    fast = F.encode_tiles(tiles, code, keep)
+    assert torch.equal(fast, ref)
+    assert F.check_tailbiting(fast, code)
+    # Also verify under persistent multi-wave launch (> 144 blocks on 48-SM 3-blk/SM GPUs) with mixed tie + high-rho Gaussian tiles.
+    extra = torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.randn(64, 4, generator=g) * 1.5,
+        torch.randn(64, 4, generator=g) * 2.5,
+    ]).cuda()
+    base8 = torch.cat([tiles, extra], dim=0)
+    base8_ref = torch.cat([ref, F.encode_tiles(extra, code, keep, reference=True)], dim=0)
+    mix_fast = F.encode_tiles(base8.repeat(20, 1, 1), code, keep)
+    assert torch.equal(mix_fast, base8_ref.repeat(20, 1))
+    assert F.check_tailbiting(mix_fast, code)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
     code = F.SYAV_CODES[name]
