@@ -377,6 +377,31 @@ def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_t2_keep2048_prefilter_bit_recording_matches_reference():
+    """Seeded tiles for the bit-recorded t2 prefilter: scales that move the per-task symbol range across the 4-, 32-
+    and 64-symbol chunk edges, tiles mixing constant, zero and tied steps with random ones, and repeated steps."""
+    code = F.SYAV_CODES["t2"]
+    keep = 2048
+    g = torch.Generator().manual_seed(2026121202)
+    tiles = [torch.randn(64, 4, generator=g) * s for s in (0.02, 0.1, 0.3, 0.6, 1.0, 1.5, 2.5, 4.0, 8.0, 30.0)]
+    mixed = torch.randn(6, 64, 4, generator=g)
+    mixed[0, ::2] = 0.0                                  # every other step zero
+    mixed[1, 16:48] = 0.75                               # a constant run inside a random tile
+    mixed[2] = mixed[2, :1].expand(64, 4)                # one step repeated around the ring
+    mixed[3] = mixed[3, :, :1].expand(64, 4)             # equal features within every step
+    mixed[4] = torch.randint(-3, 4, (64, 4), generator=g).float() * (code.unit * 0.5)   # lattice ties
+    mixed[5, :, 2:] = 0.0                                # two dead features
+    stress = torch.cat([torch.stack(tiles), mixed, torch.full((1, 64, 4), 1e-3), torch.zeros(1, 64, 4)]).cuda()
+    ref = F.encode_tiles(stress, code, keep, reference=True)
+    fast = F.encode_tiles(stress, code, keep)
+    assert torch.equal(fast, ref)
+    assert F.check_tailbiting(fast, code)
+    # Same tiles through the persistent grid (B above the resident block count), in a shuffled order.
+    perm = torch.randperm(stress.shape[0] * 12, generator=g) % stress.shape[0]
+    assert torch.equal(F.encode_tiles(stress[perm.cuda()], code, keep), ref[perm.cuda()])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
     code = F.SYAV_CODES[name]

@@ -210,15 +210,17 @@ not part of this format.
 The default beams need different amounts of shared memory and expansion strategies. For `t2` at `keep = 2048`
 (`dispatch_t2_fast` -> `syav_t2_fast_kern<4096, 512, 2>`), a 512-thread block overlays SMEM (`LayT2Fast`, 49,792 B <= 50,176 B)
 so two blocks stay resident per SM on 99 KB SMEM devices, prefilters candidates with sound unsigned `__dp4a` bounds
+(each lane scans the byte-0-sorted symbols for its own parent and records survivors as one bit each, with the
+threshold folded into the `__dp4a` accumulator, so the scan loop has no warp sync; survivors then drain to the warp queue)
 before exact FP32 scoring (`flush_err4m_t2_fast`) with inline mate-ring deduplication, uses a 32-bin 1-warp threshold
 predictor (`t2_warp_conv32_finalize`) overlapped with setup, and selects top-K survivors via a 512-bin parallel histogram
 (`select_beam_t2_fast`). A `t3` block at `keep = 128` keeps only the 128 parents it needs, leaving room for more
 independent tiles per SM.
 
-| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4702–4779`) |
+| Path in `gptqmodel_ext/exllamav3/quant/fitq_syav.cu` at `ed6f4d04c` | Current `dispatch_ks` (`fitq_syav.cu:4683–4761`) |
 | --- | --- |
-| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4768–4770`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<4096, 512, 2>` -> `syav_t2_fast_kern` (49,792 B SMEM, 2 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
-| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4708–4709`). |
+| t2, lines 3073–3079: 5120 hit slots at 1 block/SM (`NT=1024`) in `syav_fused_kern` | `fitq_syav.cu:4749–4751`: `K == 2048` (with no fused decode/diff/s_row) dispatches `dispatch_t2_fast<4096, 512, 2>` -> `syav_t2_fast_kern` (49,792 B SMEM, 2 blocks/SM on SM121, 64 regs, 0 spills in hot helpers) whenever `LayT2Fast::total <= di.max_smem`; otherwise falls back to `syav_fused_kern`. |
+| t3, lines 3012–3013: 128 parents and 512 hit slots (`NT=256`, 4 blocks/SM) | Unchanged (`fitq_syav.cu:4689–4690`). |
 
 ```mermaid
 flowchart TD

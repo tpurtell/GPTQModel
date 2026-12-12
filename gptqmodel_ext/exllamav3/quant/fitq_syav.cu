@@ -3010,12 +3010,14 @@ __device__ __forceinline__ float t2_compute_dp_c_offset(FixedT2Fast* F, float T)
   return 2.0f * d * sqrtf(B_max) + d * d + 2.5f - F->clamp_sq_lo;
 }
 
-__device__ __forceinline__ int t2_dp4a_thr_linear(
+// Negated integer prefilter threshold of one parent: a symbol survives when
+// dp4a(w, w) - 2 dp4a(w, c) + nthr < 0. Parents without the integer bound pass everything.
+__device__ __forceinline__ int t2_dp4a_nthr(
     float T, float M, bool use_dp4a, float inv_u_sq_hi, float dp_c_offset, int q_sq_sum) {
-  if (!use_dp4a) return 0x7FFFFFFF;
+  if (!use_dp4a) return -0x3FFFFFFF;
   const float lim = fmaf(__fsub_ru(T, M), inv_u_sq_hi, dp_c_offset);
-  if (!(lim > 0.0f)) return -0x70000000;
-  return __float2int_ru(lim) - q_sq_sum;
+  if (!(lim > 0.0f)) return 0x40000000;
+  return q_sq_sum - __float2int_ru(lim);
 }
 
 template <bool FREE0>
@@ -3598,6 +3600,10 @@ __device__ __noinline__ void eval_hits_t2_fast() {
   const uint32_t c_pack = F->c_pack;
   const int q_sq_sum = F->q_sq_sum;
   const float inv_u_sq_hi = F->inv_unit_sq_hi;
+  // Keeps the 0x11 of the SyAv word out of constant folding: one multiply-add instead of shift and two adds.
+  uint32_t c17 = 0x11u, cm2 = 0xFFFFFFFEu;
+  asm("" : "+r"(c17));
+  asm("" : "+r"(cm2));
 
   const uint32_t qlow_off = t2_smem_off(L::qlow_base() + wid * 64);
   const uint32_t ro_sc_off = t2_smem_off(F->ro_sc);
@@ -3608,28 +3614,6 @@ __device__ __noinline__ void eval_hits_t2_fast() {
   const int n_tasks = n_pwarps + n_split;
 
   int q_head = 0, qn = 0;
-
-  auto drain_u32 = [&](uint32_t& hb, uint32_t jb_sh) __attribute__((always_inline)) {
-    #pragma unroll 1
-    while (true) {
-      const unsigned m = __ballot_sync(FULL, hb != 0u);
-      if (!m) break;
-      const int np = __popc(m);
-      if (hb) {
-        const uint32_t ki = hb & 0xFFu;
-        hb >>= 8;
-        const uint32_t val = jb_sh | (uint32_t)F->ro[ki - 1u];
-        const uint32_t slot = ((uint32_t)(q_head + qn + __popc(m & lt)) & 63u) << 2;
-        t2_st_smem_u32(qlow_off + slot, val);
-      }
-      qn += np;
-      if (qn >= 32) {
-        flush_err4m_t2_fast<BUF_V, NT>(q_head, 32, wid);
-        q_head ^= 32;
-        qn -= 32;
-      }
-    }
-  };
 
   #pragma unroll 1
   while (true) {
@@ -3670,76 +3654,73 @@ __device__ __noinline__ void eval_hits_t2_fast() {
     const bool lane_act = (j < Kcur);
     const uint32_t jb_sh = (uint32_t)j << 8;
     const uint32_t hi = lane_act ? (bG[j] * Cp8) : 0u;
-    const int thr_j = lane_act ? t2_dp4a_thr_linear(T, bM[j], use_dp4a, inv_u_sq_hi, dp_c_offset, q_sq_sum) : -0x70000000;
+    const int nthr = lane_act ? t2_dp4a_nthr(T, bM[j], use_dp4a, inv_u_sq_hi, dp_c_offset, q_sq_sum) : 0x40000000;
 
-    const int k_end4 = ((k_end > 252) ? 252 : k_end) & ~3;
-    int k = k_beg;
-    uint32_t hb0 = 0u, hb1 = 0u;
-
-    if (k < k_end4) {
-      uint32_t sc_off = ro_sc_off + ((uint32_t)k << 2);
-      int rem = (k_end4 - k) >> 2;
-      uint32_t kp = (uint32_t)(k + 1) | ((uint32_t)(k + 2) << 8) | ((uint32_t)(k + 3) << 16) | ((uint32_t)(k + 4) << 24);
-      asm("" : "+r"(kp));
-      uint4 sc4 = t2_ld_smem_u4(sc_off);
-
+    // Every lane scans the task's byte-0-sorted symbols for its own parent, four per iteration, and records the
+    // prefilter survivors as one bit each, so the loop needs no warp sync. k_beg is a multiple of 4, so the
+    // last iteration may read symbols past k_end (never past the 256 of the table); those bits are masked off below.
+    uint32_t sc_off = ro_sc_off + ((uint32_t)k_beg << 2);
+    auto scan8 = [&](int n_it) __attribute__((always_inline)) -> uint32_t {
+      uint32_t hm = 0u;
       #pragma unroll 1
-      while (true) {
+      for (int it = 0; it < n_it; it++) {
+        const uint4 sc4 = t2_ld_smem_u4(sc_off);
         sc_off += 16u;
-        const uint4 sc_next = t2_ld_smem_u4(sc_off);
-
-        const uint32_t r0 = sc4.x + hi;
-        const uint32_t r1 = sc4.y + hi;
-        const uint32_t r2 = sc4.z + hi;
-        const uint32_t r3 = sc4.w + hi;
-        const uint32_t w0 = syav_word(r0, M1);
-        const uint32_t w1 = syav_word(r1, M1);
-        const uint32_t w2 = syav_word(r2, M1);
-        const uint32_t w3 = syav_word(r3, M1);
-
-        const int d0 = (int)__dp4a(w0, w0, 0u) + (-2) * (int)__dp4a(w0, c_pack, 0u);
-        const int d1 = (int)__dp4a(w1, w1, 0u) + (-2) * (int)__dp4a(w1, c_pack, 0u);
-        const int d2 = (int)__dp4a(w2, w2, 0u) + (-2) * (int)__dp4a(w2, c_pack, 0u);
-        const int d3 = (int)__dp4a(w3, w3, 0u) + (-2) * (int)__dp4a(w3, c_pack, 0u);
-
-        if (d0 < thr_j) hb0 = __byte_perm(hb0, kp, 0x2104u);
-        if (d1 < thr_j) hb1 = __byte_perm(hb1, kp, 0x2105u);
-        if (d2 < thr_j) hb0 = __byte_perm(hb0, kp, 0x2106u);
-        if (d3 < thr_j) hb1 = __byte_perm(hb1, kp, 0x2107u);
-
-        rem--;
-        const uint32_t thr_hb = (rem == 0) ? 1u : 0x00010000u;
-        if (__any_sync(FULL, (hb0 | hb1) >= thr_hb)) {
-          if (__any_sync(FULL, hb0 >= thr_hb)) drain_u32(hb0, jb_sh);
-          if (__any_sync(FULL, hb1 >= thr_hb)) drain_u32(hb1, jb_sh);
-        }
-        if (rem == 0) break;
-        sc4 = sc_next;
-        kp += 0x04040404u;
+        const uint32_t r0 = sc4.x + hi, r1 = sc4.y + hi, r2 = sc4.z + hi, r3 = sc4.w + hi;
+        const uint32_t w0 = (r0 & M1) * c17 + r0;
+        const uint32_t w1 = (r1 & M1) * c17 + r1;
+        const uint32_t w2 = (r2 & M1) * c17 + r2;
+        const uint32_t w3 = (r3 & M1) * c17 + r3;
+        const uint32_t s0 = __dp4a(w0, c_pack, 0u) * cm2 + __dp4a(w0, w0, (unsigned)nthr);
+        const uint32_t s1 = __dp4a(w1, c_pack, 0u) * cm2 + __dp4a(w1, w1, (unsigned)nthr);
+        const uint32_t s2 = __dp4a(w2, c_pack, 0u) * cm2 + __dp4a(w2, w2, (unsigned)nthr);
+        const uint32_t s3 = __dp4a(w3, c_pack, 0u) * cm2 + __dp4a(w3, w3, (unsigned)nthr);
+        hm = (hm << 1) | (s0 >> 31);
+        hm = (hm << 1) | (s1 >> 31);
+        hm = (hm << 1) | (s2 >> 31);
+        hm = (hm << 1) | (s3 >> 31);
       }
-      k = k_end4;
-    }
+      return hm;
+    };
 
     #pragma unroll 1
-    while (k < k_end) {
-      const uint32_t wv = syav_word(F->ro_sc[k] + hi, M1);
-      const int dv = (int)__dp4a(wv, wv, 0u) + (-2) * (int)__dp4a(wv, c_pack, 0u);
-      const bool hv = (dv < thr_j);
-      const unsigned mv = __ballot_sync(FULL, hv);
-      if (mv) {
-        const int np = __popc(mv);
-        if (hv) {
-          const uint32_t slot = ((uint32_t)(q_head + qn + __popc(mv & lt)) & 63u) << 2;
+    for (int kc = k_beg; kc < k_end; kc += 64) {
+      // Up to 64 symbols per lane: survivor q of [kc, kc + 32) is bit 31 - q of hmA, of [kc + 32, kc + 64) of hmB.
+      const int left = k_end - kc;
+      const int nA = (left >= 32) ? 8 : ((left + 3) >> 2);
+      const int nB = (left >= 64) ? 8 : ((left > 32) ? ((left - 32 + 3) >> 2) : 0);
+      uint32_t hmA = scan8(nA);
+      hmA <<= (32 - 4 * nA);
+      if (left < 32) hmA &= ~(0xFFFFFFFFu >> left);
+      uint32_t hmB = 0u;
+      if (nB > 0) {
+        hmB = scan8(nB);
+        hmB <<= (32 - 4 * nB);
+        if (left < 64) hmB &= ~(0xFFFFFFFFu >> (left - 32));
+      }
+
+      // Move the survivors to the warp queue, one per lane and round; 32 queued candidates are scored exactly.
+      #pragma unroll 1
+      while (true) {
+        const unsigned m = __ballot_sync(FULL, (hmA | hmB) != 0u);
+        if (!m) break;
+        if ((hmA | hmB) != 0u) {
+          const bool fromA = (hmA != 0u);
+          const uint32_t cur = fromA ? hmA : hmB;
+          const int q = __clz(cur);
+          const uint32_t rest = cur & ~(0x80000000u >> q);
+          if (fromA) hmA = rest; else hmB = rest;
+          const int k = kc + q + (fromA ? 0 : 32);
+          const uint32_t slot = ((uint32_t)(q_head + qn + __popc(m & lt)) & 63u) << 2;
           t2_st_smem_u32(qlow_off + slot, jb_sh | (uint32_t)F->ro[k]);
         }
-        qn += np;
+        qn += __popc(m);
         if (qn >= 32) {
           flush_err4m_t2_fast<BUF_V, NT>(q_head, 32, wid);
           q_head ^= 32;
           qn -= 32;
         }
       }
-      k++;
     }
   }
 
