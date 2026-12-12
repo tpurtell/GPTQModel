@@ -329,6 +329,54 @@ def test_cuda_default_beam_expert_batch_matches_golden(name):
     assert torch.equal(states.cpu(), gold.repeat(64, 1))
 
 
+def _default_beam_targets(code, n_random):
+    g = torch.Generator().manual_seed(20261211)
+    q = torch.randperm(256, generator=g).reshape(64, 4).double()
+    levels = ((q - code.centre) * code.unit).float()
+    mid = ((q.clamp_max(254) + 0.5 - code.centre) * code.unit).float()
+    # Compute each threshold in double, then straddle its nearest fp32 input by one ULP.
+    edges = []
+    for x in (levels, mid):
+        edges.extend([torch.nextafter(x, x - 1), x, torch.nextafter(x, x + 1)])
+
+    # Pass 1 begins at row 32. Keep the golden first step, then force overflow
+    # with a full beam at row 33. All byte residuals round to 2**28 in fp32,
+    # and adding any first-step cost to 2**58 rounds back to 2**58. A threshold
+    # admitting one hit admits all 128 * 4096 at t3, forcing the mate retry.
+    overflow = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))[0]
+    overflow[33] = 2**28
+
+    lattice = torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25
+    cases = torch.stack([overflow, torch.zeros_like(mid), mid.sign() * 0,
+                         *[torch.full_like(mid, v) for v in (-2.5, -0.25, 0.25, 2.5)],
+                         *edges, lattice, lattice[:4].repeat(16, 1), mid * 1e-6, mid * 1e4])
+    return torch.cat([cases, torch.randn(n_random, 64, 4, generator=g)])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("name", ["t2", "t3"])
+def test_cuda_default_beam_stress_matches_reference(name):
+    """The t2 5120-slot path runs only where two_blk_fits is false and opt-in shared memory suffices."""
+    code = F.SYAV_CODES[name]
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    X = _default_beam_targets(code, max(2 * sm, 512 if name == "t2" else 0)).cuda()
+    states = F.encode_tiles(X, code, code.default_keep)
+    ref = F.encode_tiles(X, code, code.default_keep, reference=True)
+    torch.testing.assert_close(states, ref, rtol=0, atol=0)
+    assert F.check_tailbiting(states, code)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_default_beam_t3_dispatch_boundary():
+    """Changing from B=SM to B=SM+1 must preserve all states of the shared tiles."""
+    code = F.SYAV_CODES["t3"]
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    X = _default_beam_targets(code, sm + 1)[:sm + 1].cuda()
+    small = F.encode_tiles(X[:sm], code, code.default_keep)
+    large = F.encode_tiles(X, code, code.default_keep)
+    torch.testing.assert_close(small, large[:sm], rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
