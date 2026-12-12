@@ -5,6 +5,10 @@
 // sha256 44e1f1251968cbb6932688d47ddd3629401b35ac989af2bfb6779232265542c8), licensed under the Apache License,
 // Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, including launch and kernel changes:
 //   - specialize the common t2 and t3 beam widths without changing scoring, selection, or retry semantics;
+//   - t2 beams above 1024 (Lay::RINGS) link the parents of each successor bucket in a ring every step and expand
+//     ring leaders only, against per-run byte-0+1 survivor lists, so successors are deduplicated where they are
+//     made; their hit buffer lives in device memory (Lay::GBUF) so that two 512-thread blocks share an SM whose
+//     shared memory holds one block of the old layout;
 //   - <torch/extension.h> replaced by <torch/torch.h> (this extension registers torch.ops, not a pybind module);
 //   - the host entry point `encode_tiles` is renamed fitq_syav_encode_tiles and declared in fitq_syav.cuh, without
 //     its optional fused-decode and status-accumulator outputs; `clear_workspace` is renamed
@@ -126,6 +130,7 @@ struct SyAvFusedArgs {
 struct KernelIO {
   const float* X;
   uint32_t* bt_pool;
+  unsigned long long* hit_pool;  // per-block hit buffers of the layouts that keep them off shared memory
   int64_t* states_out;
   float* dec_out;          // optional fp32 decoded output (scaled when s_row != nullptr)
   float* diff_out;         // optional contiguous [B, 16, 16] fp32 diff = __fsub_rn(X_raw, dec_out)
@@ -253,6 +258,11 @@ struct Lay {
   static constexpr int HHB = (HS == 512) ? 9 : (HS == 1024) ? 10 : ((HS == 2048) ? 11 : 12);
   static constexpr int RMAX = (BUF + NT - 1) / NT;
   static constexpr int RB = (KM + NT - 1) / NT;
+  // t2 at the widest beam expands ring leaders only (see eval_hits): parents that share a successor bucket are
+  // linked in a ring every step, one leader per ring is bucketed by cl, and a warp keeps each run's byte-0+1
+  // survivors in a private LCAP-entry list.
+  static constexpr bool RINGS = (KS == 8 && KM == 2048);
+  static constexpr int LCAP = 64;
   using sym_t = typename std::conditional<(KS == 8), uint8_t, uint16_t>::type;
 
   static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -262,7 +272,10 @@ struct Lay {
   static constexpr int o_bG = up(o_xs + NMAX * 16);
   static constexpr int o_bM = up(o_bG + KM * 4);
   static constexpr int o_buf = up(o_bM + KM * 4);
-  static constexpr int o_head = up(o_buf + BUF * 8);
+  // RINGS layouts keep the hit buffer in a per-block slice of device memory (KernelIO::hit_pool), so that two
+  // 512-thread blocks fit one SM's shared memory; every other layout keeps it at o_buf.
+  static constexpr bool GBUF = RINGS;
+  static constexpr int o_head = up(o_buf + (GBUF ? 0 : BUF * 8));
   static constexpr int o_ring = up(o_head + head_bytes);
   static constexpr int o_perm = up(o_ring + KM * 2);
   static constexpr int o_lst_e_min = up(o_perm + KM * 2);
@@ -271,7 +284,9 @@ struct Lay {
   static constexpr int o_lst_s = o_lst_e + NW * CAP * 4;
   static constexpr int u_eval = up(o_lst_s + NW * CAP * (int)sizeof(sym_t));
   static constexpr int u_hhead = up(o_lst_e + HS * 4);
-  static constexpr int total = (u_eval > u_hhead) ? u_eval : u_hhead;
+  static constexpr int u_lists = RINGS ? up(o_lst_e + NW * LCAP * 9) : u_eval;
+  static constexpr int o_roff = (u_lists > u_hhead) ? u_lists : u_hhead;
+  static constexpr int total = up(o_roff + (RINGS ? N_CL * 2 : 0));
   static_assert(o_ring - o_head >= BUF * 2, "head must fit BUF u16s for dedup nxt");
   static_assert(o_lst_e - o_head >= BUF * 4, "head+ring+perm must fit BUF u32s for select_beam sel_u");
   static_assert(total - o_lst_e >= 512 * 4, "lst_e region must fit 512-bin ccur / predict_T scratch");
@@ -289,6 +304,10 @@ struct Lay {
   static __device__ __forceinline__ int* ccur() { return reinterpret_cast<int*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ int* hhead() { return reinterpret_cast<int*>(g_smem + o_lst_e); }
   static __device__ __forceinline__ uint16_t* nxt() { return reinterpret_cast<uint16_t*>(g_smem + o_head); }
+  static __device__ __forceinline__ float* rl_e() { return reinterpret_cast<float*>(g_smem + o_lst_e); }
+  static __device__ __forceinline__ uint32_t* rl_sc() { return reinterpret_cast<uint32_t*>(g_smem + o_lst_e + NW * LCAP * 4); }
+  static __device__ __forceinline__ uint8_t* rl_s() { return g_smem + o_lst_e + NW * LCAP * 8; }
+  static __device__ __forceinline__ uint16_t* roff() { return reinterpret_cast<uint16_t*>(g_smem + o_roff); }
 
   static __device__ __forceinline__ uint32_t hit_u(uint32_t low) {
     return ((bG()[low >> KS] & MASK_B) << KS) | (low & SYM_MASK);
@@ -446,6 +465,53 @@ __device__ __forceinline__ void scan_hist256(Fixed* const F, int need, int lane)
   }
 }
 
+template <int KS, int KM, int BUF_V, int NT, int CAP, int HS>
+__device__ __forceinline__ void build_rings(int Kcur) {
+  using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
+  constexpr int HB = L::HB;
+  constexpr int RB = L::RB;
+  const int tid = threadIdx.x;
+  for (int hh = tid; hh < KM; hh += NT) L::head()[hh] = -1;
+  __syncthreads();
+  const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
+  for (int j = tid; j < Kcur_u; j += NT) {
+    if (j < Kcur) {
+      const uint32_t bk = L::bG()[j] & L::MASK_B;
+      L::ring()[j] = (uint16_t)atomicExch(&L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))], j);
+    }
+  }
+  __syncthreads();
+  uint16_t rj[RB];
+  #pragma unroll
+  for (int r = 0; r < RB; r++) {
+    const int j = r * NT + tid;
+    uint32_t out_j = (uint32_t)j;
+    if (j < Kcur) {
+      const uint32_t bk = L::bG()[j] & L::MASK_B;
+      uint32_t pn = (uint32_t)L::ring()[j];
+      while (pn != 0xFFFFu) {
+        if ((L::bG()[pn] & L::MASK_B) == bk) { out_j = pn; break; }
+        pn = (uint32_t)L::ring()[pn];
+      }
+      if (out_j == (uint32_t)j) {
+        pn = (uint32_t)L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))];
+        while (pn != (uint32_t)j) {
+          if ((L::bG()[pn] & L::MASK_B) == bk) { out_j = pn; break; }
+          pn = (uint32_t)L::ring()[pn];
+        }
+      }
+    }
+    rj[r] = (uint16_t)out_j;
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int r = 0; r < RB; r++) {
+    const int j = r * NT + tid;
+    if (j < Kcur) L::ring()[j] = rj[r];
+  }
+  __syncthreads();
+}
+
 // Per-step setup: sort the 100 distinct SyAv byte-0 values in warp 0, compute exact dm1/dm2/dm3 over all
 // 256 byte values, scatter ro[256] / e0s[256] / e0lb_chunk[], and bucket the beam by (cl << TIER_BITS) | tier.
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS>
@@ -455,6 +521,34 @@ __device__ __forceinline__ void prepare_step(
   Fixed* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const float x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
+
+  // RINGS: link the parents of every successor bucket and keep, per thread, a mask of its ring leaders (the member
+  // with the lowest (M, g)); only leaders are bucketed below.
+  unsigned leadm = ~0u;
+  if constexpr (L::RINGS) {
+    if (!free0 && Kcur > 1) {
+      build_rings<KS, KM, BUF_V, NT, CAP, HS>(Kcur);
+      leadm = 0u;
+      #pragma unroll
+      for (int r = 0; r < L::RB; r++) {
+        const int j = r * NT + tid;
+        if (j < Kcur) {
+          bool lead = true;
+          uint32_t m = (uint32_t)L::ring()[j];
+          if (m != (uint32_t)j) {
+            const uint32_t mj = __float_as_uint(L::bM()[j]);
+            const uint32_t gj = L::bG()[j];
+            do {
+              const uint32_t mb = __float_as_uint(L::bM()[m]);
+              if (mb < mj || (mb == mj && L::bG()[m] < gj)) { lead = false; break; }
+              m = (uint32_t)L::ring()[m];
+            } while (m != (uint32_t)j);
+          }
+          if (lead) leadm |= 1u << r;
+        }
+      }
+    }
+  }
 
   int* const ccur = L::ccur();
   for (int i = tid; i < L::N_PERM_BINS; i += NT) ccur[i] = 0;
@@ -482,8 +576,8 @@ __device__ __forceinline__ void prepare_step(
   const float Mmin_cur = F->Mmin;
   const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
   if (!free0 && Kcur > 1) {
-    for (int j = tid; j < Kcur_u; j += NT) {
-      if (j < Kcur) {
+    for (int j = tid, r = 0; j < Kcur_u; j += NT, r++) {
+      if (j < Kcur && ((leadm >> r) & 1u)) {
         int bin = (int)(L::bG()[j] & L::CL_MASK);
         if constexpr (L::TIER_BITS > 0) {
           const int mt = min(L::N_TIERS - 1, max(0, (int)((L::bM()[j] - Mmin_cur) * inv_m)));
@@ -584,8 +678,8 @@ __device__ __forceinline__ void prepare_step(
     if (Kcur == 1) {
       if (tid == 0) L::perm()[0] = 0;
     } else {
-      for (int j = tid; j < Kcur_u; j += NT) {
-        if (j < Kcur) {
+      for (int j = tid, r = 0; j < Kcur_u; j += NT, r++) {
+        if (j < Kcur && ((leadm >> r) & 1u)) {
           int bin = (int)(L::bG()[j] & L::CL_MASK);
           if constexpr (L::TIER_BITS > 0) {
             const int mt = min(L::N_TIERS - 1, max(0, (int)((L::bM()[j] - Mmin_cur) * inv_m)));
@@ -597,6 +691,13 @@ __device__ __forceinline__ void prepare_step(
       }
     }
     __syncthreads();
+    if constexpr (L::RINGS) {
+      // The scatter left every bin's end offset in ccur; predict_T reuses that scratch, so keep the run ends.
+      if (Kcur > 1) {
+        for (int i = tid; i < L::N_CL; i += NT) L::roff()[i] = (uint16_t)ccur[i];
+        __syncthreads();
+      }
+    }
   }
 }
 
@@ -808,58 +909,11 @@ __device__ __forceinline__ void predict_T(
   }
 }
 
-template <int KS, int KM, int BUF_V, int NT, int CAP, int HS>
-__device__ __forceinline__ void build_rings(int Kcur) {
-  using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
-  constexpr int HB = L::HB;
-  constexpr int RB = L::RB;
-  const int tid = threadIdx.x;
-  for (int hh = tid; hh < KM; hh += NT) L::head()[hh] = -1;
-  __syncthreads();
-  const int Kcur_u = (Kcur + NT - 1) & ~(NT - 1);
-  for (int j = tid; j < Kcur_u; j += NT) {
-    if (j < Kcur) {
-      const uint32_t bk = L::bG()[j] & L::MASK_B;
-      L::ring()[j] = (uint16_t)atomicExch(&L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))], j);
-    }
-  }
-  __syncthreads();
-  uint16_t rj[RB];
-  #pragma unroll
-  for (int r = 0; r < RB; r++) {
-    const int j = r * NT + tid;
-    uint32_t out_j = (uint32_t)j;
-    if (j < Kcur) {
-      const uint32_t bk = L::bG()[j] & L::MASK_B;
-      uint32_t pn = (uint32_t)L::ring()[j];
-      while (pn != 0xFFFFu) {
-        if ((L::bG()[pn] & L::MASK_B) == bk) { out_j = pn; break; }
-        pn = (uint32_t)L::ring()[pn];
-      }
-      if (out_j == (uint32_t)j) {
-        pn = (uint32_t)L::head()[(int)((bk * 0x9E3779B1u) >> (32 - HB))];
-        while (pn != (uint32_t)j) {
-          if ((L::bG()[pn] & L::MASK_B) == bk) { out_j = pn; break; }
-          pn = (uint32_t)L::ring()[pn];
-        }
-      }
-    }
-    rj[r] = (uint16_t)out_j;
-  }
-  __syncthreads();
-  #pragma unroll
-  for (int r = 0; r < RB; r++) {
-    const int j = r * NT + tid;
-    if (j < Kcur) L::ring()[j] = rj[r];
-  }
-  __syncthreads();
-}
-
 // Unified byte-0+1 run-shared candidate expansion for t2 (KS=8), t2p5 (KS=10), t3 (KS=12).
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int UNR>
 __device__ __forceinline__ void eval_hits(
     const SyAvFusedArgs& a, int Kcur, bool mate, uint32_t Cp,
-    int cbits, uint32_t cmask, uint32_t cval, const float* __restrict__ xt) {
+    int cbits, uint32_t cmask, uint32_t cval, const float* __restrict__ xt, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int BUF = L::BUF;
   Fixed* const F = L::F();
@@ -892,7 +946,7 @@ __device__ __forceinline__ void eval_hits(
           if (hit) {
             const int idx = bw + __popc(bm & below);
             if (idx < BUF) {
-              L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | (unsigned long long)(uint32_t)s;
+              hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | (unsigned long long)(uint32_t)s;
             }
           }
         }
@@ -902,36 +956,128 @@ __device__ __forceinline__ void eval_hits(
     return;
   }
 
-  // For t2 a warp can keep all 256 symbols' byte-0 errors and products
-  // in registers. Reuse them across parents, skipping every remaining
-  // chunk once its monotone lower bound reaches the exact threshold.
-  if constexpr (KS == 8 && KM == 2048 && NT == 1024) {
-    if (!mate && !cbits) {
-      float e0[8];
-      uint32_t sc[8];
-      #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        e0[k] = F->e0s[k * 32 + lane];
-        sc[k] = F->ro[k * 32 + lane] * Cp;
+  // t2 at the widest beam (RINGS): every parent ring has one leader in perm[], bucketed by cl. Each warp takes an
+  // equal contiguous share of the leaders and walks it one cl run at a time, at most 32 leaders per batch. For a
+  // batch it builds the list of symbols whose byte-0+1 error can still reach T under the batch's lowest M (byte 1
+  // depends on cl and the symbol only). One lane holds one list entry, so a leader costs one pass over a full
+  // list: bytes 2+3 for the leader, byte 3 again for each ring mate (mates share bytes 0..2), keeping the best of
+  // the ring by (cost, M, g). A successor is therefore emitted once, already deduplicated.
+  if constexpr (L::RINGS) {
+    float* const my_e = L::rl_e() + wid * L::LCAP;
+    uint32_t* const my_sc = L::rl_sc() + wid * L::LCAP;
+    uint8_t* const my_s = L::rl_s() + wid * L::LCAP;
+    const uint16_t* const roff = L::roff();
+    const int nlead = (int)roff[L::N_CL - 1];
+    const int p1 = ((wid + 1) * nlead) / L::NW;
+    int p = (wid * nlead) / L::NW;
+    while (p < p1) {
+      const uint32_t cl = L::bG()[L::perm()[p]] & L::CL_MASK;
+      const int nv = min(32, min(p1, (int)roff[cl]) - p);
+      const uint32_t clrCp = (cl << KS) * Cp;
+      uint32_t j = 0u, hi = 0u, rg = 0u;
+      float M = QINF;
+      if (lane < nv) {
+        j = (uint32_t)L::perm()[p + lane];
+        hi = (L::bG()[j] << KS) * Cp;
+        M = L::bM()[j];
+        rg = (uint32_t)L::ring()[j];
       }
-      for (int j = wid; j < Kcur; j += L::NW) {
-        const uint32_t hi = (L::bG()[j] << 8) * Cp;
-        const float M = L::bM()[j];
-        #pragma unroll
-        for (int k = 0; k < 8; k++) {
-          if (!(M + F->e0lb_chunk[k] < T)) break;
-          const uint32_t w = syav_word(sc[k] + hi, a.M1);
-          const float cost = M + err123m(w, e0[k], x1, x2, x3, a.K256, a.u256);
+      p += nv;
+      const float mm = warp_min(M);
+      int k = 0, np = 0;
+      while (true) {
+        while (np < 32 && k < L::N_CH) {
+          if (!(mm + F->e0lb_chunk[k] < T)) { k = L::N_CH; break; }
+          const int pos = k * 32 + lane;
+          const uint32_t r0 = (uint32_t)F->ro[pos];
+          const uint32_t sc = r0 * Cp;
+          const uint32_t w16 = syav_word(sc + clrCp, a.M1);
+          const float d1 = fmaf(-t256m<1>(w16, a.K256), a.u256, x1);
+          const float e01 = fmaf(d1, d1, F->e0s[pos]);
+          const bool pass = (mm + fmaf(dm3, dm3, fmaf(dm2, dm2, e01)) < T);
+          const unsigned pm = __ballot_sync(FULL, pass);
+          if (pass) {
+            const int o = np + __popc(pm & below);
+            my_e[o] = e01;
+            my_sc[o] = sc;
+            my_s[o] = (uint8_t)r0;
+          }
+          np += __popc(pm);
+          k++;
+        }
+        if (np == 0) break;
+        __syncwarp(FULL);
+        float le = QINF;
+        uint32_t ls = 0u, lsym = 0u;
+        if (lane < np) {
+          le = my_e[lane];
+          ls = my_sc[lane];
+          lsym = (uint32_t)my_s[lane];
+        }
+        // No leader or mate whose M + lb reaches T can place any entry of this list under T.
+        const float lb = fmaf(dm3, dm3, fmaf(dm2, dm2, warp_min(le)));
+        unsigned am = __ballot_sync(FULL, M + lb < T);
+        while (am) {
+          const int q = __ffs(am) - 1;
+          am &= am - 1u;
+          const float Mq = __shfl_sync(FULL, M, q);
+          const uint32_t jq = __shfl_sync(FULL, j, q);
+          const uint32_t rq = __shfl_sync(FULL, rg, q);
+          const uint32_t w = syav_word(ls + __shfl_sync(FULL, hi, q), a.M1);
+          const float d2 = fmaf(-t256m<2>(w, a.K256), a.u256, x2);
+          const float e2 = fmaf(d2, d2, le);
+          float cost = Mq + err3m(w, e2, x3, a.K256, a.u256);
+          uint32_t bj = jq;
+          if (rq != jq) {
+            uint32_t m = rq;
+            do {
+              const float Mm = L::bM()[m];
+              if (Mm + lb < T) {
+                const uint32_t gm = L::bG()[m];
+                const uint32_t wm = syav_word(ls + (gm << KS) * Cp, a.M1);
+                const float cm = Mm + err3m(wm, e2, x3, a.K256, a.u256);
+                if (cm < cost) {
+                  cost = cm;
+                  bj = m;
+                } else if (cm == cost && cm < T) {
+                  // A cost tie inside the ring (rare): the parent with the lower (M, g) keeps the successor.
+                  const uint32_t mb = __float_as_uint(Mm), cb = __float_as_uint(L::bM()[bj]);
+                  if (mb < cb || (mb == cb && gm < L::bG()[bj])) bj = m;
+                }
+              }
+              m = (uint32_t)L::ring()[m];
+            } while (m != jq);
+          }
           if (cost < T) {
-            const uint32_t s = F->ro[k * 32 + lane];
-            const int i = atomicAdd(&F->cnt, 1);
-            if (i < BUF) L::buf()[i] = ((unsigned long long)__float_as_uint(cost) << 32) | ((j << 8) | s);
+            const int idx = atomicAdd(&F->cnt, 1);
+            if (idx < BUF) {
+              hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                              (unsigned long long)((bj << KS) | lsym);
+            }
           }
         }
+        if (np > 32) {
+          np -= 32;
+          float ce = 0.0f;
+          uint32_t cs = 0u, cy = 0u;
+          if (lane < np) {
+            ce = my_e[32 + lane];
+            cs = my_sc[32 + lane];
+            cy = (uint32_t)my_s[32 + lane];
+          }
+          __syncwarp(FULL);
+          if (lane < np) {
+            my_e[lane] = ce;
+            my_sc[lane] = cs;
+            my_s[lane] = (uint8_t)cy;
+          }
+        } else {
+          np = 0;
+        }
       }
-      __syncthreads();
-      return;
     }
+    __syncthreads();
+    return;
   }
 
   float* const my_e = L::lst_e() + wid * CAP;
@@ -1056,7 +1202,7 @@ __device__ __forceinline__ void eval_hits(
                   const float cost = Mb + err23m(w, my_e[i], x2, x3, a.K256, a.u256);
                   if (src < nv && si + off < lst_n && cost < T) {
                     const int idx = atomicAdd(&F->cnt, 1);
-                    if (idx < BUF) L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | ((jb << KS) | s);
+                    if (idx < BUF) hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) | ((jb << KS) | s);
                   }
                 }
               }
@@ -1155,7 +1301,7 @@ __device__ __forceinline__ void eval_hits(
                     if (hit) {
                       const int idx = bw + __popc(hm & below);
                       if (idx < BUF) {
-                        L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                        hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
                                         (unsigned long long)((jb << KS) | s);
                       }
                     }
@@ -1346,7 +1492,7 @@ __device__ __forceinline__ void eval_hits(
                   if (hit) {
                     const int idx = atomicAdd(&F->cnt, 1);
                     if (idx < BUF) {
-                      L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                      hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
                                       (unsigned long long)((jb << KS) | s);
                     }
                   }
@@ -1359,7 +1505,7 @@ __device__ __forceinline__ void eval_hits(
                     if (hit) {
                       const int idx = bw + __popc(hm & below);
                       if (idx < BUF) {
-                        L::buf()[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
+                        hb[idx] = ((unsigned long long)__float_as_uint(cost) << 32) |
                                         (unsigned long long)((jb << KS) | s);
                       }
                     }
@@ -1380,7 +1526,7 @@ __device__ __forceinline__ void eval_hits(
 
 // Exact successor dedup: lowest cost, then lower parent cost M, then smaller parent group g.
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS>
-__device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
+__device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int HHB = L::HHB;
   Fixed* const F = L::F();
@@ -1392,7 +1538,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
     __syncthreads();
     for (int i = tid; i < cnt_u; i += NT) {
       if (i < cnt) {
-        const uint32_t u = L::hit_u((uint32_t)L::buf()[i]);
+        const uint32_t u = L::hit_u((uint32_t)hb[i]);
         L::nxt()[i] = (uint16_t)atomicExch(&L::hhead()[(int)((u * 0x9E3779B1u) >> (32 - HHB))], i);
       }
     }
@@ -1403,7 +1549,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
     uint32_t l_min = 0x7F800000u, l_max = 0u;
     for (int i = tid, r = 0; i < cnt_u; i += NT, r++) {
       if (i < cnt) {
-        const unsigned long long kv = L::buf()[i];
+        const unsigned long long kv = hb[i];
         const uint32_t low = (uint32_t)kv;
         const uint32_t cost = (uint32_t)(kv >> 32);
         const uint32_t j1 = low >> KS;
@@ -1414,7 +1560,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
         if (!(p == i && L::nxt()[i] == 0xFFFFu)) {
           while (p >= 0) {
             if (p != i) {
-              const unsigned long long kv2 = L::buf()[p];
+              const unsigned long long kv2 = hb[p];
               const uint32_t low2 = (uint32_t)kv2;
               if (((low2 ^ low) & L::SYM_MASK) == 0u) {
                 const uint32_t j2 = low2 >> KS;
@@ -1458,7 +1604,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
     }
     __syncthreads();
     for (int i = tid, r = 0; i < cnt_u; i += NT, r++) {
-      if (i < cnt && ((dropm >> r) & 1u)) L::buf()[i] = ~0ull;
+      if (i < cnt && ((dropm >> r) & 1u)) hb[i] = ~0ull;
     }
     __syncthreads();
     return cnt - F->ndrop;
@@ -1467,7 +1613,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
   uint32_t l_min = 0x7F800000u, l_max = 0u;
   for (int i = tid; i < cnt_u; i += NT) {
     if (i < cnt) {
-      const uint32_t uc = (uint32_t)(L::buf()[i] >> 32);
+      const uint32_t uc = (uint32_t)(hb[i] >> 32);
       l_min = min(l_min, uc);
       l_max = max(l_max, uc);
     }
@@ -1490,7 +1636,7 @@ __device__ __forceinline__ int dedup_and_minmax(int cnt, bool mate) {
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, bool FREE0>
 __device__ __forceinline__ bool select_beam(
     int cnt, int nu, int K, int anc_mode,
-    uint32_t* __restrict__ bt_or_anc_nxt, const uint32_t* __restrict__ anc_cur) {
+    uint32_t* __restrict__ bt_or_anc_nxt, const uint32_t* __restrict__ anc_cur, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int RMAX = L::RMAX;
   Fixed* const F = L::F();
@@ -1518,7 +1664,7 @@ __device__ __forceinline__ bool select_beam(
       while (true) {
         for (int i = tid; i < cnt_u; i += NT) {
           if (i < cnt) {
-            const unsigned long long kv = L::buf()[i];
+            const unsigned long long kv = hb[i];
             if (kv != ~0ull) {
               const uint32_t uc = (uint32_t)(kv >> 32);
               if (uc >= edge_lo && ((uc - edge_lo) >> sh) < (uint32_t)NBIN) {
@@ -1548,7 +1694,7 @@ __device__ __forceinline__ bool select_beam(
       if (m_eb <= 64) {
         for (int i = tid; i < cnt_u; i += NT) {
           if (i < cnt) {
-            const unsigned long long kv = L::buf()[i];
+            const unsigned long long kv = hb[i];
             if (kv != ~0ull) {
               const uint32_t uc = (uint32_t)(kv >> 32);
               if (uc >= edge_lo && ((uc - edge_lo) >> sh) == 0u) {
@@ -1577,7 +1723,7 @@ __device__ __forceinline__ bool select_beam(
           __syncthreads();
           for (int i = tid; i < cnt_u; i += NT) {
             if (i < cnt) {
-              const unsigned long long kv = L::buf()[i];
+              const unsigned long long kv = hb[i];
               if (kv != ~0ull) {
                 const uint32_t uc = (uint32_t)(kv >> 32);
                 if (uc == edge_lo) {
@@ -1604,7 +1750,7 @@ __device__ __forceinline__ bool select_beam(
         } else {
           for (int i = tid; i < cnt_u; i += NT) {
             if (i < cnt) {
-              const unsigned long long kv = L::buf()[i];
+              const unsigned long long kv = hb[i];
               if (kv != ~0ull) {
                 const uint32_t uc = (uint32_t)(kv >> 32);
                 if (uc == edge_lo) {
@@ -1638,7 +1784,7 @@ __device__ __forceinline__ bool select_beam(
   uint32_t l_min = 0x7F800000u, l_max = 0u;
   for (int i = tid, r = 0; i < cnt_u; i += NT, r++) {
     if (i < cnt) {
-      const unsigned long long kv = L::buf()[i];
+      const unsigned long long kv = hb[i];
       if (kv != ~0ull) {
         const uint32_t uc = (uint32_t)(kv >> 32);
         const uint32_t uv = get_u((uint32_t)kv);
@@ -1684,7 +1830,7 @@ __device__ __forceinline__ bool select_beam(
       if (sel) {
         const int k = bw + __popc(bb & below);
         if (k < K) {
-          const unsigned long long kv = L::buf()[i];
+          const unsigned long long kv = hb[i];
           const uint32_t uv = sel_u[i];
           L::bG()[k] = uv;
           L::bM()[k] = __uint_as_float((uint32_t)(kv >> 32));
@@ -1707,7 +1853,7 @@ __device__ __forceinline__ bool select_beam(
 // byte-0/1 pruning over s16 in [0, 65536) and parallel high-byte expansion.
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS>
 __device__ __forceinline__ bool free_first_step(
-    const SyAvFusedArgs& a, int K, const float* __restrict__ xt) {
+    const SyAvFusedArgs& a, int K, const float* __restrict__ xt, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int BUF = L::BUF;
   constexpr int N_HI = 1 << (L::LG - 16);
@@ -1740,9 +1886,9 @@ __device__ __forceinline__ bool free_first_step(
     if (F->fail) return false;
 
     const float T = F->T;
-    auto emit_pair = [&](bool ha, float ca, uint32_t ua, bool hb, float cb, uint32_t ub) __attribute__((always_inline)) {
+    auto emit_pair = [&](bool ha, float ca, uint32_t ua, bool hc, float cb, uint32_t ub) __attribute__((always_inline)) {
       const unsigned ma = __ballot_sync(FULL, ha);
-      const unsigned mb = __ballot_sync(FULL, hb);
+      const unsigned mb = __ballot_sync(FULL, hc);
       if (!(ma | mb)) return;
       const int pa = __popc(ma), pb = __popc(mb);
       int base_idx = 0;
@@ -1750,11 +1896,11 @@ __device__ __forceinline__ bool free_first_step(
       base_idx = __shfl_sync(FULL, base_idx, 0);
       if (ha) {
         const int idx = base_idx + __popc(ma & below);
-        if (idx < BUF) L::buf()[idx] = ((unsigned long long)__float_as_uint(ca) << 32) | (unsigned long long)ua;
+        if (idx < BUF) hb[idx] = ((unsigned long long)__float_as_uint(ca) << 32) | (unsigned long long)ua;
       }
-      if (hb) {
+      if (hc) {
         const int idx = base_idx + pa + __popc(mb & below);
-        if (idx < BUF) L::buf()[idx] = ((unsigned long long)__float_as_uint(cb) << 32) | (unsigned long long)ub;
+        if (idx < BUF) hb[idx] = ((unsigned long long)__float_as_uint(cb) << 32) | (unsigned long long)ub;
       }
     };
 
@@ -1810,8 +1956,8 @@ __device__ __forceinline__ bool free_first_step(
               const uint32_t ub = (b2b << 16) | s_cur;
               const float ca = err23m(syav_word(r_cur + b2a * Cp16, a.M1), e_cur, x2, x3, a.K256, a.u256);
               const float cb = err23m(syav_word(r_cur + b2b * Cp16, a.M1), e_cur, x2, x3, a.K256, a.u256);
-              const bool ha = (ca < T), hb = (cb < T);
-              if (__any_sync(FULL, ha || hb)) emit_pair(ha, ca, ua, hb, cb, ub);
+              const bool ha = (ca < T), hc = (cb < T);
+              if (__any_sync(FULL, ha || hc)) emit_pair(ha, ca, ua, hc, cb, ub);
             }
           }
         }
@@ -1838,8 +1984,8 @@ __device__ __forceinline__ bool free_first_step(
   }
 
   if (!done || cnt <= 0) return false;
-  (void)dedup_and_minmax<KS, KM, BUF_V, NT, CAP, HS>(cnt, true);
-  if (!select_beam<KS, KM, BUF_V, NT, CAP, HS, true>(cnt, cnt, K, 1, nullptr, nullptr)) return false;
+  (void)dedup_and_minmax<KS, KM, BUF_V, NT, CAP, HS>(cnt, true, hb);
+  if (!select_beam<KS, KM, BUF_V, NT, CAP, HS, true>(cnt, cnt, K, 1, nullptr, nullptr, hb)) return false;
 
   if (tid == 0) {
     F->Kcur = min(cnt, K);
@@ -1858,7 +2004,7 @@ __device__ __forceinline__ bool free_first_step(
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int UNR>
 __device__ __forceinline__ bool beam_steps(
     const SyAvFusedArgs& a, int n, int n_loop, int shift, bool is_pass2, uint32_t g_init_end, int K,
-    uint32_t* __restrict__ bt_tile) {
+    uint32_t* __restrict__ bt_tile, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int BUF = L::BUF;
   Fixed* const F = L::F();
@@ -1896,7 +2042,7 @@ __device__ __forceinline__ bool beam_steps(
     prepare_step<KS, KM, BUF_V, NT, CAP, HS>(a, Kcur, free0, ph, xt);
 
     if (free0) {
-      if (!free_first_step<KS, KM, BUF_V, NT, CAP, HS>(a, K, xt)) return false;
+      if (!free_first_step<KS, KM, BUF_V, NT, CAP, HS>(a, K, xt, hb)) return false;
       continue;
     }
 
@@ -1919,6 +2065,10 @@ __device__ __forceinline__ bool beam_steps(
     float ptarget = want * rho / cal;
     int cnt = 0, nu = 0;
     bool done = false, mate = false, rings = false;
+    if constexpr (L::RINGS) {
+      // prepare_step built the rings and bucketed their leaders: every expansion is deduplicated at the source.
+      if (Kcur > 1) mate = rings = true;
+    }
 
     for (int attempt = 0; attempt < 16; attempt++) {
       if (!all_fit && Kcur > 1 && rho > 1.25f && want * rho > 0.85f * (float)BUF) mate = true;
@@ -1942,7 +2092,7 @@ __device__ __forceinline__ bool beam_steps(
       __syncthreads();
       if (F->fail) return false;
 
-      eval_hits<KS, KM, BUF_V, NT, CAP, HS, UNR>(a, Kcur, mate, Cp, cbits, cmask, cval, xt);
+      eval_hits<KS, KM, BUF_V, NT, CAP, HS, UNR>(a, Kcur, mate, Cp, cbits, cmask, cval, xt, hb);
       cnt = F->cnt;
       const int raw = mate ? (cnt + F->nsup) : cnt;
       if (cnt > BUF) {
@@ -1960,7 +2110,7 @@ __device__ __forceinline__ bool beam_steps(
         continue;
       }
 
-      nu = dedup_and_minmax<KS, KM, BUF_V, NT, CAP, HS>(cnt, mate || (Kcur == 1));
+      nu = dedup_and_minmax<KS, KM, BUF_V, NT, CAP, HS>(cnt, mate || (Kcur == 1), hb);
       if (nu > 0) {
         rho = fminf(fmaxf((float)raw / (float)nu, 1.0f), 8.0f);
         cal = fminf(fmaxf((float)raw / ptarget, 0.0625f), 16.0f);
@@ -1993,7 +2143,7 @@ __device__ __forceinline__ bool beam_steps(
       dst_ptr = (t & 1) ? anc1 : anc0;
     }
 
-    if (!select_beam<KS, KM, BUF_V, NT, CAP, HS, false>(cnt, nu, K, anc_mode, dst_ptr, src_anc)) return false;
+    if (!select_beam<KS, KM, BUF_V, NT, CAP, HS, false>(cnt, nu, K, anc_mode, dst_ptr, src_anc, hb)) return false;
 
     if (tid == 0) {
       F->Kcur = min(nu, K);
@@ -2043,7 +2193,7 @@ __device__ __forceinline__ CloseKey warp_reduce_close(CloseKey best) {
 
 template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int UNR>
 __device__ __forceinline__ void encode_one_tile(
-    const SyAvFusedArgs& a, const KernelIO& io, int b, uint32_t* __restrict__ bt_tile) {
+    const SyAvFusedArgs& a, const KernelIO& io, int b, uint32_t* __restrict__ bt_tile, unsigned long long* const hb) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   constexpr int NW = L::NW;
   constexpr int N_CLOSE = (KS == 8) ? 3 : ((KS == 10) ? 2 : 1);
@@ -2091,7 +2241,7 @@ __device__ __forceinline__ void encode_one_tile(
   for (int pass = 0; pass < 2; pass++) {
     const uint32_t g_end = (uint32_t)F->o_state & L::MASK_G;
     if (!beam_steps<KS, KM, BUF_V, NT, CAP, HS, UNR>(
-            a, n, pass ? t0 : n, pass ? 0 : (n - h), pass != 0, pass ? g_end : 0u, K, bt_tile)) {
+            a, n, pass ? t0 : n, pass ? 0 : (n - h), pass != 0, pass ? g_end : 0u, K, bt_tile, hb)) {
       __syncthreads();
       if (tid == 0) io.retry_idx[atomicAdd(&io.hdr[0], 1)] = b;
       return;
@@ -2216,7 +2366,7 @@ __device__ __forceinline__ void encode_one_tile(
 
     __syncwarp(FULL);
     best = warp_reduce_close(best);
-    CloseKey* const wclose = reinterpret_cast<CloseKey*>(L::buf());
+    CloseKey* const wclose = reinterpret_cast<CloseKey*>(hb);
     if (lane == 0) wclose[wid] = best;
     __syncthreads();
     if (wid == 0) {
@@ -2231,8 +2381,8 @@ __device__ __forceinline__ void encode_one_tile(
     __syncthreads();
   }
 
-  uint32_t* const us = reinterpret_cast<uint32_t*>(L::buf());
-  uint16_t* const syms = reinterpret_cast<uint16_t*>(L::buf() + 64);
+  uint32_t* const us = reinterpret_cast<uint32_t*>(hb);
+  uint16_t* const syms = reinterpret_cast<uint16_t*>(hb + 64);
   if (tid == 0) {
     int j = F->besti;
     if (F->ub >= 0x7F800000u || j < 0) {
@@ -2291,6 +2441,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) syav_fused_kern(
     const __grid_constant__ KernelIO io) {
   using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
   uint32_t* const bt_tile = io.bt_pool + (size_t)blockIdx.x * (size_t)io.n * (size_t)io.K;
+  unsigned long long* const hb = L::GBUF ? io.hit_pool + (size_t)blockIdx.x * (size_t)L::BUF : L::buf();
   bool first_iter = true;
   while (true) {
     int b;
@@ -2304,7 +2455,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) syav_fused_kern(
       b = L::F()->tile_b;
     }
     if (b >= io.B) break;
-    encode_one_tile<KS, KM, BUF_V, NT, CAP, HS, UNR>(a, io, b, bt_tile);
+    encode_one_tile<KS, KM, BUF_V, NT, CAP, HS, UNR>(a, io, b, bt_tile, hb);
     __syncthreads();
   }
 }
@@ -2831,6 +2982,8 @@ struct BeamWorkspace {
   std::mutex mu;
   torch::Tensor bt;
   int64_t bt_cap = 0;
+  torch::Tensor hits;   // [hits_cap] int64: per-block hit buffers (layouts with Lay::GBUF)
+  int64_t hits_cap = 0;
   torch::Tensor meta;   // [4] int32: [0] = retry_cnt, [1] = unused, [2] = tile_ctr, [3] = retry_ctr
   torch::Tensor retry;  // [retry_cap] int32
   int64_t retry_cap = 0;
@@ -2842,6 +2995,7 @@ struct BeamWorkspace {
       if (dev >= 0) {
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
         bt.reset();
+        hits.reset();
         meta.reset();
         retry.reset();
       }
@@ -2852,8 +3006,12 @@ struct BeamWorkspace {
   BeamWorkspace(const BeamWorkspace&) = delete;
   BeamWorkspace& operator=(const BeamWorkspace&) = delete;
 
-  void ensure(int64_t bt_elems, int64_t retry_need, const torch::Device& tdev) {
+  void ensure(int64_t bt_elems, int64_t hit_elems, int64_t retry_need, const torch::Device& tdev) {
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(tdev);
+    if (hits_cap < hit_elems) {
+      hits = torch::empty({hit_elems}, torch::TensorOptions().dtype(torch::kInt64).device(tdev));
+      hits_cap = hit_elems;
+    }
     if (!meta.defined()) {
       meta = torch::zeros({4}, opts_i32);
     }
@@ -2972,13 +3130,15 @@ static void dispatch_one(
   const int grid = persistent ? nres : B;
   const int retry_grid = std::min(grid, std::min(B, std::max(1, di.sm_count)));
 
-  ws.ensure((int64_t)grid * (int64_t)n * (int64_t)K, (int64_t)B, tdev);
+  using L = Lay<KS, KM, BUF_V, NT, CAP, HS>;
+  ws.ensure((int64_t)grid * (int64_t)n * (int64_t)K, L::GBUF ? (int64_t)grid * (int64_t)L::BUF : 0, (int64_t)B, tdev);
 
   int* meta_p = ws.meta.data_ptr<int>();
   C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
   KernelIO io{};
   io.X = Xp;
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  io.hit_pool = L::GBUF ? reinterpret_cast<unsigned long long*>(ws.hits.data_ptr<int64_t>()) : nullptr;
   io.states_out = states_p;
   io.dec_out = dec_p;
   io.diff_out = diff_p;
@@ -3068,11 +3228,7 @@ static void dispatch_ks(
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
-      // A larger hit buffer avoids re-expansion with parent rings when
-      // the raw hit count briefly exceeds 2*K on one-block-per-SM devices.
-      if (K == 2048 && !two_blk_fits && Lay<KS, 2048, 5120, 1024, 64, 4096>::total <= di.max_smem) {
-        dispatch_one<KS, 2048, 5120, 1024, 64, 4096, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
-      } else if (B <= di.sm_count || !two_blk_fits) {
+      if (B <= di.sm_count || !two_blk_fits) {
         dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
         dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);

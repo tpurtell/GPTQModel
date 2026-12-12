@@ -354,6 +354,26 @@ def test_cuda_kernel_equals_reference_and_golden(name):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("keep", [2048, 1100])
+def test_cuda_t2_ring_leader_expansion_equals_reference(keep):
+    """t2 above keep 1024 expands ring leaders and scores their mates on byte 3 only. Targets on the levels, on
+    level midpoints and on a few repeated values make parents share successor buckets and tie on cost, in the
+    small-batch launch and (repeated past any SM count) the large-batch one."""
+    code = F.SYAV_CODES["t2"]
+    g = torch.Generator().manual_seed(669)
+    q = torch.randint(0, 256, (4, 64, 4), generator=g).double()
+    few = torch.tensor([-1.5, -0.5, 0.0, 0.5, 1.5])[torch.randint(0, 5, (3, 64, 4), generator=g)]
+    X = torch.cat([((q[:2] - code.centre) * code.unit).float(), ((q[2:] + 0.5 - code.centre) * code.unit).float(),
+                   torch.zeros(1, 64, 4), torch.full((1, 64, 4), 0.75), few,
+                   torch.randn(3, 64, 4, generator=g), torch.randn(2, 64, 4, generator=g) * 3.0]).cuda()
+    ref = F.encode_tiles(X, code, keep, reference=True)
+    assert torch.equal(F.encode_tiles(X, code, keep), ref)
+    many = F.encode_tiles(X.repeat(24, 1, 1), code, keep)
+    assert torch.equal(many, ref.repeat(24, 1))
+    assert F.check_tailbiting(many, code)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [2, 3])
 def test_cuda_ldlq_kernel_equals_torch_rule_and_lockstep(bits):
     """On CUDA the block LDLQ with the vendored kernel equals the same LDLQ with the torch rule, and the lockstep
