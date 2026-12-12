@@ -62,7 +62,7 @@ def main():
     commit = commit or a.fitq_commit
     gold = {"fitq_commit": commit, "decode": {}, "encode": {}}
 
-    for name in ("t2", "t3"):
+    for name in ("t2", "t2p5", "t3"):
         code = F.SYAV_CODES[name]
         words = torch.tensor(xorshift(code.words), dtype=torch.int64)
         tile = F._words_to_trellis(F.interleave_words(words, code.bits))

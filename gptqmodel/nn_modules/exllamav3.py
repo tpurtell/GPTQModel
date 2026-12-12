@@ -378,8 +378,10 @@ class ExllamaV3Linear(nn.Module):
             "quant_format": "exl3",
         }
         trellis = getattr(self, "trellis", None)
+        fitq_bits = self._validate_fitq(allow_meta=True)
         if trellis is not None:
-            entry["bits_per_weight"] = int(trellis.shape[-1] // 16)
+            # FITQ widths come from the validated code (t2p5: 2.5 bits in 40 int16 per tile).
+            entry["bits_per_weight"] = fitq_bits if fitq_bits is not None else int(trellis.shape[-1] // 16)
 
         mcg_multiplier = self._multiplier_value("mcg")
         if mcg_multiplier is not None:
@@ -389,7 +391,6 @@ class ExllamaV3Linear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        fitq_bits = self._validate_fitq(allow_meta=True)
         if fitq_bits is not None:
             entry["codebook"] = get_codebook("fitq").code(fitq_bits)
 

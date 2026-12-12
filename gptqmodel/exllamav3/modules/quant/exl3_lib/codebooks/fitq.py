@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""FITQ t2 / t3 / t4 / t6 / plain8 in the MC tensor layout: marker ``fitq`` (value K)
-and one fp16 row scale per output feature in ``fitq_srow``.
+"""FITQ t2 / t2p5 / t3 / t4 / t6 / plain8 in the MC tensor layout: marker ``fitq`` (the code id:
+K for an integer rate, 25 for t2p5) and one fp16 row scale per output feature in ``fitq_srow``.
 
 The code math, the split-trellis encoder, plain8 and the reference decode are
 in ``exl3_lib/fitq.py``; the storage contract is docs/exl3-fitq-layout.md.
@@ -24,15 +24,18 @@ class FitqCodebook(Codebook):
     marker_suffix = "fitq"
     extra_suffixes = ("fitq_srow",)
 
-    def supports(self, bits: int) -> bool:
-        return not isinstance(bits, bool) and bits in fitq.CODEBOOK_NAMES
+    def supports(self, bits) -> bool:
+        return not isinstance(bits, bool) and isinstance(bits, (int, float)) and bits in fitq.CODEBOOK_NAMES
 
-    def code(self, bits: int) -> str:
+    def code(self, bits) -> str:
         return fitq.codebook_name(bits)
 
-    def marker(self, bits: int) -> tuple[str, int]:
-        fitq.codebook_name(bits)
-        return (self.marker_suffix, bits)
+    def marker(self, bits) -> tuple[str, int]:
+        return (self.marker_suffix, fitq.code_id(bits))
+
+    def tile_width(self, bits) -> int:
+        """int16 per packed tile (16 * rate; t2p5: 40)."""
+        return fitq.tile_width(bits)
 
     def encode_tiles(
         self,
