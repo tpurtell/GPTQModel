@@ -2977,6 +2977,7 @@ static_assert(sizeof(FixedT2Fast) <= 592, "FixedT2Fast must stay compact");
 // - Overlay B (select_beam): new_bG[2048] + sel_jb[2048] + sel_off[512] (hist/edge/wsum share o_scratch)
 template <int HT_N_V, int BUF_UNIQ_V, int NT>
 struct LayT2Fast {
+  static_assert(NT == 320, "t2 fast path requires ten warps for its fixed 256-thread subgroup barriers");
   static constexpr int KM = 2048;
   static constexpr uint32_t MASK_G = 0xFFFFFFu;
   static constexpr int NW = NT / 32;
@@ -3552,6 +3553,9 @@ __device__ __noinline__ void dedup_smem_t2_fast() {
 
   const int my_pref_end = (lane < NP) ? (int)p_pref[lane + 1] : 0x3FFFFFFF;
 
+  // run_pass_t2_fast checks p_ovf first (ring), then p_large (large-step dedup).
+  // Every remaining partition fits M_MAX, so even the first one must fit.
+  // An empty ballot with p_start < NP would silently discard the rest of the step.
   auto pick_batch = [&](int p_start, int& p_end, int& batch_n) __attribute__((always_inline)) {
     const int base_off = (int)p_pref[p_start];
     const int lim = base_off + M_MAX;
@@ -3726,6 +3730,9 @@ __device__ __noinline__ void dedup_smem_t2_fast() {
 // Cold __noinline__ Supernova dedup for rare high-rho steps where any partition exceeds M_MAX (640):
 // Processes each non-empty partition in 1 pass (c <= 1024) or 2 hash sub-splits (1024 < c <= 2048),
 // keeping the common-case dedup_smem_t2_fast 100% call-free and zero-spill.
+// For two sub-splits h >> 31 also selects the starting half of HT_N. This clusters
+// initial slots, but probing wraps across the entire table. Only exhaustion of
+// the whole table triggers the exact retry. Keep all three slot calculations in sync.
 template <int HT_N_V, int BUF_UNIQ_V, int NT>
 __device__ __noinline__ void dedup_large_step_t2_fast() {
   using L = LayT2Fast<HT_N_V, BUF_UNIQ_V, NT>;
