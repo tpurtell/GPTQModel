@@ -11,7 +11,7 @@ import pytest
 
 @pytest.fixture(scope="module")
 def t2_compiler():
-    import torch
+    torch = pytest.importorskip("torch")
 
     if torch.version.cuda is None:
         pytest.skip("requires CUDA PyTorch headers")

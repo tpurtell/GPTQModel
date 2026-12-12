@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import urllib.error
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -126,7 +127,8 @@ def maybe_uninstall_vllm() -> None:
 
 def run_tests(args: argparse.Namespace) -> int:
     env = os.environ.copy()
-    if args.clear_cuda:
+    check_layout = args.test_script == "test_exl3_fitq_t2_layout"
+    if args.clear_cuda or check_layout:
         env["CUDA_VISIBLE_DEVICES"] = ""
         print("CUDA_VISIBLE_DEVICES=")
 
@@ -148,6 +150,12 @@ def run_tests(args: argparse.Namespace) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     pytest_cmd = ["pytest", "--durations=0", f"tests/{args.test_script}.py"]
+    layout_report = None
+    if check_layout:
+        # The CUDA build must exercise all three widths even with no GPU allocated.
+        layout_report = log_file.with_suffix(".xml")
+        layout_report.unlink(missing_ok=True)
+        pytest_cmd.append(f"--junitxml={layout_report}")
     print(f"+ {' '.join(pytest_cmd)}")
 
     proc = subprocess.Popen(
@@ -196,6 +204,15 @@ def run_tests(args: argparse.Namespace) -> int:
         append_github_env("ERROR", "22")
         print(f"pipe status wrong: {return_code}")
         return 22
+
+    if layout_report is not None:
+        cases = ET.parse(layout_report).findall(".//testcase")
+        expected = {f"test_t2_layout_width[{n}]" for n in (288, 320, 384)}
+        passed = {case.get("name") for case in cases if case.find("skipped") is None}
+        if len(cases) != len(expected) or passed != expected:
+            append_github_env("ERROR", "22")
+            print(f"Expected all three CUDA layout checks to pass, got {sorted(passed)}")
+            return 22
 
     execution_time = int(time.time() - start_time)
     print(f"{execution_time // 60}m {execution_time % 60}s")
