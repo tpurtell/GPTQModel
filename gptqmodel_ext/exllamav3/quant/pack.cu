@@ -1,5 +1,6 @@
 #include <climits>
 #include <cuda_fp16.h>
+#include "pack.cuh"
 #include "quantize.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -246,6 +247,221 @@ void pack_signs
         (uint16_t*) packed.data_ptr(),
         (const uint16_t*) unpacked.data_ptr(),
         cols
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+namespace
+{
+
+constexpr int64_t EXL3_PACK_FRAC_MASK = 0xAAAA;
+
+template <int KA>
+__global__ __launch_bounds__(128)
+void pack_trellis_frac_kernel
+(
+    uint16_t* __restrict__ g_packed,
+    const uint16_t* __restrict__ g_unpacked,
+    size_t num_tiles
+)
+{
+    static_assert(KA >= 1 && KA <= 3, "Half-rate pack_trellis_frac supports KA in {1, 2, 3}");
+    constexpr int BPB = 16 * KA + 8;  // uint16 words per tile: 24 / 40 / 56
+    constexpr int NW = BPB / 2;       // uint32 words per tile: 12 / 20 / 28
+
+    for (size_t tile = (size_t) blockIdx.x * blockDim.x + (size_t) threadIdx.x;
+         tile < num_tiles;
+         tile += (size_t) gridDim.x * blockDim.x)
+    {
+        uint32_t words[NW];
+        const uint16_t* idx = g_unpacked + tile * (size_t) 256;
+
+        int w = 0;
+        int rem = 32;
+        uint32_t buf = 0u;
+        for (int i = 0; i < 256; ++i)
+        {
+            const int d = (i & 1) ? (KA + 1) : KA;
+            const uint32_t v = (uint32_t) idx[i] & ((1u << d) - 1u);
+            if (d < rem)
+            {
+                rem -= d;
+                buf |= (v << rem);
+            }
+            else if (d == rem)
+            {
+                words[w++] = buf | v;
+                buf = 0u;
+                rem = 32;
+            }
+            else
+            {
+                const int spill = d - rem;
+                words[w++] = buf | (v >> spill);
+                rem = 32 - spill;
+                buf = v << rem;
+            }
+        }
+
+        uint32_t* out = (uint32_t*) (g_packed + tile * (size_t) BPB);
+        #pragma unroll
+        for (int j = 0; j < NW; ++j)
+            out[j] = words[j];
+    }
+}
+
+template <int KA>
+__global__ __launch_bounds__(128)
+void unpack_trellis_frac_kernel
+(
+    uint16_t* __restrict__ g_unpacked,
+    const uint16_t* __restrict__ g_packed,
+    size_t num_tiles
+)
+{
+    static_assert(KA >= 1 && KA <= 3, "Half-rate unpack_trellis_frac supports KA in {1, 2, 3}");
+    constexpr int BPB = 16 * KA + 8;
+    constexpr int NW = BPB / 2;
+    constexpr int R = NW * 32;
+    constexpr int PAIR_BITS = 2 * KA + 1;
+
+    __shared__ uint32_t s_words[4][NW];
+    const int group_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const size_t tile_batches = (num_tiles + 3u) >> 2;
+
+    for (size_t tb = (size_t) blockIdx.x; tb < tile_batches; tb += (size_t) gridDim.x)
+    {
+        const size_t tile = tb * 4u + (size_t) group_id;
+        if (tile < num_tiles)
+        {
+            const uint32_t* src = (const uint32_t*) (g_packed + tile * (size_t) BPB);
+            if (lane_id < NW)
+                s_words[group_id][lane_id] = src[lane_id];
+        }
+        __syncthreads();
+
+        if (tile < num_tiles)
+        {
+            uint16_t* dst = g_unpacked + tile * (size_t) 256;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                const int i = lane_id * 8 + j;
+                const int s_end = (i >> 1) * PAIR_BITS + ((i & 1) ? PAIR_BITS : KA);
+                int start = s_end - 16;
+                if (start < 0) start += R;
+                const int wi = start >> 5;
+                const int wn = (wi + 1 == NW) ? 0 : (wi + 1);
+                const int o = start & 31;
+                const uint64_t merged = ((uint64_t) s_words[group_id][wi] << 32)
+                                      | (uint64_t) s_words[group_id][wn];
+                dst[i] = (uint16_t) ((merged >> (48 - o)) & 0xFFFFu);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+using PackFracFn = void (*)(uint16_t*, const uint16_t*, size_t);
+using UnpackFracFn = void (*)(uint16_t*, const uint16_t*, size_t);
+
+constexpr std::array<PackFracFn, 3> pack_trellis_frac_instances =
+{
+    pack_trellis_frac_kernel<1>,
+    pack_trellis_frac_kernel<2>,
+    pack_trellis_frac_kernel<3>,
+};
+
+constexpr std::array<UnpackFracFn, 3> unpack_trellis_frac_instances =
+{
+    unpack_trellis_frac_kernel<1>,
+    unpack_trellis_frac_kernel<2>,
+    unpack_trellis_frac_kernel<3>,
+};
+
+} // namespace
+
+void pack_trellis_frac
+(
+    at::Tensor packed,
+    at::Tensor unpacked,
+    int ka,
+    int64_t mask
+)
+{
+    TORCH_CHECK(packed.is_cuda() && unpacked.is_cuda(), "pack_trellis_frac tensors must be CUDA/HIP");
+    TORCH_CHECK(packed.device() == unpacked.device(), "pack_trellis_frac tensors must share a device");
+    TORCH_CHECK(ka >= 1 && ka <= 3, "pack_trellis_frac requires KA in 1..3 (1.5 / 2.5 / 3.5 bpw), got ", ka);
+    TORCH_CHECK(mask == EXL3_PACK_FRAC_MASK, "pack_trellis_frac requires MASK=0xAAAA, got ", mask);
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK_DTYPE(unpacked, kShort);
+    TORCH_CHECK_DIM(packed, 3);
+    TORCH_CHECK_DIM(unpacked, 3);
+    TORCH_CHECK(packed.is_contiguous() && unpacked.is_contiguous(), "pack_trellis_frac tensors must be contiguous");
+
+    const int bpb = 16 * ka + 8;
+    TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
+    TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
+    TORCH_CHECK_SIZE(unpacked, 2, 256);
+    TORCH_CHECK_SIZE(packed, 2, bpb);
+
+    const size_t num_tiles = (size_t) packed.size(0) * (size_t) packed.size(1);
+    if (!num_tiles) return;
+
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const size_t blocks = (num_tiles + 127u) >> 7;
+    const unsigned int grid_x = (unsigned int) (blocks < 65535u ? blocks : 65535u);
+    auto pack_fn = pack_trellis_frac_instances[ka - 1];
+    pack_fn<<<dim3(grid_x), dim3(128), 0, stream>>>
+    (
+        (uint16_t*) packed.data_ptr(),
+        (const uint16_t*) unpacked.data_ptr(),
+        num_tiles
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+void unpack_trellis_frac
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    int ka,
+    int64_t mask
+)
+{
+    TORCH_CHECK(packed.is_cuda() && unpacked.is_cuda(), "unpack_trellis_frac tensors must be CUDA/HIP");
+    TORCH_CHECK(packed.device() == unpacked.device(), "unpack_trellis_frac tensors must share a device");
+    TORCH_CHECK(ka >= 1 && ka <= 3, "unpack_trellis_frac requires KA in 1..3 (1.5 / 2.5 / 3.5 bpw), got ", ka);
+    TORCH_CHECK(mask == EXL3_PACK_FRAC_MASK, "unpack_trellis_frac requires MASK=0xAAAA, got ", mask);
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK_DTYPE(unpacked, kShort);
+    TORCH_CHECK_DIM(packed, 3);
+    TORCH_CHECK_DIM(unpacked, 3);
+    TORCH_CHECK(packed.is_contiguous() && unpacked.is_contiguous(), "unpack_trellis_frac tensors must be contiguous");
+
+    const int bpb = 16 * ka + 8;
+    TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
+    TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
+    TORCH_CHECK_SIZE(unpacked, 2, 256);
+    TORCH_CHECK_SIZE(packed, 2, bpb);
+
+    const size_t num_tiles = (size_t) packed.size(0) * (size_t) packed.size(1);
+    if (!num_tiles) return;
+
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const size_t blocks = (num_tiles + 3u) >> 2;
+    const unsigned int grid_x = (unsigned int) (blocks < 65535u ? blocks : 65535u);
+    auto unpack_fn = unpack_trellis_frac_instances[ka - 1];
+    unpack_fn<<<dim3(grid_x), dim3(128), 0, stream>>>
+    (
+        (uint16_t*) unpacked.data_ptr(),
+        (const uint16_t*) packed.data_ptr(),
+        num_tiles
     );
     cuda_check(cudaPeekAtLastError());
 }

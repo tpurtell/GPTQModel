@@ -2150,8 +2150,9 @@ class EXL3Processor(LoopProcessor):
         if module_qcfg is None:
             return
 
+        capture_bits = module_qcfg.runtime_bits if module_qcfg.runtime_bits in (2, 3, 4, 8) else 4
         capture_qcfg = GPTQConfig(
-            bits=max(1, module_qcfg.runtime_bits),
+            bits=capture_bits,
             group_size=-1,
             desc_act=False,
             sym=True,
@@ -2289,12 +2290,17 @@ class EXL3Processor(LoopProcessor):
 
         return module.full_name == self.lm_head_name or module.name == self.lm_head_name
 
-    def _target_bits(self, module: NamedModule, module_qcfg: EXL3Config) -> int:
+    @staticmethod
+    def _canonical_bits(value: int | float) -> int | float:
+        fval = float(value)
+        return int(fval) if fval.is_integer() else fval
+
+    def _target_bits(self, module: NamedModule, module_qcfg: EXL3Config) -> int | float:
         """Chooses lm_head-specific bitwidth overrides when configured."""
 
         if self._is_lm_head(module) and module_qcfg.head_bits is not None:
-            return max(1, int(module_qcfg.head_bits))
-        return max(1, module_qcfg.runtime_bits)
+            return self._canonical_bits(module_qcfg.head_bits)
+        return self._canonical_bits(module_qcfg.bits)
 
     def _build_quant_args(
         self,
@@ -2302,7 +2308,7 @@ class EXL3Processor(LoopProcessor):
         module_qcfg: EXL3Config,
         device: torch.device,
         *,
-        bits_override: int | None = None,
+        bits_override: int | float | None = None,
     ) -> Dict[str, object]:
         """Builds the argument bundle passed into the EXL3 quantizer."""
 
@@ -2310,7 +2316,7 @@ class EXL3Processor(LoopProcessor):
             "K": (
                 self._target_bits(module, module_qcfg)
                 if bits_override is None
-                else int(bits_override)
+                else self._canonical_bits(bits_override)
             ),
             "devices": [device],
             "apply_out_scales": _OUT_SCALES_TO_ARG.get(module_qcfg.out_scales, None),
@@ -2325,7 +2331,7 @@ class EXL3Processor(LoopProcessor):
     @staticmethod
     def _projection_quantizer_contract(module_qcfg: EXL3Config, quant_args: dict) -> dict:
         return {
-            "bits": int(quant_args["K"]),
+            "bits": EXL3Processor._canonical_bits(quant_args["K"]),
             **module_qcfg.search_options(),
             "codebook": module_qcfg.codebook,
             "apply_out_scales": quant_args["apply_out_scales"],
@@ -3072,7 +3078,7 @@ class EXL3Processor(LoopProcessor):
             ledger_record = build_projection_record(
                 module_full_name=module.full_name,
                 layer_index=module.layer_index,
-                bits=int(quant_args["K"]),
+                bits=self._canonical_bits(quant_args["K"]),
                 codebook=module_qcfg.codebook,
                 sample_count=capture.nsamples,
                 duration_seconds=duration,
@@ -3126,7 +3132,7 @@ class EXL3Processor(LoopProcessor):
             expected_ledger_record = build_projection_record(
                 module_full_name=module.full_name,
                 layer_index=module.layer_index,
-                bits=int(quant_args["K"]),
+                bits=self._canonical_bits(quant_args["K"]),
                 codebook=module_qcfg.codebook,
                 sample_count=capture.nsamples,
                 duration_seconds=duration,
@@ -3141,7 +3147,7 @@ class EXL3Processor(LoopProcessor):
                 legacy_ledger_record = build_projection_record(
                     module_full_name=module.full_name,
                     layer_index=module.layer_index,
-                    bits=int(quant_args["K"]),
+                    bits=self._canonical_bits(quant_args["K"]),
                     codebook=module_qcfg.codebook,
                     sample_count=capture.nsamples,
                     duration_seconds=duration,

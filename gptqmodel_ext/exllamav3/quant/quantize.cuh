@@ -27,6 +27,29 @@ void quantize_tiles_batch
     bool mul1
 );
 
+void quantize_tiles_frac
+(
+    at::Tensor input_tiles,
+    at::Tensor output_tiles,
+    at::Tensor output_indices,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    int ka,
+    int64_t mask
+);
+
+void quantize_tiles_frac_batch
+(
+    at::Tensor input_rows,
+    at::Tensor output_rows,
+    at::Tensor output_indices,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    at::Tensor status,
+    int ka,
+    int64_t mask
+);
+
 void decode
 (
     at::Tensor input_indices,

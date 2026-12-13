@@ -261,6 +261,13 @@ class ExllamaV3Linear(nn.Module):
                 f"EXL3 module `{self.name}` uses the FITQ codebook, which the native EXL3 GEMM kernels do not "
                 "decode; load it with the torch EXL3 backend."
             )
+        if stored_codebook(self).name == "mul1" and int(trellis.shape[-1]) in (24, 40, 56):
+            raise NotImplementedError(
+                f"EXL3 module `{self.name}` uses half-rate MUL1 ({int(trellis.shape[-1]) / 16.0:g} bpw), "
+                "which the native EXL3 GEMM kernels do not decode; load it with the torch EXL3 backend."
+            )
+        if int(trellis.shape[-1]) % 16 != 0:
+            raise ValueError(f"EXL3 module `{self.name}` has invalid trellis width {int(trellis.shape[-1])}")
         self.validate_device(trellis.device)
         self._coerce_buffer_dtypes()
 
@@ -380,8 +387,13 @@ class ExllamaV3Linear(nn.Module):
         trellis = getattr(self, "trellis", None)
         fitq_bits = self._validate_fitq(allow_meta=True)
         if trellis is not None:
-            # FITQ widths come from the validated code (t2p5: 2.5 bits in 40 int16 per tile).
-            entry["bits_per_weight"] = fitq_bits if fitq_bits is not None else int(trellis.shape[-1] // 16)
+            # FITQ and half-rate MUL1 tiles use 16 * rate int16 (24/40/56 for 1.5/2.5/3.5 bpw).
+            if fitq_bits is not None:
+                entry["bits_per_weight"] = fitq_bits
+            elif stored_codebook(self).name == "mul1" and int(trellis.shape[-1]) in (24, 40, 56):
+                entry["bits_per_weight"] = int(trellis.shape[-1]) / 16.0
+            else:
+                entry["bits_per_weight"] = int(trellis.shape[-1] // 16)
 
         mcg_multiplier = self._multiplier_value("mcg")
         if mcg_multiplier is not None:

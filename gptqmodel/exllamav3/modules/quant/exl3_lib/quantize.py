@@ -18,6 +18,12 @@ from ....util.hadamard import get_hadamard_dt
 from ....util.progress import ProgressBar
 from ....util.tensor import save_tensor_image
 from .codebooks import TileWorkspace, codebook_for_quant_args, codebook_for_tensors
+from .codebooks.trellis import (
+    canonical_trellis_bits,
+    frac_k,
+    pack_trellis_frac_torch,
+    trellis_tile_words,
+)
 from .host_memory import exl3_host_reservation
 
 
@@ -130,11 +136,20 @@ def _allocate_temp_buffers(device, K: int, batch: int):
     return temp_costs, temp_edges
 
 
+def _allocate_temp_buffers_frac(device, ka: int, batch: int):
+    """Allocate one stream's worth of writable half-rate tile scratch."""
+
+    edges_b = 65536 >> (ka + 1)
+    temp_costs = torch.empty((batch, 3, edges_b), dtype = torch.half, device = device)
+    temp_edges = torch.empty((batch, 128, 3 * (edges_b >> 1)), dtype = torch.uint8, device = device)
+    return temp_costs, temp_edges
+
+
 _workspace_registry_lock = threading.Lock()
 _workspace_buffers = {}
 
 
-def _stream_temp_buffers(device, K: int, stream):
+def _stream_temp_buffers(device, K: int | float, stream):
     """Return the writable tile scratch owned by *stream*.
 
     A launch indexes the scratch by tile slot, so launches that may run at the
@@ -146,11 +161,16 @@ def _stream_temp_buffers(device, K: int, stream):
     """
 
     batch = _tile_batch_size()
-    key = (torch.device(device), int(K), stream, batch)
+    canonical_k = canonical_trellis_bits(K)
+    key = (torch.device(device), canonical_k, stream, batch)
     with _workspace_registry_lock:
         buffers = _workspace_buffers.get(key)
         if buffers is None:
-            buffers = _allocate_temp_buffers(key[0], K, batch)
+            fk = frac_k(canonical_k)
+            if fk is not None:
+                buffers = _allocate_temp_buffers_frac(key[0], fk[0], batch)
+            else:
+                buffers = _allocate_temp_buffers(key[0], int(canonical_k), batch)
             _workspace_buffers[key] = buffers
         return buffers
 
@@ -169,17 +189,36 @@ def _quantize_tiles_with_workspace(tiles, output, indices, K, mcg, mul1):
     stream = torch.cuda.current_stream(tiles.device)
     temp_costs, temp_edges = _stream_temp_buffers(tiles.device, K, stream)
     rows = tiles.shape[0]
+    fk = frac_k(K)
+    if fk is not None:
+        if not mul1 or mcg:
+            raise ValueError(f"EXL3 half-rate quantization (K={K}) requires the MUL1 codebook")
+        ka, mask = fk
+        if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
+            ext.quantize_tiles_frac(tiles, output, indices, temp_costs, temp_edges, ka, mask)
+            return
+        batch = _tile_batch_size()
+        if rows <= batch:
+            ext.quantize_tiles_frac(tiles, output, indices, temp_costs, temp_edges, ka, mask)
+            return
+        for start in range(0, rows, batch):
+            stop = min(start + batch, rows)
+            ext.quantize_tiles_frac(tiles[start:stop], output[start:stop], indices[start:stop],
+                                    temp_costs, temp_edges, ka, mask)
+        return
+
+    k_int = int(K)
     if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
-        ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, K, mcg, mul1)
+        ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, k_int, mcg, mul1)
         return
     batch = _tile_batch_size()
     if rows <= batch:
-        ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, K, mcg, mul1)
+        ext.quantize_tiles(tiles, output, indices, temp_costs, temp_edges, k_int, mcg, mul1)
         return
     for start in range(0, rows, batch):
         stop = min(start + batch, rows)
         ext.quantize_tiles(tiles[start:stop], output[start:stop], indices[start:stop],
-                           temp_costs, temp_edges, K, mcg, mul1)
+                           temp_costs, temp_edges, k_int, mcg, mul1)
 
 
 def quantize_tiles(tiles, quant_args: dict):
@@ -254,8 +293,27 @@ def quantize_rows_batch(rows, out_rows, out_indices, K, codebook, status):
     stream = torch.cuda.current_stream(rows.device)
     temp_costs, temp_edges = _stream_temp_buffers(rows.device, K, stream)
     mcg, mul1 = codebook.kernel_mcg, codebook.kernel_mul1
+    fk = frac_k(K)
+    if fk is not None:
+        if not mul1 or mcg:
+            raise ValueError(f"EXL3 half-rate quantization (K={K}) requires the MUL1 codebook")
+        ka, mask = fk
+        if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
+            ext.quantize_tiles_frac_batch(rows, out_rows, out_indices, temp_costs, temp_edges, status, ka, mask)
+            return
+        batch = _tile_batch_size()
+        if tiles_n > batch:
+            _quantize_rows_batch_reference(rows, out_rows, out_indices, K, codebook, status)
+            return
+        step = max(1, batch // tiles_n)
+        for start in range(0, count, step):
+            stop = min(start + step, count)
+            ext.quantize_tiles_frac_batch(rows[start:stop], out_rows[start:stop], out_indices[start:stop],
+                                          temp_costs, temp_edges, status[start:stop], ka, mask)
+        return
+    k_int = int(K)
     if "GPTQMODEL_EXL3_TILE_BATCH" not in os.environ:
-        ext.quantize_tiles_batch(rows, out_rows, out_indices, temp_costs, temp_edges, status, K, mcg, mul1)
+        ext.quantize_tiles_batch(rows, out_rows, out_indices, temp_costs, temp_edges, status, k_int, mcg, mul1)
         return
     # An explicit tile cap bounds the tiles of each launch, as it does for quantize_tiles.
     batch = _tile_batch_size()
@@ -266,7 +324,7 @@ def quantize_rows_batch(rows, out_rows, out_indices, K, codebook, status):
     for start in range(0, count, step):
         stop = min(start + step, count)
         ext.quantize_tiles_batch(rows[start:stop], out_rows[start:stop], out_indices[start:stop],
-                                 temp_costs, temp_edges, status[start:stop], K, mcg, mul1)
+                                 temp_costs, temp_edges, status[start:stop], k_int, mcg, mul1)
 
 
 _quant_stream_tls = threading.local()
@@ -1385,14 +1443,23 @@ def pack_trellis(encoded: torch.Tensor, quant_args: dict) -> torch.Tensor:
     shape = encoded.shape
     assert len(shape) == 3 and shape[2] == 256
     assert encoded.dtype == torch.int16
-    packed_shape = (shape[0], shape[1], 256 * K // 16)
+    fk = frac_k(K)
+    if fk is not None:
+        if encoded.device.type != "cuda":
+            return pack_trellis_frac_torch(encoded.contiguous(), fk[0], fk[1])
+        packed_shape = (shape[0], shape[1], trellis_tile_words(K))
+        packed = torch.empty(packed_shape, dtype = torch.int16, device = encoded.device)
+        ext.pack_trellis_frac(packed, encoded.contiguous(), fk[0], fk[1])
+        return packed
+    k_int = int(K)
+    packed_shape = (shape[0], shape[1], 256 * k_int // 16)
     # ``pack_trellis_kernel`` writes the whole tile: thread ``t < packed_size / 2``
     # stores one ``uint32`` each, which covers all ``packed_size`` entries, so the
     # zero fill only costs a memset of the packed tensor.
     packed = torch.empty(packed_shape, dtype = torch.int16, device = encoded.device)
-    ext.pack_trellis(packed, encoded.contiguous(), K)
+    ext.pack_trellis(packed, encoded.contiguous(), k_int)
     # unpacked = torch.zeros_like(encoded)
-    # ext.unpack_trellis(unpacked, packed, K)
+    # ext.unpack_trellis(unpacked, packed, k_int)
     # assert torch.equal(unpacked, encoded)
     return packed
 
@@ -2301,7 +2368,7 @@ def _trellis_batch_key(weight: torch.Tensor, quant_args: dict):
     if (device.type != "cuda" or k % 16 or n % 128 or buf_size_k % 16 or n % buf_size_k or k % buf_size_k
             or exl3_uses_cpu_offload(k, n)):
         return None
-    return (int(quant_args["K"]), k, n, buf_size_k, str(device),
+    return (canonical_trellis_bits(quant_args["K"]), k, n, buf_size_k, str(device),
             quant_args["codebook"], quant_args.get("g_scale_mode", "gss"))
 
 

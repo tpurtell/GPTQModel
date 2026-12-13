@@ -12,10 +12,12 @@ flowchart TD
     P["RCOPlan.from_dict / saved scores"] --> S[adapter_from_settings]
     S --> F[adapter_for]
     F --> A
-    A --> Q{"qcfg.codebook == fitq?"}
-    Q -- Yes --> E["RCOFormatError: FITQ unsupported"]
-    Q -- No --> W["_widths(EXL3_STAGED_WIDTHS)"]
-    W --> O["options / packed_bits / dynamic allocation"]
+    A --> Q{"qcfg.codebook?"}
+    Q -- fitq --> E["RCOFormatError: FITQ unsupported"]
+    Q -- mul1 --> M1["_exl3_mul1_widths: default (2,3,4), explicit 1.5/2.5/3.5 allowed"]
+    Q -- "mcg / 3inst" --> W["_widths(EXL3_STAGED_WIDTHS): integer (2,3,4) only"]
+    M1 --> O["options / packed_bits / dynamic allocation"]
+    W --> O
     style E fill:#ffd4d4,stroke:#b00020,color:#222
 ```
 
@@ -23,9 +25,10 @@ flowchart TD
 | --- | --- | --- |
 | `gptqmodel/quantization/rco_formats.py:312–314` (prior) | FITQ received the generic staged 2/3/4-width ladder, which contains unsupported FITQ widths. | Reject FITQ before selecting any widths, including an explicit valid native width. |
 | `rco_formats.py:319–323` (prior) | Generic packed-bit accounting included sign scales and MCG/MUL1 markers but not FITQ's marker or row scales. | No FITQ RCO budget is produced; the legacy formula is unchanged. |
-| Saved EXL3 scores/plans | FITQ settings could enter the same generic adapter. | `adapter_from_settings` routes through the guarded constructor and rejects them. |
+| `rco_formats.py` half-rate MUL1 | All EXL3 codebooks accepted only integer `(2, 3, 4)`. | `mul1` accepts explicit half-rate options `(1.5, 2.5, 3.5)` (`k1.5`, `k2.5`, `k3.5`) with exact packed-bit accounting (`16 * K` uint16/tile); default ladder remains `(2, 3, 4)`; `mcg` and `3inst` stay fail-closed on fractional widths. |
+| Saved EXL3 scores/plans | FITQ settings could enter the same generic adapter. | `adapter_from_settings` routes through the guarded constructor and rejects unsupported codebooks/widths. |
 
-The 3inst, MCG, and MUL1 option ladders and packed-cost calculation are
+The default 3inst, MCG, and MUL1 option ladders and packed-cost calculation are
 unchanged. Ordinary FITQ quantization/loader support is unchanged. Supporting
-FITQ in RCO in the future requires the actual supported 4/6/8 widths, exact
+FITQ in RCO in the future requires the actual supported 2/2.5/3/4/6/8 widths, exact
 marker and row-scale storage costs, and backend/materialization validation.

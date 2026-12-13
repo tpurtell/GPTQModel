@@ -652,7 +652,7 @@ def build_projection_record(
     *,
     module_full_name: str,
     layer_index: int | None,
-    bits: int,
+    bits: int | float,
     codebook: str,
     sample_count: int,
     duration_seconds: float,
@@ -666,13 +666,14 @@ def build_projection_record(
 ) -> dict[str, Any]:
     """Construct one projection record without discarding raw error terms."""
 
+    canonical_bits = int(bits) if float(bits).is_integer() else float(bits)
     record = {
         "schema": LEDGER_SCHEMA,
         "schema_version": LEDGER_SCHEMA_VERSION,
         "record_kind": "projection",
         "module": module_full_name,
         "processor_layer_index": layer_index,
-        "bits": int(bits),
+        "bits": canonical_bits,
         "codebook": str(codebook),
         "sample_count": int(sample_count),
         "duration_seconds": float(duration_seconds),

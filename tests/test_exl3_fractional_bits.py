@@ -1,14 +1,17 @@
-"""EXL3 cannot encode a fractional bits-per-weight: `bits` must be an integer.
+"""EXL3 fractional bit-width contract.
 
-The trellis stores one integer depth (``K``) per module -- ``pack_trellis`` sizes
-the packed tensor as ``256 * K // 16`` and the kernel takes ``K`` as an ``int``.
-``quant_bits_width`` used to floor a fractional request, so ``EXL3Config(bits=2.5)``
-quantized every module at 2 bpw while the saved ``config.json`` still recorded
-``2.5``: a "2.5 bpw" checkpoint that was really 2.0 bpw. ``EXL3Config`` now
-rejects the request instead of shipping a mislabelled artifact.
+Standard EXL3 codebooks (``mcg``, ``3inst``) store an integer trellis depth
+(``K``) per module, so ``EXL3Config`` rejects fractional widths rather than
+silently flooring them. Half-rate trellis widths are admitted only where a
+native format exists:
 
-A fractional *average* is expressed with per-module ``dynamic`` widths, each of
-which is an integer; that is what the RCO allocator produces.
+- ``mul1``: ``1.5``, ``2.5``, and ``3.5`` bpw (``24`` / ``40`` / ``56`` int16
+  per 16x16 tile, alternating ``KA`` / ``KA+1`` steps with ``MASK = 0xAAAA``).
+- ``fitq``: ``2.5`` bpw (``fitq_t2p5``, ``40`` int16 per tile).
+
+All other fractional widths (e.g. ``2.25``, ``4.5``) and unsupported codebooks
+stay fail-closed. A fractional *average* is expressed with per-module
+``dynamic`` widths.
 """
 
 import pytest
@@ -16,10 +19,17 @@ import pytest
 from gptqmodel.quantization.config import EXL3Config
 
 
-@pytest.mark.parametrize("bits", [2.5, 2.25, 3.5, 7.75, "2.5"])
+@pytest.mark.parametrize("bits", [1.5, 2.5, 2.25, 3.5, 4.5, 7.75, "2.5"])
 def test_fractional_bits_is_rejected(bits):
     with pytest.raises(ValueError, match="not an integer trellis width"):
         EXL3Config(bits=bits)
+
+
+@pytest.mark.parametrize("codebook", ["mcg", "3inst"])
+@pytest.mark.parametrize("bits", [1.5, 2.5, 3.5, 2.25, 4.5])
+def test_fractional_bits_is_rejected_for_integer_only_codebooks(codebook, bits):
+    with pytest.raises(ValueError, match="not an integer trellis width"):
+        EXL3Config(bits=bits, codebook=codebook)
 
 
 def test_the_error_names_the_width_that_would_have_been_used():
@@ -32,6 +42,49 @@ def test_the_error_names_the_width_that_would_have_been_used():
     assert "2.5" in message
     assert "2 bpw" in message
     assert "dynamic" in message
+
+
+@pytest.mark.parametrize("bits", [1.5, 2.5, 3.5, "1.5", "2.5", "3.5"])
+def test_mul1_half_rate_bits_is_accepted_and_preserved(bits):
+    qc = EXL3Config(bits=bits, codebook="mul1")
+    expected = float(bits)
+    assert qc.bits == expected
+    assert qc.codebook == "mul1"
+    assert qc.to_dict()["bits"] == expected
+
+
+@pytest.mark.parametrize("bits", [1.25, 2.25, 4.5, 5.5, 7.75])
+def test_mul1_rejects_unsupported_fractional_bits(bits):
+    with pytest.raises(ValueError, match="not an integer trellis width"):
+        EXL3Config(bits=bits, codebook="mul1")
+
+
+def test_fitq_accepts_t2p5_and_rejects_other_fractional_bits():
+    qc = EXL3Config(bits=2.5, codebook="fitq")
+    assert qc.bits == 2.5
+    assert qc.to_dict()["bits"] == 2.5
+    for bad in (1.5, 2.25, 3.5, 4.5):
+        with pytest.raises(ValueError, match="not an integer trellis width"):
+            EXL3Config(bits=bad, codebook="fitq")
+
+
+def test_mul1_dynamic_and_head_bits_support_half_rate():
+    qc = EXL3Config(
+        bits=2.5,
+        head_bits=3.5,
+        codebook="mul1",
+        dynamic={
+            "model.layers.0.mlp.down_proj": {"bits": 1.5},
+            "model.layers.1.mlp.down_proj": {"bits": 3},
+        },
+    )
+    assert qc.bits == 2.5
+    assert qc.head_bits == 3.5
+    assert qc.dynamic_get("model.layers.0.mlp.down_proj", "bits") == 1.5
+    assert qc.dynamic_get("model.layers.1.mlp.down_proj", "bits") == 3.0
+    payload = qc.to_dict()
+    assert payload["bits"] == 2.5
+    assert payload["head_bits"] == 3.5
 
 
 @pytest.mark.parametrize("bits", [1, 2, 2.0, 3.0, 4, 8])

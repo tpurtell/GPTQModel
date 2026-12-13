@@ -47,6 +47,7 @@ class LinearEXL3:
         if svh is not None: assert svh.dtype == torch.half, "svh is wrong datatype"
         assert trellis.dtype == torch.int16, "trellis is wrong datatype"
         assert len(trellis.shape) == 3, "trellis must have dim = 3"
+        assert trellis.shape[-1] % 16 == 0, "LinearEXL3 native GEMM requires integer trellis width (multiple of 16)"
 
         if bias is not None and bias.dtype == torch.float: bias = bias.to(torch.half)
 

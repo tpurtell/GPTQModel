@@ -81,6 +81,12 @@ def parse_options(raw, method):
     values = [item.strip() for item in raw.split(",") if item.strip()]
     if method == "gguf":
         return tuple(values)
+    if method == "exl3":
+        parsed = []
+        for value in values:
+            fval = float(value)
+            parsed.append(int(fval) if fval.is_integer() else fval)
+        return tuple(parsed)
     return tuple(int(value) for value in values)
 
 
@@ -189,7 +195,8 @@ def measure(args):
                     )
                     errors.append(relative_reconstruction_error(weight, restored, hessian))
                 elif args.method == "exl3":
-                    errors.append(exl3_error(weight, int(option.payload["bits"]), hessian, device, adapter.qcfg))
+                    bits_val = option.payload["bits"]
+                    errors.append(exl3_error(weight, bits_val, hessian, device, adapter.qcfg))
                 else:
                     restored = gguf_dequantize(weight, option.label)
                     errors.append(relative_reconstruction_error(weight, restored, hessian))
@@ -238,7 +245,7 @@ def exl3_error(weight, bits, hessian, device, config=None):
     # Mirror `EXL3Processor._build_quant_args` so a measured width scores exactly
     # the way the real quantizer will pack it.
     quant_args = {
-        "K": int(bits),
+        "K": int(bits) if float(bits).is_integer() else float(bits),
         "devices": [device],
         "apply_out_scales": _OUT_SCALES_TO_ARG.get(config.out_scales, None),
         "sigma_reg": _EXL3_SIGMA_REG,

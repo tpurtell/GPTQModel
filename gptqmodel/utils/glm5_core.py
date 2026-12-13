@@ -36,14 +36,17 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         raise ValueError("unsupported EXL3 codebook")
     if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
-    # FITQ also takes the non-integer rate 2.5 (t2p5); every other width is an integer.
-    fractional = codebook == "fitq" and isinstance(bits, float) and bits == 2.5
+    # FITQ also takes 2.5 (t2p5) and MUL1 takes half-rate 1.5 / 2.5 / 3.5; every other width is an integer.
+    fractional = (
+        (codebook == "fitq" and isinstance(bits, float) and bits == 2.5)
+        or (codebook == "mul1" and isinstance(bits, float) and bits in (1.5, 2.5, 3.5))
+    )
     if ((isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 8) and not fractional
             or isinstance(seed, bool) or not isinstance(seed, int)
             or isinstance(sigma, bool) or not isinstance(sigma, (int, float))
             or not math.isfinite(sigma) or sigma <= 0):
-        raise ValueError("GLM projection requires integer bits in 1..8 (FITQ also 2.5), integer seed and positive "
-                         "finite sigma")
+        raise ValueError("GLM projection requires integer bits in 1..8 (FITQ also 2.5, MUL1 also 1.5/2.5/3.5), "
+                         "integer seed and positive finite sigma")
     if not marked.supports(bits):
         raise ValueError(f"the {codebook.upper()} codebook does not support {bits} bits")
     if (not isinstance(weight, torch.Tensor) or weight.ndim != 2

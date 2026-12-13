@@ -166,10 +166,15 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "had_paley2",
         "quantize_tiles",
         "quantize_tiles_batch",
+        "quantize_tiles_frac",
+        "quantize_tiles_frac_batch",
         "pack_trellis",
         "unpack_trellis",
+        "pack_trellis_frac",
+        "unpack_trellis_frac",
         "pack_signs",
         "reconstruct",
+        "reconstruct_frac",
         "had_r_128",
         "hgemm",
         "fitq_encode_pass",
@@ -323,17 +328,76 @@ class _ExllamaV3TorchOpsFacade:
             bool(mul1),
         )
 
+    def quantize_tiles_frac(
+        self,
+        input_tiles: torch.Tensor,
+        output_tiles: torch.Tensor,
+        output_indices: torch.Tensor,
+        temp_costs: torch.Tensor,
+        temp_edges: torch.Tensor,
+        ka: int,
+        mask: int,
+    ) -> None:
+        _runtime_op("quantize_tiles_frac")(
+            input_tiles,
+            output_tiles,
+            output_indices,
+            temp_costs,
+            temp_edges,
+            int(ka),
+            int(mask),
+        )
+
+    def quantize_tiles_frac_batch(
+        self,
+        input_rows: torch.Tensor,
+        output_rows: torch.Tensor,
+        output_indices: torch.Tensor,
+        temp_costs: torch.Tensor,
+        temp_edges: torch.Tensor,
+        status: torch.Tensor,
+        ka: int,
+        mask: int,
+    ) -> None:
+        _runtime_op("quantize_tiles_frac_batch")(
+            input_rows,
+            output_rows,
+            output_indices,
+            temp_costs,
+            temp_edges,
+            status,
+            int(ka),
+            int(mask),
+        )
+
     def pack_trellis(self, packed: torch.Tensor, unpacked: torch.Tensor, K: int) -> None:
         _runtime_op("pack_trellis")(packed, unpacked, int(K))
 
     def unpack_trellis(self, unpacked: torch.Tensor, packed: torch.Tensor, K: int) -> None:
         _runtime_op("unpack_trellis")(unpacked, packed, int(K))
 
+    def pack_trellis_frac(self, packed: torch.Tensor, unpacked: torch.Tensor, ka: int, mask: int) -> None:
+        _runtime_op("pack_trellis_frac")(packed, unpacked, int(ka), int(mask))
+
+    def unpack_trellis_frac(self, unpacked: torch.Tensor, packed: torch.Tensor, ka: int, mask: int) -> None:
+        _runtime_op("unpack_trellis_frac")(unpacked, packed, int(ka), int(mask))
+
     def pack_signs(self, packed: torch.Tensor, unpacked: torch.Tensor) -> None:
         _runtime_op("pack_signs")(packed, unpacked)
 
     def reconstruct(self, unpacked: torch.Tensor, packed: torch.Tensor, K: int, mcg: bool, mul1: bool) -> None:
         _runtime_op("reconstruct")(unpacked, packed, int(K), bool(mcg), bool(mul1))
+
+    def reconstruct_frac(
+        self,
+        unpacked: torch.Tensor,
+        packed: torch.Tensor,
+        ka: int,
+        mask: int,
+        mcg: bool,
+        mul1: bool,
+    ) -> None:
+        _runtime_op("reconstruct_frac")(unpacked, packed, int(ka), int(mask), bool(mcg), bool(mul1))
 
     def had_r_128(
         self,

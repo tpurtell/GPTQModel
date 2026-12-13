@@ -147,3 +147,150 @@ void reconstruct
     );
     cuda_check(cudaPeekAtLastError());
 }
+
+namespace
+{
+
+constexpr int64_t EXL3_RECONSTRUCT_FRAC_MASK = 0xAAAA;
+
+template <int KA>
+__global__ __launch_bounds__(128)
+void reconstruct_frac_kernel
+(
+    half* __restrict__ g_unpacked,
+    const uint16_t* __restrict__ g_packed,
+    size_t rows,
+    size_t cols
+)
+{
+    static_assert(KA >= 1 && KA <= 3, "Half-rate reconstruct_frac supports KA in {1, 2, 3}");
+    constexpr int BPB = 16 * KA + 8;  // uint16 words per tile: 24 / 40 / 56
+    constexpr int NW = BPB / 2;       // uint32 words per tile: 12 / 20 / 28
+    constexpr int R = NW * 32;
+    constexpr int PAIR_BITS = 2 * KA + 1;
+
+    __shared__ uint32_t s_words[4][NW];
+    __shared__ half s_tile[4][16][16];
+
+    const int group_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const size_t total_tiles = rows * cols;
+    const size_t tile_batches = (total_tiles + 3u) >> 2;
+    const size_t out_stride = cols * (size_t) 16;
+
+    auto extract_window = [&](int i) -> uint32_t
+    {
+        const int s_end = (i >> 1) * PAIR_BITS + ((i & 1) ? PAIR_BITS : KA);
+        int start = s_end - 16;
+        if (start < 0) start += R;
+        const int wi = start >> 5;
+        const int wn = (wi + 1 == NW) ? 0 : (wi + 1);
+        const int o = start & 31;
+        const uint64_t merged = ((uint64_t) s_words[group_id][wi] << 32)
+                              | (uint64_t) s_words[group_id][wn];
+        return (uint32_t) ((merged >> (48 - o)) & 0xFFFFu);
+    };
+
+    for (size_t tb = (size_t) blockIdx.x; tb < tile_batches; tb += (size_t) gridDim.x)
+    {
+        const size_t tile = tb * 4u + (size_t) group_id;
+        if (tile < total_tiles)
+        {
+            const uint32_t* src = (const uint32_t*) (g_packed + tile * (size_t) BPB);
+            if (lane_id < NW)
+                s_words[group_id][lane_id] = src[lane_id];
+        }
+        __syncthreads();
+
+        if (tile < total_tiles)
+        {
+            const int base_i = lane_id * 8;
+            const half2 d01 = decode_3inst_2<2>(extract_window(base_i + 0), extract_window(base_i + 1));
+            const half2 d23 = decode_3inst_2<2>(extract_window(base_i + 2), extract_window(base_i + 3));
+            const half2 d45 = decode_3inst_2<2>(extract_window(base_i + 4), extract_window(base_i + 5));
+            const half2 d67 = decode_3inst_2<2>(extract_window(base_i + 6), extract_window(base_i + 7));
+
+            const int r0 = (lane_id & 3) * 2;
+            const int c0 = lane_id >> 2;
+            s_tile[group_id][r0 + 0][c0 + 0] = __low2half(d01);
+            s_tile[group_id][r0 + 1][c0 + 0] = __high2half(d01);
+            s_tile[group_id][r0 + 8][c0 + 0] = __low2half(d23);
+            s_tile[group_id][r0 + 9][c0 + 0] = __high2half(d23);
+            s_tile[group_id][r0 + 0][c0 + 8] = __low2half(d45);
+            s_tile[group_id][r0 + 1][c0 + 8] = __high2half(d45);
+            s_tile[group_id][r0 + 8][c0 + 8] = __low2half(d67);
+            s_tile[group_id][r0 + 9][c0 + 8] = __high2half(d67);
+        }
+        __syncthreads();
+
+        if (tile < total_tiles)
+        {
+            const size_t tile_r = tile / cols;
+            const size_t tile_c = tile - tile_r * cols;
+            const int r = lane_id >> 1;
+            const int c8 = lane_id & 1;
+            const size_t out_row = tile_r * (size_t) 16 + (size_t) r;
+            const size_t out_col = tile_c * (size_t) 16 + (size_t) (c8 * 8);
+            ((int4*) (g_unpacked + out_row * out_stride + out_col))[0] =
+                ((const int4*) (&s_tile[group_id][r][c8 * 8]))[0];
+        }
+        __syncthreads();
+    }
+}
+
+using ReconstructFracFn = void (*)(half*, const uint16_t*, size_t, size_t);
+
+constexpr std::array<ReconstructFracFn, 3> reconstruct_frac_instances =
+{
+    reconstruct_frac_kernel<1>,
+    reconstruct_frac_kernel<2>,
+    reconstruct_frac_kernel<3>,
+};
+
+} // namespace
+
+void reconstruct_frac
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    int ka,
+    int64_t mask,
+    bool mcg,
+    bool mul1
+)
+{
+    TORCH_CHECK(unpacked.is_cuda() && packed.is_cuda(), "reconstruct_frac tensors must be CUDA/HIP");
+    TORCH_CHECK(unpacked.device() == packed.device(), "reconstruct_frac tensors must share a device");
+    TORCH_CHECK(ka >= 1 && ka <= 3, "reconstruct_frac requires KA in 1..3 (1.5 / 2.5 / 3.5 bpw), got ", ka);
+    TORCH_CHECK(mask == EXL3_RECONSTRUCT_FRAC_MASK, "reconstruct_frac requires MASK=0xAAAA, got ", mask);
+    TORCH_CHECK(mul1 && !mcg, "reconstruct_frac supports only the MUL1 codebook");
+
+    TORCH_CHECK_DIM(unpacked, 2);
+    TORCH_CHECK_DIM(packed, 3);
+    TORCH_CHECK_DTYPE(unpacked, kHalf);
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK(unpacked.is_contiguous() && packed.is_contiguous(), "reconstruct_frac tensors must be contiguous");
+    TORCH_CHECK_SHAPES(unpacked, 0, packed, 0, 16);
+    TORCH_CHECK_SHAPES(unpacked, 1, packed, 1, 16);
+    TORCH_CHECK_SIZE(packed, 2, 16 * ka + 8);
+
+    const size_t rows = (size_t) packed.size(0);
+    const size_t cols = (size_t) packed.size(1);
+    const size_t total_tiles = rows * cols;
+    if (!total_tiles) return;
+
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const size_t blocks = (total_tiles + 3u) >> 2;
+    const unsigned int grid_x = (unsigned int) (blocks < 65535u ? blocks : 65535u);
+    auto recon_fn = reconstruct_frac_instances[ka - 1];
+    recon_fn<<<dim3(grid_x), dim3(128), 0, stream>>>
+    (
+        (half*) unpacked.data_ptr(),
+        (const uint16_t*) packed.data_ptr(),
+        rows,
+        cols
+    );
+    cuda_check(cudaPeekAtLastError());
+}

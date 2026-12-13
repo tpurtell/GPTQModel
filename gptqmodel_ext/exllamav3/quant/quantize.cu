@@ -1906,6 +1906,8 @@ void quantize_tiles_batch
                     QuantizeLaunchCache::kNumAttrSlots, "quantize_tiles_batch");
 }
 
+#include "quantize_frac.cuh"
+
 template <typename T>
 __global__ //__launch_bounds__(64)
 void decode_kernel

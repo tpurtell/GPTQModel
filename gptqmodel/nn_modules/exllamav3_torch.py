@@ -385,9 +385,13 @@ class ExllamaV3TorchLinear(nn.Module):
         trellis = getattr(self, "trellis", None)
         if trellis is None:
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
-        if stored_codebook(self).name == "fitq":
+        codebook_name = stored_codebook(self).name
+        if codebook_name == "fitq":
             return self._validate_fitq(allow_meta=True)  # FITQ t2p5: 2.5 (40 int16 per tile)
-        return int(trellis.shape[-1] // 16)
+        width = int(trellis.shape[-1])
+        if codebook_name == "mul1" and width in (24, 40, 56):
+            return width / 16.0
+        return int(width // 16)
 
     def _runtime_weight_dtype(self) -> torch.dtype:
         trellis = getattr(self, "trellis", None)
@@ -405,11 +409,18 @@ class ExllamaV3TorchLinear(nn.Module):
         # derives the same value from this dimension.
         # FITQ tiles are 16 * rate int16, which for t2p5 (2.5 bits) is 40: not a multiple of 16. The FITQ
         # validator (`_validate_fitq`) owns that width check.
-        fitq = trellis is not None and stored_codebook(self).name == "fitq"
+        codebook_name = stored_codebook(self).name if trellis is not None else None
+        fitq = codebook_name == "fitq"
         if fitq:
             from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
+            width_ok = int(trellis.shape[-1]) in TILE_WIDTHS.values()
+        elif codebook_name == "mul1":
+            width = int(trellis.shape[-1])
+            width_ok = (width % 16 == 0) or (width in (24, 40, 56))
+        else:
+            width_ok = trellis is not None and trellis.shape[-1] % 16 == 0
         if (trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16 or trellis.shape[-1] <= 0
-                or (int(trellis.shape[-1]) not in TILE_WIDTHS.values() if fitq else trellis.shape[-1] % 16 != 0)):
+                or not width_ok):
             raise ValueError(f"EXL3 module `{self.name}` has invalid trellis geometry or dtype")
         inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
         padded_outputs = ((self.out_features + 127) // 128) * 128
@@ -447,6 +458,31 @@ class ExllamaV3TorchLinear(nn.Module):
             )
 
         bits = self._bits_per_weight()
+        if not isinstance(bits, int) and not float(bits).is_integer():
+            ka = int(bits)
+            bpb = 16 * ka + 8
+            nw = bpb // 2
+            ring_bits = nw * 32
+            pair_bits = 2 * ka + 1
+            words16 = (trellis[:, tile_n_start:tile_n_end].to(torch.int64) & 0xFFFF).contiguous()
+            pairs = words16.view(*words16.shape[:-1], nw, 2)
+            u32 = _torch_left_shift(pairs[..., 1], 16) | pairs[..., 0]
+            idx = torch.arange(256, device=u32.device, dtype=torch.int64)
+            s_end = (idx >> 1) * pair_bits + torch.where((idx & 1) == 0, ka, pair_bits)
+            starts = (s_end - 16) % ring_bits
+            wi = starts // 32
+            wn = (wi + 1) % nw
+            o = starts % 32
+            a = u32[..., wi]
+            b = u32[..., wn]
+            in_one = _torch_right_shift(a, (16 - o).clamp_min(0)) & 0xFFFF
+            split_shift = (o - 16).clamp_min(0)
+            hi_mask = _torch_left_shift(torch.ones_like(o), (32 - o).clamp(1, 31)) - 1
+            hi_bits = _torch_left_shift(a & hi_mask, split_shift)
+            lo_bits = _torch_right_shift(b, (48 - o).clamp_max(31))
+            return torch.where(o <= 16, in_one, (hi_bits | lo_bits) & 0xFFFF)
+
+        bits = int(bits)
         mask = (1 << bits) - 1
         words = (trellis[:, tile_n_start:tile_n_end].to(torch.int32) & 0xFFFF).contiguous()
         words = words.view(*words.shape[:-1], -1, 2).flip(-1).reshape(*words.shape)

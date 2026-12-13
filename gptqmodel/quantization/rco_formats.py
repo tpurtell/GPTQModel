@@ -31,8 +31,14 @@ from .rco import budget_constrained_argmax, discover_projections
 #: torch kernel (see :func:`awq_runtime_requirement`).
 AWQ_STAGED_WIDTHS: Tuple[int, ...] = (2, 3, 4)
 
-#: EXL3 packs one integer trellis depth per module, so the option set is integer.
+#: Default EXL3 staged integer trellis widths.
 EXL3_STAGED_WIDTHS: Tuple[int, ...] = (2, 3, 4)
+
+#: Half-rate MUL1 trellis widths supported when explicitly requested for `mul1`.
+EXL3_HALF_RATE_WIDTHS: Tuple[float, ...] = (1.5, 2.5, 3.5)
+
+#: Complete set of staged RCO widths allowed for `mul1`.
+EXL3_MUL1_STAGED_WIDTHS: Tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4)
 
 #: GGUF quant types that bracket the paper's ~2.4-2.6 bpw budgets. Ordered by
 #: increasing cost so a plan reads like a ladder.
@@ -304,7 +310,7 @@ def awq_runtime_requirement(widths: Iterable[int]) -> str:
 
 
 class EXL3FormatAdapter(RCOFormatAdapter):
-    """EXL3 per-module integer trellis widths."""
+    """EXL3 per-module trellis widths (integer 2/3/4; MUL1 also supports 1.5/2.5/3.5)."""
 
     method = METHOD.EXL3
     search = "reconstruction"
@@ -316,7 +322,10 @@ class EXL3FormatAdapter(RCOFormatAdapter):
                 "EXL3 RCO does not support FITQ: its staged widths and "
                 "marker/row-scale storage costs are not implemented"
             )
-        self.widths = _widths(widths, EXL3_STAGED_WIDTHS)
+        if qcfg.codebook == "mul1":
+            self.widths = _exl3_mul1_widths(widths)
+        else:
+            self.widths = _widths(widths, EXL3_STAGED_WIDTHS)
 
     def settings(self):
         return {"codebook": self.qcfg.codebook, "out_scales": self.qcfg.out_scales}
@@ -325,22 +334,31 @@ class EXL3FormatAdapter(RCOFormatAdapter):
         if in_features % 128 or out_features % 128:
             raise RCOFormatError("EXL3 shapes require in_features and out_features divisible by 128")
         metadata = 32 if self.qcfg.codebook in {"mcg", "mul1"} else 0
-        return option.payload["bits"] * in_features * out_features + 16 * (in_features + out_features) + metadata
+        trellis_bits = int(round(option.payload["bits"] * in_features * out_features))
+        return trellis_bits + 16 * (in_features + out_features) + metadata
 
     def options(self) -> Tuple[RCOOption, ...]:
         return tuple(
-            RCOOption(label=f"k{bits}", cost=float(bits), payload={"bits": int(bits)})
+            RCOOption(
+                label=f"k{bits:g}",
+                cost=float(bits),
+                payload={"bits": int(bits) if float(bits).is_integer() else float(bits)},
+            )
             for bits in self.widths
         )
 
     def validate(self, assignment: Mapping[str, int]) -> None:
         options = self.options()
-        known = {int(option.payload["bits"]) for option in options}
+        known = {option.payload["bits"] for option in options}
         for index in assignment.values():
-            bits = int(options[int(index)].payload["bits"])
-            if bits not in known or float(bits) != bits:
+            bits = options[int(index)].payload["bits"]
+            if bits not in known:
                 raise RCOFormatError(
-                    f"EXL3 RCO supports integer trellis widths {sorted(known)}, got {bits}"
+                    f"EXL3 RCO supports trellis widths {sorted(known)}, got {bits}"
+                )
+            if self.qcfg.codebook != "mul1" and not float(bits).is_integer():
+                raise RCOFormatError(
+                    f"EXL3 RCO half-rate width {bits} requires codebook `mul1`, got `{self.qcfg.codebook}`"
                 )
 
 
@@ -413,6 +431,23 @@ def _widths(values, defaults):
     return values
 
 
+def _exl3_mul1_widths(values):
+    if values is None:
+        return EXL3_STAGED_WIDTHS
+    normalized = []
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise RCOFormatError(f"EXL3 MUL1 RCO widths must be from {EXL3_MUL1_STAGED_WIDTHS}")
+        fval = float(v)
+        item = int(fval) if fval.is_integer() else fval
+        if item not in EXL3_MUL1_STAGED_WIDTHS:
+            raise RCOFormatError(f"EXL3 MUL1 RCO widths must be unique values from {EXL3_MUL1_STAGED_WIDTHS}")
+        normalized.append(item)
+    if not normalized or len(set(normalized)) != len(normalized):
+        raise RCOFormatError(f"EXL3 MUL1 RCO widths must be unique values from {EXL3_MUL1_STAGED_WIDTHS}")
+    return tuple(normalized)
+
+
 def adapter_from_settings(method, settings, labels):
     from .config import AWQConfig, EXL3Config, GGUFConfig
 
@@ -427,10 +462,26 @@ def adapter_from_settings(method, settings, labels):
     try:
         if any(not label.startswith(prefix) for label in labels):
             raise ValueError
-        widths = tuple(int(label[1:]) for label in labels)
+        if method == "exl3":
+            parsed = []
+            for label in labels:
+                raw = float(label[1:])
+                if not math.isfinite(raw):
+                    raise ValueError
+                item = int(raw) if raw.is_integer() else raw
+                if label != f"k{item:g}":
+                    raise ValueError
+                parsed.append(item)
+            widths = tuple(parsed)
+        else:
+            widths = tuple(int(label[1:]) for label in labels)
     except (ValueError, TypeError) as exc:
         raise RCOFormatError("Option labels do not match the RCO method") from exc
-    return adapter_for(config_cls(bits=widths[0], **settings), options=widths)
+    try:
+        qcfg = config_cls(bits=widths[0], **settings)
+    except ValueError as exc:
+        raise RCOFormatError(str(exc)) from exc
+    return adapter_for(qcfg, options=widths)
 
 
 def adapter_for(qcfg: Any, *, options=None) -> RCOFormatAdapter:
@@ -646,6 +697,8 @@ __all__ = [
     "AWQFormatAdapter",
     "AWQ_STAGED_WIDTHS",
     "EXL3FormatAdapter",
+    "EXL3_HALF_RATE_WIDTHS",
+    "EXL3_MUL1_STAGED_WIDTHS",
     "EXL3_STAGED_WIDTHS",
     "GGUFFormatAdapter",
     "GGUF_STAGED_ALIASES",

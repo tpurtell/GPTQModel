@@ -61,6 +61,35 @@ void quantize_tiles_batch_wrapper(
                          static_cast<int>(K), mcg, mul1);
 }
 
+void quantize_tiles_frac_wrapper(
+    torch::Tensor input_tiles,
+    torch::Tensor& output_tiles,
+    torch::Tensor& output_indices,
+    torch::Tensor& temp_costs,
+    torch::Tensor& temp_edges,
+    int64_t ka,
+    int64_t mask
+)
+{
+    quantize_tiles_frac(input_tiles, output_tiles, output_indices, temp_costs, temp_edges,
+                        static_cast<int>(ka), mask);
+}
+
+void quantize_tiles_frac_batch_wrapper(
+    torch::Tensor input_rows,
+    torch::Tensor& output_rows,
+    torch::Tensor& output_indices,
+    torch::Tensor& temp_costs,
+    torch::Tensor& temp_edges,
+    torch::Tensor& status,
+    int64_t ka,
+    int64_t mask
+)
+{
+    quantize_tiles_frac_batch(input_rows, output_rows, output_indices, temp_costs, temp_edges, status,
+                              static_cast<int>(ka), mask);
+}
+
 void pack_trellis_wrapper(torch::Tensor& packed, torch::Tensor unpacked, int64_t K)
 {
     pack_trellis(packed, unpacked, K);
@@ -71,6 +100,16 @@ void unpack_trellis_wrapper(torch::Tensor& unpacked, torch::Tensor packed, int64
     unpack_trellis(unpacked, packed, K);
 }
 
+void pack_trellis_frac_wrapper(torch::Tensor& packed, torch::Tensor unpacked, int64_t ka, int64_t mask)
+{
+    pack_trellis_frac(packed, unpacked, static_cast<int>(ka), mask);
+}
+
+void unpack_trellis_frac_wrapper(torch::Tensor& unpacked, torch::Tensor packed, int64_t ka, int64_t mask)
+{
+    unpack_trellis_frac(unpacked, packed, static_cast<int>(ka), mask);
+}
+
 void pack_signs_wrapper(torch::Tensor& packed, torch::Tensor unpacked)
 {
     pack_signs(packed, unpacked);
@@ -79,6 +118,18 @@ void pack_signs_wrapper(torch::Tensor& packed, torch::Tensor unpacked)
 void reconstruct_wrapper(torch::Tensor& unpacked, torch::Tensor packed, int64_t K, bool mcg, bool mul1)
 {
     reconstruct(unpacked, packed, K, mcg, mul1);
+}
+
+void reconstruct_frac_wrapper(
+    torch::Tensor& unpacked,
+    torch::Tensor packed,
+    int64_t ka,
+    int64_t mask,
+    bool mcg,
+    bool mul1
+)
+{
+    reconstruct_frac(unpacked, packed, static_cast<int>(ka), mask, mcg, mul1);
 }
 
 void had_r_128_wrapper(
@@ -211,10 +262,15 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("had_paley2(Tensor(a!) h) -> ()");
     m.def("quantize_tiles(Tensor input_tiles, Tensor(a!) output_tiles, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, int K, bool mcg, bool mul1) -> ()");
     m.def("quantize_tiles_batch(Tensor input_rows, Tensor(a!) output_rows, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, Tensor(e!) status, int K, bool mcg, bool mul1) -> ()");
+    m.def("quantize_tiles_frac(Tensor input_tiles, Tensor(a!) output_tiles, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, int ka, int mask) -> ()");
+    m.def("quantize_tiles_frac_batch(Tensor input_rows, Tensor(a!) output_rows, Tensor(b!) output_indices, Tensor(c!) temp_costs, Tensor(d!) temp_edges, Tensor(e!) status, int ka, int mask) -> ()");
     m.def("pack_trellis(Tensor(a!) packed, Tensor unpacked, int K) -> ()");
     m.def("unpack_trellis(Tensor(a!) unpacked, Tensor packed, int K) -> ()");
+    m.def("pack_trellis_frac(Tensor(a!) packed, Tensor unpacked, int ka, int mask) -> ()");
+    m.def("unpack_trellis_frac(Tensor(a!) unpacked, Tensor packed, int ka, int mask) -> ()");
     m.def("pack_signs(Tensor(a!) packed, Tensor unpacked) -> ()");
     m.def("reconstruct(Tensor(a!) unpacked, Tensor packed, int K, bool mcg, bool mul1) -> ()");
+    m.def("reconstruct_frac(Tensor(a!) unpacked, Tensor packed, int ka, int mask, bool mcg, bool mul1) -> ()");
     m.def("had_r_128(Tensor input, Tensor(a!) output, Tensor? pre_scale, Tensor? post_scale, float scale) -> ()");
     m.def("hgemm(Tensor a, Tensor b, Tensor(a!) c) -> ()");
     m.def("fitq_encode_pass(Tensor X, Tensor cstart, Tensor cend, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, int par0, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
@@ -235,10 +291,15 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
 {
     m.impl("quantize_tiles", &quantize_tiles_wrapper);
     m.impl("quantize_tiles_batch", &quantize_tiles_batch_wrapper);
+    m.impl("quantize_tiles_frac", &quantize_tiles_frac_wrapper);
+    m.impl("quantize_tiles_frac_batch", &quantize_tiles_frac_batch_wrapper);
     m.impl("pack_trellis", &pack_trellis_wrapper);
     m.impl("unpack_trellis", &unpack_trellis_wrapper);
+    m.impl("pack_trellis_frac", &pack_trellis_frac_wrapper);
+    m.impl("unpack_trellis_frac", &unpack_trellis_frac_wrapper);
     m.impl("pack_signs", &pack_signs_wrapper);
     m.impl("reconstruct", &reconstruct_wrapper);
+    m.impl("reconstruct_frac", &reconstruct_frac_wrapper);
     m.impl("had_r_128", &had_r_128_wrapper);
     m.impl("hgemm", &hgemm_wrapper);
     m.impl("fitq_encode_pass", &fitq_encode_pass_wrapper);

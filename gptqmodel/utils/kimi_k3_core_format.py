@@ -50,10 +50,12 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         raise ValueError(f"expected 128-aligned input and standard EXL3 {codebook.upper()} tensors")
     trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", marked.marker_suffix))
     fitq = marked.name == "fitq"
-    widths = range(16, 129, 16)
+    widths = tuple(range(16, 129, 16))
     if fitq:
         from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
         widths = tuple(TILE_WIDTHS.values())  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
+    elif marked.name == "mul1":
+        widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
             or tuple(trellis.shape[:2]) != (inputs // 16, stored_outputs // 16)
             or trellis.shape[2] not in widths
@@ -64,6 +66,8 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
     if fitq:
         from ..exllamav3.modules.quant.exl3_lib.fitq import bits_of_tile_width
         bits = bits_of_tile_width(int(trellis.shape[-1]))
+    elif int(trellis.shape[-1]) % 16 != 0:
+        bits = int(trellis.shape[-1]) / 16.0
     else:
         bits = int(trellis.shape[-1] // 16)
     if not marked.supports(bits) or int(marker.reshape(()).view(torch.uint32).item()) != marked.marker(bits)[1]:

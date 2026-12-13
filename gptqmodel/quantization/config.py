@@ -1034,16 +1034,21 @@ def serialize_quant_bits(bits: Union[int, str, GGUFBits]) -> Union[int, str]:
     return normalized.serialize() if isinstance(normalized, GGUFBits) else normalized
 
 
-def _normalize_exl3_bits(bits: Union[int, float, str], *, field: str = "bits") -> float:
-    """Normalize and validate an EXL3 integer trellis width.
+def _normalize_exl3_bits(
+    bits: Union[int, float, str],
+    *,
+    field: str = "bits",
+    codebook: str = "mcg",
+) -> float:
+    """Normalize and validate an EXL3 per-module trellis width.
 
-    EXL3 stores exactly one integer trellis depth (``K``) per module: the packer
-    builds ``256 * K // 16`` entries per tile and the kernel takes ``K`` as an
-    ``int``. A fractional width therefore cannot be realised -- ``quant_bits_width``
-    floors it -- so accepting one would mislabel the checkpoint (a saved
-    ``bits: 2.5`` describing 2.0 bpw tensors). Reject it rather than silently
-    quantizing narrower. A fractional *average* is expressed with per-module
-    ``dynamic`` widths, each of which is an integer.
+    Standard EXL3 codebooks (``mcg``, ``3inst``) store an integer trellis depth
+    (``K`` in ``1..8``). ``mul1`` additionally supports half-rate widths
+    ``{1.5, 2.5, 3.5}`` (``16 * K`` uint16 words per tile, alternating
+    ``KA``/``KA+1`` steps with ``MASK = 0xAAAA``), and ``fitq`` supports ``2.5``
+    (``fitq_t2p5``). All other fractional widths or codebook combinations are
+    rejected rather than silently quantized narrower. A fractional *average* is
+    expressed with per-module ``dynamic`` widths.
     """
 
     if isinstance(bits, bool):
@@ -1061,15 +1066,24 @@ def _normalize_exl3_bits(bits: Union[int, float, str], *, field: str = "bits") -
         raise ValueError(f"EXL3Config: `{field}` must be finite.")
     if bits < 1.0 or bits > 8.0:
         raise ValueError(f"EXL3Config: `{field}` must be between 1.0 and 8.0.")
-    if not bits.is_integer():
-        raise ValueError(
-            f"EXL3Config: `{field}={bits:g}` is not an integer trellis width. EXL3 "
-            "packs one integer trellis depth (`K`) per module, so a fractional width "
-            f"cannot be realised and would silently quantize at {quant_bits_width(bits)} bpw. "
-            "Pass an integer `bits` and express a fractional average with per-module "
-            "widths, e.g. `dynamic={'model.layers.0.mlp.down_proj': {'bits': 3}}`."
-        )
-    return float(bits)
+    if bits.is_integer():
+        return float(bits)
+
+    normalized_codebook = str(codebook).strip().lower()
+    if normalized_codebook == "mul1" and bits in (1.5, 2.5, 3.5):
+        return float(bits)
+    if normalized_codebook == "fitq" and bits == 2.5:
+        return float(bits)
+
+    raise ValueError(
+        f"EXL3Config: `{field}={bits:g}` is not an integer trellis width for codebook "
+        f"`{normalized_codebook}`. Half-rate widths are supported only for `mul1` "
+        "(1.5, 2.5, 3.5 bpw) and `fitq` (2.5 bpw); unsupported fractional widths "
+        f"cannot be realised and would silently quantize at {quant_bits_width(bits)} bpw. "
+        "Pass an integer `bits`, select a supported half-rate codebook, or express a "
+        "fractional average with per-module widths, e.g. "
+        "`dynamic={'model.layers.0.mlp.down_proj': {'bits': 3}}`."
+    )
 
 
 # Canonical FP8 aliases are normalized here before validating torch runtime
@@ -5969,7 +5983,7 @@ class EXL3Config(PreProcessorConfig):
         *,
         field: str = "bits",
     ):
-        return _normalize_exl3_bits(bits_value, field=field)
+        return _normalize_exl3_bits(bits_value, field=field, codebook=self.codebook)
 
     def _normalize_dynamic_layer_config(
         self,
@@ -5980,16 +5994,19 @@ class EXL3Config(PreProcessorConfig):
         checkpoint_format: FORMAT,
     ) -> None:
         del valid_bit_widths, checkpoint_format
+        layer_codebook = layer_dict.get("codebook", self.codebook)
         for key, value in layer_dict.items():
             if key == "bits":
                 layer_dict[key] = _normalize_exl3_bits(
-                    value, field=f"dynamic['{layer_name}'].bits"
+                    value, field=f"dynamic['{layer_name}'].bits", codebook=layer_codebook
                 )
             elif key == "head_bits":
                 layer_dict[key] = (
                     None
                     if value is None
-                    else _normalize_exl3_bits(value, field=f"dynamic['{layer_name}'].head_bits")
+                    else _normalize_exl3_bits(
+                        value, field=f"dynamic['{layer_name}'].head_bits", codebook=layer_codebook
+                    )
                 )
             elif key == "group_size" and value not in (-1, None):
                 raise ValueError("EXL3Config: `group_size` is not used; keep it at `-1`.")
@@ -5999,11 +6016,22 @@ class EXL3Config(PreProcessorConfig):
         self.method = _normalize_quant_method(self.method)
         self.format = _normalize_format(self.format)
         self.pack_dtype = _normalize_pack_dtype(self.pack_dtype)
-        self.bits = _normalize_exl3_bits(self.bits, field="bits")
+
+        self.codebook = str(self.codebook).strip().lower()
+        from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_names
+
+        if self.codebook not in codebook_names():
+            raise ValueError(
+                "EXL3Config: `codebook` must be one of "
+                + ", ".join(f"`{name}`" for name in codebook_names())
+                + "."
+            )
+
+        self.bits = _normalize_exl3_bits(self.bits, field="bits", codebook=self.codebook)
         self.head_bits = (
             None
             if self.head_bits is None
-            else _normalize_exl3_bits(self.head_bits, field="head_bits")
+            else _normalize_exl3_bits(self.head_bits, field="head_bits", codebook=self.codebook)
         )
 
         if self.method != METHOD.EXL3:
@@ -6049,19 +6077,10 @@ class EXL3Config(PreProcessorConfig):
                 raise ValueError("EXL3Config: `out_scales` must be one of `always`, `never`, or `auto`.")
             self.out_scales = out_scale_aliases[normalized_out_scales]
 
-        self.codebook = str(self.codebook).strip().lower()
-        from ..exllamav3.modules.quant.exl3_lib.codebooks import codebook_names
-
-        if self.codebook not in codebook_names():
-            raise ValueError(
-                "EXL3Config: `codebook` must be one of "
-                + ", ".join(f"`{name}`" for name in codebook_names())
-                + "."
-            )
-
         if self.codebook not in ("mcg", "mul1") and (self.g_scale_mode != "gss" or self.ldlq_drift):
             raise ValueError("EXL3Config: fast_batch and ldlq_drift require mcg or mul1")
-
+        if self.g_scale_mode == "fast_batch" and isinstance(self.bits, float) and not float(self.bits).is_integer():
+            raise ValueError("EXL3Config: fast_batch requires integer bits")
         if self.tensor_storage is not None and not isinstance(self.tensor_storage, dict):
             raise ValueError("EXL3Config: `tensor_storage` must be a dictionary when provided.")
         if self.calibration is not None:
@@ -6117,12 +6136,14 @@ class EXL3Config(PreProcessorConfig):
         self.p2p = _normalize_p2p_config(self.p2p)
 
     def _update_output_payload(self, out: Dict[str, Any]) -> None:
-        # EXL3 matrices always have an integer trellis width. Keep that type in
-        # portable metadata as well: some standard HF consumers reject `2.0`.
-        # Artifact-average mixed BPW belongs in an explicit tier-plan extension,
-        # never in this standard per-matrix field.
-        out["bits"] = int(self.bits)
-        out["head_bits"] = None if self.head_bits is None else int(self.head_bits)
+        # Keep integer EXL3 widths serialized as int (some HF consumers reject
+        # `2.0`), while preserving exact half-rate widths (1.5 / 2.5 / 3.5).
+        out["bits"] = int(self.bits) if float(self.bits).is_integer() else float(self.bits)
+        out["head_bits"] = (
+            None
+            if self.head_bits is None
+            else (int(self.head_bits) if float(self.head_bits).is_integer() else float(self.head_bits))
+        )
         out["out_scales"] = self.out_scales
         out.update(self.search_options())
         out["codebook"] = self.codebook
