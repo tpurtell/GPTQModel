@@ -80,7 +80,7 @@ class SyavCode:
 
 # FORMAT.md 6.1 / 6.7 and fitq/format/specs/{t2,t2p5,t3}/spec.py: kS, the default unit's fp32 bits, the "1x" keep.
 SYAV_CODES = {
-    "t2": SyavCode("fitq_t2", 2, 8, 0x3C99E99B, 2048),
+    "t2": SyavCode("fitq_t2", 2, 8, 0x3CA325B4, 2048),
     "t2p5": SyavCode("fitq_t2p5", 2.5, 10, 0x3CA84241, 512),
     "t3": SyavCode("fitq_t3", 3, 12, 0x3CAB35F1, 128),
 }
