@@ -74,6 +74,9 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
     if fitq:
         validate_fitq_tensors(packed)
+    elif marked.name in ("fitqq2", "fitqq3"):
+        from ..exllamav3.modules.quant.exl3_lib.fitq_split_exp import CODEBOOK_NAME_TO_VALUE, validate_split_exp_tensors
+        validate_split_exp_tensors(packed, expected_value=CODEBOOK_NAME_TO_VALUE[marked.name])
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")
     if outputs != stored_outputs and bool(torch.count_nonzero(svh[outputs:])):

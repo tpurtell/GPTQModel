@@ -1478,7 +1478,7 @@ def reconstruct_exl3_tensors(
     required = {"trellis", "suh", "svh"}
     if not required.issubset(tensors):
         raise ValueError("EXL3 reconstruction is missing trellis/suh/svh tensors")
-    stored = [name for name, tensor in tensors.items() if tensor is not None]
+    stored = {name: tensor for name, tensor in tensors.items() if tensor is not None}
     return codebook_for_tensors(stored).reconstruct(tensors, device=device, dtype=dtype)
 
 

@@ -392,7 +392,7 @@ def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor) -> torch.Tens
 def _codebook_markers() -> list[str]:
     from .codebooks import codebook_names, get_codebook
 
-    return [m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None]
+    return list(dict.fromkeys(m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None))
 
 
 def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False) -> int:

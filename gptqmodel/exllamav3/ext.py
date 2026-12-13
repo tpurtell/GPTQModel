@@ -94,6 +94,7 @@ def _source_files() -> list[str]:
         "quant/exl3_gemm.cu",
         "quant/exl3_kernel_map.cu",
         "quant/fitq_beam.cu",
+        "quant/fitq_split_beam.cu",
         "quant/fitq_pmsplit.cu",
         "quant/fitq_plain8.cu",
         "quant/fitq_syav.cu",
@@ -180,6 +181,8 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_encode_pass",
         "fitq_encode_tiles",
         "fitq_encode_ldlq_block",
+        "fitq_split_encode_tiles",
+        "fitq_split_encode_ldlq_block",
         "fitq_syav_encode_tiles",
         "fitq_plain8_block",
         "bc_linear_exl3_run",
@@ -473,6 +476,48 @@ class _ExllamaV3TorchOpsFacade:
         _runtime_op("fitq_encode_ldlq_block")(
             b_w, comp, srow, b_q_out, diff_out, words_out, trellis_u32_out, status_acc,
             int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+        )
+
+    def fitq_split_encode_tiles(
+        self,
+        X: torch.Tensor,
+        qmode: int,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+    ):
+        """Experimental tail-biting FITQ Q2/Q3 split-trellis encode (bit-packing kept separate): returns (states, retry_idx)."""
+        states, retry_idx = _runtime_op("fitq_split_encode_tiles")(
+            X, int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+        )
+        return states, retry_idx
+
+    def fitq_split_encode_ldlq_block(
+        self,
+        b_w: torch.Tensor,
+        comp: torch.Tensor,
+        srow: torch.Tensor,
+        b_q_out: torch.Tensor,
+        diff_out: torch.Tensor,
+        states_out: torch.Tensor,
+        status_acc: torch.Tensor,
+        qmode: int,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+    ) -> None:
+        """Experimental zero-sync fused two-pass FITQ Q2/Q3 LDLQ 16-row block quantizer outputting raw states."""
+        _runtime_op("fitq_split_encode_ldlq_block")(
+            b_w, comp, srow, b_q_out, diff_out, states_out, status_acc,
+            int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
 
     def fitq_syav_encode_tiles(

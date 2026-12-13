@@ -78,7 +78,7 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "codebook": codebook, "apply_out_scales": apply_out_scales}
     if fitq_keep is not None:
-        if codebook != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
+        if marked.marker_suffix != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
             raise ValueError("fitq_keep is the FITQ beam width, an integer in 1..4096")
         args["fitq_keep"] = fitq_keep
     return working, raw, args, shape, raw_hessian["count"], identity_rows

@@ -23,6 +23,7 @@ class FitqCodebook(Codebook):
     name = "fitq"
     marker_suffix = "fitq"
     extra_suffixes = ("fitq_srow",)
+    marker_values = frozenset(fitq.CODE_IDS.values())
 
     def supports(self, bits) -> bool:
         return not isinstance(bits, bool) and isinstance(bits, (int, float)) and bits in fitq.CODEBOOK_NAMES
