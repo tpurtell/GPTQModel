@@ -897,28 +897,30 @@ def _ldlq_syav_many(weights: list, Ls: list, code: SyavCode, keep: int, pb=None,
     tn = n // 16
     buf_k = 128 if k % 128 == 0 else 16
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
-    prods = [torch.zeros((k, n), dtype=torch.float32, device=device) for _ in weights]
-    quants = [torch.empty((k, n), dtype=torch.float32, device=device) for _ in weights]
-    words = [torch.empty((k // 16, tn, code.words), dtype=torch.int64, device=device) for _ in weights]
+    scales = torch.stack(srows)[:, None, :]
+    prods = torch.zeros((count, k, n), dtype=torch.float32, device=device)
+    quants = torch.empty_like(prods)
+    words = torch.empty((count, k // 16, tn, code.words), dtype=torch.int64, device=device)
+    feedback = any(L is not None for L in Ls)
     done = 0
     for j in range(k, 0, -buf_k):
         i = j - buf_k
+        span = torch.stack([w[i:j] for w in weights])
+        if feedback and buf_k > 16:
+            diagonal = torch.stack([L[i:j, i:j] if L is not None else
+                                    torch.zeros((buf_k, buf_k), device=device, dtype=torch.float32) for L in Ls])
         for bj in range(buf_k, 0, -16):
             bi = bj - 16
-            targets = []
-            for m in range(count):
-                b_w, b_q, comp = weights[m][i:j], quants[m][i:j], prods[m][i:j][bi:bj]
-                if Ls[m] is not None and bj < buf_k:
-                    comp.addmm_(Ls[m][i:j][bj:, i + bi:i + bj].T, b_w[bj:] - b_q[bj:], alpha=1.0, beta=1.0)
-                rows = (b_w[bi:bj] + comp) / srows[m]
-                targets.append(_tile(rows).reshape(tn, 64, 4))
-            X = (torch.cat(targets) if count > 1 else targets[0]).contiguous()
+            comp = prods[:, i + bi:i + bj]
+            if feedback and bj < buf_k:
+                error = span[:, bj:] - quants[:, i + bj:j]
+                torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), error, out=comp)
+            rows = (span[:, bi:bj] + comp) / scales
+            X = _tile(rows.reshape(count * 16, n)).reshape(count * tn, 64, 4).contiguous()
             st = encode_tiles(X, code, keep, reference=reference)
-            q = qbytes_to_values(states_to_qbytes(st, code), code).reshape(count, 1, tn, 256)
-            w_all = states_to_fitq_words(st, code).reshape(count, tn, code.words)
-            for m in range(count):
-                quants[m][i:j][bi:bj] = _untile(q[m]) * srows[m]
-                words[m][(i + bi) // 16] = w_all[m]
+            q = qbytes_to_values(states_to_qbytes(st, code), code).reshape(count, tn, 256)
+            quants[:, i + bi:i + bj] = _untile(q).reshape(count, 16, n) * scales
+            words[:, (i + bi) // 16] = states_to_fitq_words(st, code).reshape(count, tn, code.words)
             done += 1
             if pb:
                 pb.update(done)
@@ -926,7 +928,7 @@ def _ldlq_syav_many(weights: list, Ls: list, code: SyavCode, keep: int, pb=None,
             for m in range(count):
                 if Ls[m] is not None:
                     prods[m][:i].addmm_(Ls[m][i:j][:, :i].T, weights[m][i:j] - quants[m][i:j], alpha=1.0, beta=1.0)
-    if not all(bool(torch.isfinite(q).all()) for q in quants):
+    if not bool(torch.isfinite(quants).all()):
         raise RuntimeError("FITQ ldlq produced non-finite weights")
     return [(quants[m], _words_to_trellis(words[m]), srows[m]) for m in range(count)]
 
@@ -1042,10 +1044,10 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
     tn, buf_k = n // 16, 128
     ext = _ext()
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
-    prod = [torch.zeros((k, n), dtype=torch.float32, device=device) for _ in weights]
-    quant = [torch.empty((k, n), dtype=torch.float32, device=device) for _ in weights]
-    diffs = [torch.empty((buf_k, n), dtype=torch.float32, device=device) for _ in weights]
-    trellises = [torch.empty((k // 16, tn, tile_width(code.bits)), dtype=torch.int16, device=device) for _ in weights]
+    prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
+    quant = torch.empty_like(prod)
+    diffs = torch.empty((count, buf_k, n), dtype=torch.float32, device=device)
+    trellises = torch.empty((count, k // 16, tn, tile_width(code.bits)), dtype=torch.int16, device=device)
     status_acc = torch.zeros(1, dtype=torch.int32, device=device)
     empty_i64 = _empty_cached(device, torch.int64)
     srow_cat = torch.cat(srows)
@@ -1057,25 +1059,24 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
     trellis_cat_u32 = trellis_cat.view(torch.int32)
     for j in range(k, 0, -buf_k):
         i = j - buf_k
+        span = torch.stack([w[i:j] for w in weights])
+        diagonal = torch.stack([L[i:j, i:j] for L in Ls])
         for bj in range(buf_k, 0, -16):
             bi = bj - 16
             blk_idx = (i + bi) // 16
-            for m in range(count):
-                comp = prod[m][i:j][bi:bj]
-                if bj < buf_k:
-                    comp.addmm_(Ls[m][i:j][bj:, i + bi:i + bj].T, diffs[m][bj:], alpha=1.0, beta=1.0)
-                cols = slice(m * n, (m + 1) * n)
-                w_cat[:, cols].copy_(weights[m][i:j][bi:bj])
-                comp_cat[:, cols].copy_(comp)
+            comp = prod[:, i + bi:i + bj]
+            if bj < buf_k:
+                torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
+            # The fused encoder expects matrices side by side along the column axis.
+            w_cat.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
+            comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
             ext.fitq_encode_ldlq_block(
                 w_cat, comp_cat, srow_cat, q_cat, diff_cat, empty_i64, trellis_cat_u32, status_acc,
                 code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
             )
-            for m in range(count):
-                cols = slice(m * n, (m + 1) * n)
-                quant[m][i:j][bi:bj].copy_(q_cat[:, cols])
-                diffs[m][bi:bj].copy_(diff_cat[:, cols])
-                trellises[m][blk_idx].copy_(trellis_cat[m * tn:(m + 1) * tn])
+            quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
+            diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
+            trellises[:, blk_idx].copy_(trellis_cat.view(count, tn, -1))
         if i > 0:
             for m in range(count):
                 prod[m][:i].addmm_(Ls[m][i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)

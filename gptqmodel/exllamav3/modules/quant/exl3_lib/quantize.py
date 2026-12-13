@@ -60,7 +60,7 @@ def tensor_core_perm_i(device):
 
 
 def tile_core_permute(rows: torch.Tensor, tiles_n: int) -> torch.Tensor:
-    """Move a (16, tiles_n * 16) row block into the tensor core tile layout.
+    """Move consecutive (16, tiles_n * 16) row blocks into the tensor core tile layout.
 
     ``tensor_core_perm`` reorders each 16x16 tile so that the source element
     ``r = 8*n + 2*a + m``, ``c = 8*q + b`` lands at ``p = 32*b + 8*a + 4*q + 2*n + m``.
@@ -70,13 +70,13 @@ def tile_core_permute(rows: torch.Tensor, tiles_n: int) -> torch.Tensor:
     element per thread. Both forms move the same values and are bit-identical.
     """
 
-    return rows.reshape(2, 4, 2, tiles_n, 2, 8).permute(3, 5, 1, 4, 0, 2).reshape(tiles_n, 256)
+    return rows.reshape(-1, 2, 4, 2, tiles_n, 2, 8).permute(0, 4, 6, 2, 5, 1, 3).reshape(-1, 256)
 
 
 def tile_core_permute_i(tiles: torch.Tensor, tiles_n: int, size_n: int) -> torch.Tensor:
     """Undo :func:`tile_core_permute`, back to a (16, size_n) row block."""
 
-    return tiles.reshape(tiles_n, 8, 4, 2, 2, 2).permute(4, 2, 5, 0, 3, 1).reshape(16, size_n)
+    return tiles.reshape(-1, tiles_n, 8, 4, 2, 2, 2).permute(0, 5, 3, 6, 1, 4, 2).reshape(-1, size_n)
 
 
 _DEFAULT_TILE_BATCH = 256
@@ -319,17 +319,6 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     if len(devices) == 1:
         return quantize_tiles(tiles, quant_args)
 
-    # Get pinned buffers
-    pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(tiles.shape[0])
-
-    # Copy input tiles to pinned memory. Input is always on the first device in the split
-    copy_input_event = torch.cuda.Event(blocking = False)
-    main_stream = get_quant_stream(devices[0])
-    with torch.cuda.stream(main_stream):
-        tiles = tiles.contiguous()
-        pin_tiles.copy_(tiles, non_blocking = True)
-        copy_input_event.record(main_stream)
-
     # Create split slices for input tiles, output tiles and output indices
     ratios = quant_args.get("device_ratios")
     if ratios:
@@ -347,52 +336,57 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
             split_sizes[i] += split_sizes[i + 1]
             split_sizes[i + 1] = 0
 
-    pin_split_tiles = torch.split(pin_tiles, split_sizes)
-    pin_split_q_tiles = torch.split(pin_q_tiles, split_sizes)
-    pin_split_q_idx = torch.split(pin_q_idx, split_sizes)
-
-    slice_done_events = []
-    for i, device in enumerate(devices):
-
-        stream = get_quant_stream(device)
-        with torch.cuda.device(device), torch.cuda.stream(stream):
-
-            # Wait for input in host memory
-            if i > 0:
-                stream.wait_event(copy_input_event)
-
-            if split_sizes[i] > 0:
-
-                # Asynchronously copy the slice from the pinned buffer to device memory
-                dev_tiles = pin_split_tiles[i].to(device, non_blocking = True)
-
-                # Preallocate output tensors on the device.
-                dev_q_tiles = torch.empty_like(dev_tiles, device = device)
-                dev_q_idx = torch.empty_like(dev_tiles, dtype = torch.short, device = device)
-
-                # Work buffers
-                K = quant_args["K"]
-                codebook = codebook_for_quant_args(quant_args)
-                codebook.encode_tiles(dev_tiles, K, TileWorkspace(dev_q_tiles, dev_q_idx))
-
-                # Async copy back to pinned memory
-                pin_split_q_tiles[i].copy_(dev_q_tiles, non_blocking = True)
-                pin_split_q_idx[i].copy_(dev_q_idx, non_blocking = True)
-
-            # Finished slice
-            evt = torch.cuda.Event(blocking = False)
-            slice_done_events.append(evt)
-            evt.record(stream)
-
-    # Copy pinned buffers to original device
+    # Only the remote suffix takes the host round trip. Keep staging thread-local
+    # and order its reuse on the same quant stream as the previous gather.
+    local = split_sizes[0]
+    remote = tiles.shape[0] - local
+    main_stream = get_quant_stream(devices[0])
+    outer_stream = torch.cuda.current_stream(devices[0])
+    if main_stream != outer_stream:
+        main_stream.wait_stream(outer_stream)
+        tiles.record_stream(main_stream)
     with torch.cuda.stream(main_stream):
-        for evt in slice_done_events:
-            main_stream.wait_event(evt)
-        q_tiles = torch.empty_like(tiles, device = devices[0])
-        q_idx = torch.empty_like(tiles, dtype = torch.short, device = devices[0])
-        q_tiles.copy_(pin_q_tiles, non_blocking = True)
-        q_idx.copy_(pin_q_idx, non_blocking = True)
+        tiles = tiles.contiguous()
+        q_tiles = torch.empty_like(tiles)
+        q_idx = torch.empty_like(tiles, dtype=torch.short)
+        if remote:
+            previous = getattr(_pinned_tls, "last_stream", None)
+            if previous is not None and previous != main_stream:
+                main_stream.wait_stream(previous)
+            _pinned_tls.last_stream = main_stream
+            pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(remote)
+            pin_tiles.copy_(tiles[local:], non_blocking=True)
+            ready = torch.cuda.Event()
+            ready.record(main_stream)
 
+        codebook = codebook_for_quant_args(quant_args)
+        K = quant_args["K"]
+        if local:
+            codebook.encode_tiles(tiles[:local], K, TileWorkspace(q_tiles[:local], q_idx[:local]))
+
+        offset = 0
+        for device, size in zip(devices[1:], split_sizes[1:]):
+            if not size:
+                continue
+            part = slice(offset, offset + size)
+            offset += size
+            stream = get_quant_stream(device)
+            with torch.cuda.device(device), torch.cuda.stream(stream):
+                stream.wait_event(ready)
+                dev_tiles = pin_tiles[part].to(device, non_blocking=True)
+                dev_q_tiles = torch.empty_like(dev_tiles)
+                dev_q_idx = torch.empty_like(dev_tiles, dtype=torch.short)
+                codebook.encode_tiles(dev_tiles, K, TileWorkspace(dev_q_tiles, dev_q_idx))
+                pin_q_tiles[part].copy_(dev_q_tiles, non_blocking=True)
+                pin_q_idx[part].copy_(dev_q_idx, non_blocking=True)
+            main_stream.wait_stream(stream)
+        if remote:
+            q_tiles[local:].copy_(pin_q_tiles, non_blocking=True)
+            q_idx[local:].copy_(pin_q_idx, non_blocking=True)
+    if main_stream != outer_stream:
+        outer_stream.wait_stream(main_stream)
+        q_tiles.record_stream(outer_stream)
+        q_idx.record_stream(outer_stream)
     return q_tiles, q_idx
 
 
@@ -452,6 +446,13 @@ def blockwise_preapply_had_l_(x: torch.Tensor, had_dim):
     assert k % had_dim == 0
     assert x.dtype in (torch.float32, torch.float64)
     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
+    try:
+        transformed = had @ x.view(k // had_dim, had_dim, n)
+    except torch.OutOfMemoryError:
+        pass  # Release the failed allocation's traceback before retrying one block at a time.
+    else:
+        x.copy_(transformed.reshape(k, n))
+        return
     num_blocks = k // had_dim
     for i in range(num_blocks):
         start = i * had_dim
@@ -466,6 +467,13 @@ def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
     assert n % had_dim == 0
     assert x.dtype in (torch.float32, torch.float64)
     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
+    try:
+        transformed = x.view(k, n // had_dim, had_dim) @ had
+    except torch.OutOfMemoryError:
+        pass  # Release the failed allocation's traceback before retrying one block at a time.
+    else:
+        x.copy_(transformed.reshape(k, n))
+        return
     num_blocks = n // had_dim
     for i in range(num_blocks):
         start = i * had_dim
@@ -612,8 +620,7 @@ def ldlq(
 ):
     """
     :param weight:
-        Input weights, shape (k, n). If device is "cpu", result is collected on CPU as well, saving a bunch of
-        VRAM but adding a little PCIe overhead and many sync points
+        Input weights, shape (k, n), on the first quantization device.
 
     :param L:
         LDL decomposition of regularized H
@@ -751,8 +758,8 @@ def ldlq(
 def ldlq_many(weights: list, Ls: list, quant_args: dict):
     """Block LDLQ of several matrices of one shape in lockstep, bit-identical to :func:`ldlq` on each.
 
-    Every matrix keeps its own product cache and feedback GEMMs, issued with the operands, shapes and order
-    of :func:`ldlq`; its reconstruction and indices are the ``m``-th slices of ``[M, k, n]`` /
+    Each matrix keeps its own product cache. In-span feedback is batched across matrices in the step order
+    of :func:`ldlq`. Its reconstruction and indices are the ``m``-th slices of ``[M, k, n]`` /
     ``[M, k/16, n/16, 256]`` stacks. At each 16-row step the rows of all matrices go to
     :func:`quantize_rows_batch` in one call (tiles are independent, so every tile's values and indices are the
     ones the per-matrix step produces).
@@ -792,31 +799,26 @@ def ldlq_many(weights: list, Ls: list, quant_args: dict):
     rows = torch.empty((count, 16, size_n), dtype = torch.float, device = device)
     status = torch.zeros((count,), dtype = torch.int32, device = device)
 
-    # Per-matrix views, made once (the step loop issues count x steps small ops; Python overhead is its cost).
-    W, P, Qm, R = list(weights), list(prod.unbind(0)), list(quant.unbind(0)), list(rows.unbind(0))
+    # Stack only the live span and diagonal L blocks. The long cross-span update
+    # stays per matrix, avoiding a second copy of the full factors.
     for j in range(size_k, 0, -buf_size_k):
-        i = j - buf_size_k
-        span = [(W[m][i:j], Qm[m][i:j], P[m][i:j], Ls[m][i:j], R[m]) for m in range(count)]
-        for bj in range(buf_size_k, 0, -16):
+        i = max(0, j - buf_size_k)
+        span = torch.stack([w[i:j] for w in weights])
+        diagonal = torch.stack([L[i:j, i:j] for L in Ls])
+        for bj in range(j - i, 0, -16):
             bi = bj - 16
-            for b_weight, b_weight_q, b_prod_cache, b_L, b_rows in span:
-                compensation_term = b_prod_cache[bi:bj]
-                if bj < buf_size_k:
-                    # Error so far for the current span, through this matrix's slice of its LDL factor
-                    bb_err = b_weight[bj:] - b_weight_q[bj:]
-                    bb_L = b_L[bj:, i + bi:i + bj]
-                    compensation_term.addmm_(bb_L.T, bb_err, alpha = 1.0, beta = 1.0)
-                torch.add(b_weight[bi:bj], compensation_term, out = b_rows)
+            comp = prod[:, i + bi:i + bj]
+            if i + bj < j:
+                error = span[:, bj:] - quant[:, i + bj:j]
+                torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), error, out=comp)
+            torch.add(span[:, bi:bj], comp, out=rows)
             quantize_rows_batch(rows, quant[:, i + bi:i + bj], encoded[:, (i + bi) // 16], K, codebook, status)
 
-        # Cache error term for remaining earlier spans 0:i, as ``ldlq`` does.
         if i > 0:
-            for m, (b_weight, b_weight_q, _, b_L, _) in enumerate(span):
-                b_err = b_weight - b_weight_q
-                P[m][:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
-        del span
+            for m, L in enumerate(Ls):
+                prod[m, :i].addmm_(L[i:j, :i].T, span[m] - quant[m, i:j])
 
-    del prod, rows, W, P, Qm, R
+    del prod, rows
     ok = torch.isfinite(quant).view(count, -1).all(dim = 1) & ((status & EXL3_TILE_STATUS_TERMINAL) == 0)
     return list(quant.unbind(0)), list(encoded.unbind(0)), ok
 
@@ -831,8 +833,7 @@ def fallback_quant(
     Perform the same quantization as ldlq() but without an LDL decomposition
 
     :param weight:
-        Input weights, shape (k, n). If device is "cpu", result is collected on CPU as well, saving a bunch of
-        VRAM but adding a little PCIe overhead and many sync points
+        Input weights, shape (k, n), on the first quantization device.
 
     :param q_device:
         Target device
@@ -840,7 +841,7 @@ def fallback_quant(
     :param quant_args:
         dict:
          - K: bitrate
-         - buf_size_k: buffer size for faux-LDLQ, along k
+         - devices: ordered quantization devices
 
     :param pb:
         Optional ProgressPar to update, k // 16 steps
@@ -870,55 +871,20 @@ def fallback_quant(
         tiles_k = size_k // 16
         tiles_n = size_n // 16
 
-        buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
-        assert buf_size_k % 16 == 0
-        assert size_n % buf_size_k == 0
-
-        p_row = 0
-
-        # Work buffers
-        weight_q = torch.zeros((size_k, size_n), dtype = torch.float, device = buffer_device)
-        encoded = torch.zeros((tiles_k, tiles_n, 256), dtype = torch.short, device = buffer_device)
-
-        for j in range(size_k, 0, -buf_size_k):
-            i = j - buf_size_k
-
-            # Current span is rows i:j
-            b_weight = weight[i:j].to(device)
-            b_weight_q = weight_q[i:j] if device == buffer_device else \
-                torch.zeros_like(weight_q[i:j], device = device)
-            b_encoded = encoded[i // 16 : j // 16] if device == buffer_device else \
-                torch.zeros_like(encoded[i // 16 : j // 16], device = device)
-
-            # Iterate over rows of blocks in current span
-            for bj in range(buf_size_k, 0, -16):
-                bi = bj - 16
-
-                # Input tiles for quantization
-                rows = b_weight[bi:bj]
-
-                # Pre-permute to tensor core layout
-                tiles = tile_core_permute(rows, tiles_n)
-
-                # Quantize
-                quant_w, quant_i = quantize_tiles_multigpu(tiles, quant_args)
-
-                # Undo permutation on reconstructed tiles, but keep indices in tensor core layout
-                quant_w = tile_core_permute_i(quant_w, tiles_n, size_n)
-
-                # Store result
-                b_weight_q[bi:bj] = quant_w
-                b_encoded[bi // 16 : bj // 16] = quant_i.unsqueeze(0)
-
-                # Update progress
-                if pb:
-                    p_row += 1
-                    pb.update(p_row)
-
-            # Collect output
-            if device != buffer_device:
-                weight_q[i:j] = b_weight_q.to(buffer_device)
-                encoded[i // 16 : j // 16] = b_encoded.to(buffer_device)
+        # No feedback dependency. Batch whole tile rows; the encoder independently
+        # caps scratch usage via _tile_batch_size even for a wide single row.
+        batch_rows = max(1, 4096 // max(1, tiles_n))
+        weight_q = torch.empty((size_k, size_n), dtype=torch.float, device=buffer_device)
+        encoded = torch.empty((tiles_k, tiles_n, 256), dtype=torch.short, device=buffer_device)
+        for first in range(0, tiles_k, batch_rows):
+            stop = min(first + batch_rows, tiles_k)
+            rows = slice(first * 16, stop * 16)
+            tiles = tile_core_permute(weight[rows], tiles_n)
+            values, indices = quantize_tiles_multigpu(tiles, quant_args)
+            weight_q[rows] = tile_core_permute_i(values, tiles_n, size_n)
+            encoded[first:stop] = indices.view(stop - first, tiles_n, 256)
+            if pb:
+                pb.update(stop)
 
     outer_stream.wait_stream(main_stream)
     return weight_q, encoded
@@ -1649,13 +1615,11 @@ def reconstruction_error_metrics(
 
 
 def block_trace(A: torch.Tensor, B: torch.Tensor, block_size: int = 1024):
-    # Compute trace(A @ B) by streaming 1024-column blocks of B.
-    #
-    # The partials used to be read back one at a time and accumulated in a
-    # Python float, synchronizing the device after every block. Widening each
-    # float32 partial to float64 and accumulating on the device performs the
-    # exact same ordered IEEE-754 double additions, so the result is unchanged
-    # while only one device-to-host read is needed by the caller.
+    """Compute trace(A.T @ B @ A), keeping the scalar reduction on device."""
+    try:
+        return ((B @ A) * A).sum(dtype=torch.float64)
+    except torch.OutOfMemoryError:
+        pass  # Stream columns of B when the full product does not fit.
     total = None
     for j_start in range(0, B.shape[1], block_size):
         j_end = min(j_start + block_size, B.shape[1])

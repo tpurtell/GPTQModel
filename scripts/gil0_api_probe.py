@@ -85,6 +85,22 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         replica = comm.broadcast(source, [0, 1])[1]
         return torch.equal(replica.cpu(), source.cpu())
 
+    feedback_lock = threading.Lock()
+    feedback_workers = {}
+
+    def exl3_feedback() -> bool:
+        with feedback_lock:
+            worker = feedback_workers.setdefault(threading.get_ident(), len(feedback_workers))
+        torch.cuda.set_device(worker % torch.cuda.device_count())
+        with torch.cuda.stream(torch.cuda.Stream()):
+            left = torch.ones((3, 112, 16), device="cuda").transpose(1, 2)
+            right = torch.full((3, 112, 128), worker + 1.0, device="cuda")
+            comp = torch.ones((3, 128, 128), device="cuda")[:, 16:32]
+            torch.baddbmm(comp, left, right, out=comp)
+            if not torch.equal(comp, torch.full_like(comp, 1 + 112 * (worker + 1))):
+                raise AssertionError("corrupt batched feedback")
+        return True
+
     def comm_reduce_add() -> bool:
         total = comm.reduce_add(
             [torch.ones(8192, device="cuda:0"), torch.ones(8192, device="cuda:1")],
@@ -414,6 +430,7 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         "torch.split": lambda: torch.split(t(64), 32),
         "torch.unsqueeze": lambda: torch.unsqueeze(t(64), 0),
         "torch.diagonal": lambda: torch.diagonal(t(64)),
+        "torch.baddbmm": exl3_feedback,
         "torch.matmul": lambda: torch.matmul(t(256), t(256)),
         "torch.linalg.cholesky": linalg_cholesky_concurrent,
         "torch.linalg.inv": linalg_inv_concurrent,

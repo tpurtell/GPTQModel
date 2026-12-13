@@ -95,23 +95,35 @@ def _host_block_trace(A: torch.Tensor, B: torch.Tensor, block_size: int = 1024) 
 
 
 @pytest.mark.parametrize("columns", [0, 1, 1024, 1025, 4096])
-def test_exllamav3_block_trace_matches_host_accumulation(columns: int):
-    """Device-side accumulation must be bit-identical and read the scalar once."""
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_exllamav3_block_trace_matches_fp64_oracle(columns: int, device: str, monkeypatch):
+    """The full trace stays on device. The bounded retry preserves the old reduction."""
 
-    block_trace = _get_block_trace()
+    if device == "cuda":
+        block_trace = _get_block_trace()
+    else:
+        from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import block_trace
     torch.manual_seed(41)
     # ``A`` is the [in_features, out_features] error/weight matrix and ``B`` the
     # [in_features, in_features] Hessian; the loop streams Hessian columns.
-    A = torch.randn(columns, 96, device="cuda", dtype=torch.float32)
-    B = torch.randn(columns, columns, device="cuda", dtype=torch.float32)
+    A = torch.randn(columns, 96, device=device, dtype=torch.float32)
+    basis = torch.randn(columns, 128, device=device, dtype=torch.float32)
+    B = basis @ basis.T
 
     with _ScalarReadRecorder() as recorder:
         actual = block_trace(A, B)
 
     assert recorder.scalar_reads == 0
     assert actual.dtype == torch.float64
-    assert actual.device.type == "cuda"
-    assert actual.item() == _host_block_trace(A, B)
+    assert actual.device.type == device
+    expected = (A.double().T @ (B.double() @ A.double())).trace()
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+    def oom(*args):
+        raise torch.OutOfMemoryError
+
+    monkeypatch.setattr(torch.Tensor, "__matmul__", oom)
+    assert block_trace(A, B).item() == _host_block_trace(A, B)
 
 
 def test_exllamav3_finalize_capture_h_regularizes_diagonal_in_place():

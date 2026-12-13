@@ -154,7 +154,7 @@ The **[fusion planner](docs/fusion-planner.md)** requires a model definition's `
 | ParoQuant                 | ✅          | x | x | x | ✅             |
 | GGUF                      | ✅          | x | x | x | x             |
 | FP8                       | ✅          | x | x | x | x             |
-| Exllama V3 / EXL3         | ✅          | x | x | x | x             |
+| [Exllama V3 / EXL3](docs/exl3-tile-batching.md) | ✅          | x | x | x | x             |
 | EoRA                      | ✅          | ✅ | ✅ | ✅ | x             | 
 | Group Aware Act Reordering | ✅          | ✅ | ✅ | ✅ | ✅             |
 | QQQ                       | ✅          | x | x | x | x             | 

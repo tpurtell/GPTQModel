@@ -382,3 +382,76 @@ def test_concurrent_workers_match_sequential():
             assert err == err_b and all(torch.equal(packed[k], packed_b[k]) for k in packed)
     gil = getattr(sys, "_is_gil_enabled", lambda: True)()
     print(f"GIL enabled: {gil}")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("side", ["l", "r"])
+@pytest.mark.parametrize("oom", [False, True])
+def test_preapply_strided_in_place(monkeypatch, dtype, side, oom):
+    data = torch.randn((96, 64), generator=torch.Generator().manual_seed(11), dtype=dtype).T
+    had = Q.get_hadamard_dt(32, data.device, dtype, 32 ** -0.5)
+    if side == "l":
+        expected = torch.cat([had @ block for block in data.split(32)])
+    else:
+        expected = torch.cat([block @ had for block in data.split(32, dim=1)], dim=1)
+    original = torch.Tensor.__matmul__
+
+    def matmul(a, b):
+        if a.ndim == 3 or b.ndim == 3:
+            raise torch.OutOfMemoryError
+        return original(a, b)
+
+    if oom:
+        monkeypatch.setattr(torch.Tensor, "__matmul__", matmul)
+    getattr(Q, f"blockwise_preapply_had_{side}_")(data, 32)
+    torch.testing.assert_close(data, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_tile_batch_permutation_matches_gather():
+    source = torch.arange(48 * 128).reshape(48, 128)
+    expected = source.view(3, 16, 8, 16).transpose(1, 2).reshape(-1, 256)[:, Q.tensor_core_perm("cpu")]
+    actual = Q.tile_core_permute(source, 8)
+    assert torch.equal(actual, expected)
+    assert torch.equal(Q.tile_core_permute_i(actual, 8, 128), source)
+
+
+@cuda
+def test_fallback_quant_batches_whole_tile_rows(monkeypatch):
+    device = torch.device("cuda:0")
+    weight = torch.randn(528, 2048, generator=torch.Generator().manual_seed(8)).to(device)
+    args = {"K": 8, "devices": [device], "codebook": "mcg"}
+    calls = []
+    original = Q.quantize_tiles_multigpu
+
+    def encode(tiles, args):
+        calls.append(len(tiles))
+        return original(tiles, args)
+
+    monkeypatch.setattr(Q, "quantize_tiles_multigpu", encode)
+    values, indices = Q.fallback_quant(weight, device, args)
+    assert calls == [4096, 128]
+    for i, block in enumerate(weight.split(16)):
+        expected, codes = Q.quantize_tiles(Q.tile_core_permute(block, 128), args)
+        assert torch.equal(indices[i], codes)
+        assert _bits_equal(values[16 * i:16 * (i + 1)], Q.tile_core_permute_i(expected, 128, 2048))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_tile_split_stages_only_remote_suffix(monkeypatch):
+    devices = [torch.device("cuda:0"), torch.device("cuda:1")]
+    args = {"K": 8, "devices": devices, "codebook": "mul1"}
+    source = torch.randn(64, 256, generator=torch.Generator().manual_seed(26)).to(devices[0])
+    ref, codes = Q.quantize_tiles(source, args)
+    original = Q.get_pinned
+    staged = []
+
+    def pinned(count):
+        staged.append(count)
+        return original(count)
+
+    monkeypatch.setattr(Q, "get_pinned", pinned)
+    for ratios in ([1, 1], [1, 0], [0, 1], [3, 1]):
+        values, indices = Q.quantize_tiles_multigpu(source, dict(args, device_ratios=ratios))
+        assert _bits_equal(values, ref)
+        assert torch.equal(indices, codes)
+    assert staged == [32, 64, 16]
