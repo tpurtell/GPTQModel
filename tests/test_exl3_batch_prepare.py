@@ -245,27 +245,19 @@ def test_zero_weight_sampling(tiles):
     assert not sample.any()
 
 
-def test_fitq_batch_packed_signs_and_fallback(monkeypatch):
+@pytest.mark.parametrize("device", DEVICES)
+def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
     from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq
 
-    # Admit the CPU oracle to the same chunk path as CUDA. Only the encoder is stubbed.
-    monkeypatch.setattr(fitq, "_batch_key", lambda w, a: (3, 128, 128, 128, "cpu"))
-    seen = []
-
-    def encode(state):
-        seen.append(state["L"] is None)
-        weight = state["weight"]
-        codes = torch.empty((8, 8, fitq.tile_width(3)), dtype=torch.int16)
-        return weight.clone(), codes, torch.ones(128)
-
-    monkeypatch.setattr(fitq, "_fitq_ldlq", encode)
+    # Admit the Torch CPU encoder to the same chunk path as the native CUDA encoder.
+    if device == "cpu":
+        monkeypatch.setattr(fitq, "_batch_key", lambda w, a: (4, 2, 128, 128, "cpu"))
     gen = torch.Generator().manual_seed(53)
-    weights = torch.randn(2, 128, 128, generator=gen)
-    captures = [_capture(torch.eye(128)) for _ in weights]
+    weights = torch.randn(2, 128, 128, generator=gen).to(device)
+    captures = [_capture(torch.eye(128, device=device)) for _ in weights]
     captures[1]["H"][0, 0] = -1
-    args = [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True) for _ in captures]
+    args = [dict(K=4, devices=[device], seed=7, batch_ldl=True, fitq_keep=2) for _ in captures]
     results = fitq.quantize_fitq_many(list(zip(weights, captures, args)), max_batch_bytes=1 << 22)
-    assert seen == [False, True]
     for index, (_, _, packed) in enumerate(results):
         assert args[index]["q_fallback"] == bool(index)
         for key in ("suh", "svh"):
