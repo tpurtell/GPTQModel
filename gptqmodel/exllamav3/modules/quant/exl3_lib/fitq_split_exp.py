@@ -807,9 +807,9 @@ DEFAULT_KEEP = 2048
 # Frozen Q2/Q3 split-code table (2-bit & 3-bit); `unit` remains runtime-overridable via
 # `configure_codes` / `load_codes_json` or per-call `quant_args["fitq_unit"]` / `quant_args["fitq_code"]`.
 _DEFAULT_CODE_SPECS: tuple[dict, ...] = (
-    {"name": "fitq_q2k2", "code_id": 1022, "value": "q2", "K": 2, "delta": 0, "centre": 15.0, "unit": 0.1609262079000473},
+    {"name": "fitq_q2k2", "code_id": 1022, "value": "q2", "K": 2, "delta": 0, "centre": 15.0, "unit": 0.16897252202033997},
     {"name": "fitq_q2k3", "code_id": 1023, "value": "q2", "K": 3, "delta": 6, "centre": 18.0, "unit": 0.15669238567352295},
-    {"name": "fitq_q3k2", "code_id": 1032, "value": "q3", "K": 2, "delta": 0, "centre": 22.5, "unit": 0.12650081515312195},
+    {"name": "fitq_q3k2", "code_id": 1032, "value": "q3", "K": 2, "delta": 0, "centre": 22.5, "unit": 0.1328258514404297},
     {"name": "fitq_q3k3", "code_id": 1033, "value": "q3", "K": 3, "delta": 8, "centre": 26.5, "unit": 0.11967027932405472},
 )
 
