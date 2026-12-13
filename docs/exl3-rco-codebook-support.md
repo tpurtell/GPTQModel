@@ -29,6 +29,18 @@ flowchart TD
 | Saved EXL3 scores/plans | FITQ settings could enter the same generic adapter. | `adapter_from_settings` routes through the guarded constructor and rejects unsupported codebooks/widths. |
 
 The default 3inst, MCG, and MUL1 option ladders and packed-cost calculation are
-unchanged. Ordinary FITQ quantization/loader support is unchanged. Supporting
-FITQ in RCO in the future requires the actual supported 2/2.5/3/4/6/8 widths, exact
+unchanged. Ordinary FITQ quantization/loader support is unchanged.
+
+### Half-rate `mul1` on-disk layout and inference backend
+
+Half-rate `mul1` modules (`1.5`, `2.5`, `3.5` bpw; `KA in {1, 2, 3}`, `KB = KA + 1`,
+`MASK = 0xAAAA`) alternate `KA` bits on even tile positions and `KA + 1` bits on
+odd tile positions across the 256-entry tail-biting ring, storing `16 * KA + 8`
+`int16` words per `16×16` tile (`24`, `40`, and `56` words for `1.5`, `2.5`, and
+`3.5` bpw, with `bits` saved as a float in checkpoint metadata). Loading half-rate
+`mul1` checkpoints for inference requires `BACKEND.EXL3_TORCH`; the native
+`BACKEND.EXL3_EXLLAMA_V3` GEMM path currently accepts integer widths only and
+fails closed with `NotImplementedError`.
+
+Supporting FITQ in RCO in the future requires the actual supported 2/2.5/3/4/6/8 widths, exact
 marker and row-scale storage costs, and backend/materialization validation.

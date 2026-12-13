@@ -174,7 +174,7 @@ METHOD_SUPPORTED_BITS: Dict[METHOD, Tuple[int, ...]] = {
     # FP8 is a fixed 8-bit storage format.
     METHOD.FP8: (8,),
     METHOD.BITSANDBYTES: (4, 8),
-    # EXL3 stores one integer trellis depth per module.
+    # EXL3 stores one integer trellis depth (or codebook-supported half-rate depth) per module.
     METHOD.EXL3: (1, 2, 3, 4, 5, 6, 7, 8),
     # GGUF subtypes cover q1/q2/q3/q4/q5/q6/q8 in the C++ and torch kernels.
     METHOD.GGUF: (1, 2, 3, 4, 5, 6, 8),

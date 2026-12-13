@@ -648,6 +648,15 @@ def validate_zero_route_recovery(
     return clean
 
 
+def _canonical_bits(bits: int | float) -> int | float:
+    if isinstance(bits, bool) or not isinstance(bits, (int, float)):
+        raise ValueError(f"EXL3 ledger bits must be numeric, got {bits!r}")
+    value = float(bits)
+    if not math.isfinite(value):
+        raise ValueError(f"EXL3 ledger bits must be finite, got {bits!r}")
+    return int(value) if value.is_integer() else value
+
+
 def build_projection_record(
     *,
     module_full_name: str,
@@ -666,7 +675,7 @@ def build_projection_record(
 ) -> dict[str, Any]:
     """Construct one projection record without discarding raw error terms."""
 
-    canonical_bits = int(bits) if float(bits).is_integer() else float(bits)
+    canonical_bits = _canonical_bits(bits)
     record = {
         "schema": LEDGER_SCHEMA,
         "schema_version": LEDGER_SCHEMA_VERSION,
@@ -728,7 +737,7 @@ def build_projection_record(
 def _family_record(records: list[dict[str, Any]]) -> dict[str, Any]:
     first = records[0]
     projection_bits = {
-        record["projection"]: int(record["bits"]) for record in records
+        record["projection"]: _canonical_bits(record["bits"]) for record in records
     }
     reconstructions = [
         record["quantizer_metrics"]["reconstruction"] for record in records

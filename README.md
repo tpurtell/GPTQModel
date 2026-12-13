@@ -869,15 +869,21 @@ calibration_dataset = load_dataset(
 ).select(range(1024))["text"]
 
 qcfg = EXL3Config(
-    bits=4.0,        # target average bits-per-weight
+    bits=4.0,        # integer 1..8 (plus half-rate 1.5/2.5/3.5 on mul1, 2.5 on fitq)
     head_bits=6.0,   # optional higher bitrate for attention heads / sensitive tensors
-    codebook="mcg",  # one of: mcg, mul1, 3inst
+    codebook="mcg",  # one of: mcg, mul1, 3inst, fitq
 )
 
 model = GPTQModel.load(model_id, qcfg)
 model.quantize(calibration_dataset, batch_size=1, backend=BACKEND.EXL3_EXLLAMA_V3)
 model.save(quant_path)
 ```
+
+> Half-rate `mul1` checkpoints (`1.5`, `2.5`, `3.5` bpw) pack `24`, `40`, or `56`
+> `int16` words per `16×16` tile (alternating `KA` bits on even positions and
+> `KA+1` bits on odd positions, `MASK=0xAAAA`) and load for inference via
+> `BACKEND.EXL3_TORCH` (native `EXL3_EXLLAMA_V3` GEMM currently supports integer
+> widths only and raises `NotImplementedError` on half-rate checkpoints).
 
 See [EXL3 inference buffer lifecycle](docs/exl3-native-bias-lifecycle.md) for
 native-handle invalidation and checkpoint-stable Torch wide-input inference.

@@ -949,3 +949,42 @@ def test_derive_family_records_marks_regularized_fallback_as_incomplete():
     assert agg["hessian_weighted_error_numerator"] is None
     assert agg["hessian_weighted_reference_denominator"] is None
     assert agg["hessian_weighted_relative_error"] is None
+
+
+@pytest.mark.parametrize(
+    ("proj_bits", "expected_min", "expected_mixed"),
+    [
+        ((2.5, 2.5, 2.5), 2.5, False),
+        ((2, 2.5, 2), 2, True),
+        ((1.5, 3.5, 2.5), 1.5, True),
+    ],
+)
+def test_derive_family_records_preserves_half_rate_bits_and_mixed_flag(
+    proj_bits, expected_min, expected_mixed
+):
+    names = ("gate_proj", "up_proj", "down_proj")
+    records = [
+        build_projection_record(
+            module_full_name=f"model.layers.7.mlp.experts.31.{name}",
+            layer_index=7,
+            bits=bits,
+            codebook="mul1",
+            sample_count=1024,
+            duration_seconds=1.25,
+            encoded_bytes=128,
+            device_names=["cuda:0"],
+            quantizer_metrics=_metrics(1.0),
+            provenance={"source_revision": "abc", "hessian_sha256": "def"},
+        )
+        for name, bits in zip(names, proj_bits)
+    ]
+    families = derive_family_records(records)
+    assert len(families) == 1
+    family = families[0]
+    assert family["bits"] == expected_min
+    assert family["projection_bits"] == {
+        "w1": proj_bits[0],
+        "w3": proj_bits[1],
+        "w2": proj_bits[2],
+    }
+    assert family["mixed_bits"] is expected_mixed

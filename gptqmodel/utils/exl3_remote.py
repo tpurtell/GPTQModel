@@ -320,6 +320,26 @@ def validate_projection_request(request: dict[str, Any]) -> None:
         raise ValueError("EXL3 remote projection request digest is invalid")
 
 
+def _remote_bits_valid(bits: Any, codebook: Any) -> bool:
+    if isinstance(bits, bool) or not isinstance(bits, (int, float)):
+        return False
+    if isinstance(bits, int):
+        return 1 <= bits <= 8
+    value = float(bits)
+    if not math.isfinite(value):
+        return False
+    if value.is_integer():
+        return 1 <= int(value) <= 8
+    return codebook == "mul1" and value in (1.5, 2.5, 3.5)
+
+
+def _remote_trellis_tile_words(bits: int | float) -> int:
+    value = float(bits)
+    if value.is_integer():
+        return int(value) * 16
+    return int(round(value * 16))
+
+
 def validate_remote_inputs(
     request: dict[str, Any],
     tensors: dict[str, torch.Tensor],
@@ -342,11 +362,8 @@ def validate_remote_inputs(
         or weight.shape[0] % 128
         or weight.shape[1] % 128
         or not isinstance(contract, dict)
-        or isinstance(contract.get("bits"), bool)
-        or not isinstance(contract.get("bits"), int)
-        or contract["bits"] < 1
-        or contract["bits"] > 8
         or contract.get("codebook") not in ("mcg", "mul1")
+        or not _remote_bits_valid(contract.get("bits"), contract.get("codebook"))
         or contract.get("hessian_capture") != EXL3_HESSIAN_CAPTURE_CONTRACT
         or contract.get("hessian_numerical") != EXL3_HESSIAN_NUMERICAL_CONTRACT
         or contract.get("hessian_symmetry") != EXL3_HESSIAN_SYMMETRY_CONTRACT
@@ -383,9 +400,8 @@ def validate_remote_output_tensors(
         not isinstance(shape, list)
         or len(shape) != 2
         or any(isinstance(value, bool) or not isinstance(value, int) for value in shape)
-        or isinstance(bits, bool)
-        or not isinstance(bits, int)
         or codebook not in ("mcg", "mul1")
+        or not _remote_bits_valid(bits, codebook)
     ):
         raise ValueError("EXL3 remote output tensor contract is invalid")
     expected_names = {"trellis", "suh", "svh", codebook}
@@ -398,7 +414,7 @@ def validate_remote_output_tensors(
     marker = tensors[codebook]
     if (
         trellis.dtype != torch.int16
-        or list(trellis.shape) != [rows // 16, columns // 16, bits * 16]
+        or list(trellis.shape) != [rows // 16, columns // 16, _remote_trellis_tile_words(bits)]
         or suh.dtype != torch.float16
         or list(suh.shape) != [rows]
         or svh.dtype != torch.float16

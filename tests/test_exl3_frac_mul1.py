@@ -177,6 +177,102 @@ def _independent_frac_viterbi_oracle(
     return lut[indices], indices.to(torch.uint16).view(torch.int16)
 
 
+def _independent_frac_rescaled_oracle(
+    source: torch.Tensor,
+    ka: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent Torch FP64 shifted-cost DP oracle matching quantize_tiles_frac_rescaled_kernel."""
+    assert ka in (1, 2, 3)
+    kb = ka + 1
+    e_a = 65536 >> ka
+    e_b = 65536 >> kb
+    q_a = 1 << ka
+    q_b = 1 << kb
+
+    weights = source.cpu().float().double()
+    count = weights.shape[0]
+    lut = _independent_mul1_lut()
+    lut_f64 = lut.double()
+
+    even_states = torch.arange(65536, dtype=torch.long).reshape(q_b, e_b)
+    even_in = even_states >> ka
+    even_dec = lut_f64[even_states]
+
+    odd_states = torch.arange(65536, dtype=torch.long).reshape(q_a, e_a)
+    odd_in = odd_states >> kb
+    odd_dec = lut_f64[odd_states]
+
+    abs_w = weights.abs()
+    m_vals = torch.where(abs_w <= 4.0, (abs_w + 4.0) ** 2, 16.0 * abs_w)
+    m_total = m_vals.sum(dim=1)
+    inv_scale = torch.where(m_total > 16384.0, 16384.0 / m_total, torch.ones_like(m_total))
+
+    hist_even = torch.empty((count, 128, e_b), dtype=torch.uint8)
+    hist_odd = torch.empty((count, 128, e_a), dtype=torch.uint8)
+
+    def forward(roll: int, fixed: torch.Tensor | None = None) -> torch.Tensor:
+        cost_a: torch.Tensor | None = None
+        cost_b: torch.Tensor | None = None
+        for step in range(256):
+            ri = (step + roll) & 255
+            w = weights[:, ri, None, None]
+            wc = w.clamp(-4.0, 4.0)
+            s = inv_scale[:, None, None]
+            if (ri & 1) == 0:
+                step_err = (even_dec[None] - wc) * (even_dec[None] + wc - 2.0 * w) * s
+                if step > 0:
+                    prev = cost_a[:, even_in].double()
+                    cand = torch.where(torch.isinf(prev), torch.full_like(step_err, float("inf")), prev + step_err)
+                else:
+                    cand = step_err
+                    if fixed is not None:
+                        cand = cand.masked_fill(even_in[None] != fixed[:, None, None], float("inf"))
+                best, sym = cand.min(dim=1)
+                cost_b = best.float().half()
+                hist_even[:, ri >> 1] = sym.to(torch.uint8)
+            else:
+                step_err = (odd_dec[None] - wc) * (odd_dec[None] + wc - 2.0 * w) * s
+                prev = cost_b[:, odd_in].double()
+                cand = torch.where(torch.isinf(prev), torch.full_like(step_err, float("inf")), prev + step_err)
+                best, sym = cand.min(dim=1)
+                cost_a = best.float().half()
+                hist_odd[:, ri >> 1] = sym.to(torch.uint8)
+        assert cost_a is not None
+        return cost_a
+
+    final_cost_a = forward(128)
+    edge = final_cost_a.double().argmin(dim=1)
+    for step in range(255, -1, -1):
+        ri = (step + 128) & 255
+        if ri & 1:
+            k_val = hist_odd[:, ri >> 1].gather(1, edge[:, None]).squeeze(1).long()
+            encoded = (k_val << (16 - ka)) | edge
+            edge = encoded >> kb
+        else:
+            k_val = hist_even[:, ri >> 1].gather(1, edge[:, None]).squeeze(1).long()
+            encoded = (k_val << (16 - kb)) | edge
+            edge = encoded >> ka
+            if ri == 0:
+                break
+
+    anchor = edge.clone()
+    forward(0, anchor)
+    edge = anchor.clone()
+    indices = torch.empty((count, 256), dtype=torch.long)
+    for ri in range(255, -1, -1):
+        if ri & 1:
+            k_val = hist_odd[:, ri >> 1].gather(1, edge[:, None]).squeeze(1).long()
+            encoded = (k_val << (16 - ka)) | edge
+            edge = encoded >> kb
+        else:
+            k_val = hist_even[:, ri >> 1].gather(1, edge[:, None]).squeeze(1).long()
+            encoded = (k_val << (16 - kb)) | edge
+            edge = encoded >> ka
+        indices[:, ri] = encoded
+    assert torch.equal(edge, anchor), "half-rate rescaled oracle failed tail-biting closure"
+    return lut[indices], indices.to(torch.uint16).view(torch.int16)
+
+
 def _independent_pack_scalar_bitstream(encoded: torch.Tensor, ka: int) -> torch.Tensor:
     """Bit-by-bit scalar reference packer for independent verification."""
     rows, cols, _ = encoded.shape
@@ -553,7 +649,7 @@ def test_cuda_overflow_rescue_prevents_silent_edge_zero(ka):
         pytest.skip(f"KA={ka} exceeds device opt-in shared memory")
 
     g = torch.Generator().manual_seed(8800 + ka)
-    tiles = torch.randn((5, 256), generator=g, dtype=torch.float32)
+    tiles = torch.randn((8, 256), generator=g, dtype=torch.float32)
     # Tile 0: normal
     # Tile 1: FP16 DP cumulative-cost overflow (|w| = 500 -> (d-w)^2 ~ 250k > 65504)
     tiles[1] = torch.full((256,), 500.0)
@@ -561,8 +657,12 @@ def test_cuda_overflow_rescue_prevents_silent_edge_zero(ka):
     tiles[2] = torch.linspace(-1e5, 1e5, 256)
     # Tile 3: extreme negative outlier
     tiles[3] = torch.full((256,), -1e12)
-    # Tile 4: non-finite (NaN) — must stay poisoned without suppressing rescue of tiles 1..3!
-    tiles[4, 17] = float("nan")
+    # Tiles 4..6: single-spike seam cases at ri = 0, 128, 255
+    for idx_t, seam_ri in ((4, 0), (5, 128), (6, 255)):
+        tiles[idx_t] = torch.randn((256,), generator=g, dtype=torch.float32) * 0.5
+        tiles[idx_t, seam_ri] = 1e5
+    # Tile 7: non-finite (NaN) — must stay poisoned without suppressing rescue of tiles 1..6!
+    tiles[7, 17] = float("nan")
 
     tiles_gpu = tiles.cuda()
     out_gpu = torch.empty_like(tiles_gpu)
@@ -578,20 +678,20 @@ def test_cuda_overflow_rescue_prevents_silent_edge_zero(ka):
     idx_cpu = idx_gpu.cpu()
     lut = _independent_mul1_lut()
 
-    # Tiles 0..3 must be finite, closed, and non-trivial (never silent edge=0 zeros).
-    for t in range(4):
+    # Tiles 0..6 must be finite, closed, and non-trivial (never silent edge=0 zeros).
+    for t in range(7):
         assert torch.isfinite(out_cpu[t]).all(), f"tile {t} not finite for KA={ka}"
         _assert_ring_closure(idx_cpu[t : t + 1], ka)
         u16 = idx_cpu[t].to(torch.int64) & 0xFFFF
         assert torch.equal(out_cpu[t], lut[u16])
-        # Verify positive/negative extreme tiles select strong positive/negative codebook values.
-        if t == 1:
-            assert out_cpu[t].mean().item() > 1.5, f"positive outlier tile collapsed: mean={out_cpu[t].mean().item()}"
-        elif t == 3:
-            assert out_cpu[t].mean().item() < -1.5, f"negative outlier tile collapsed: mean={out_cpu[t].mean().item()}"
 
-    # Tile 4 (non-finite) must remain NaN-poisoned.
-    assert torch.isnan(out_cpu[4, 0]).item()
+    # Rescued tiles 1..6 must match the independent FP64 shifted-cost DP oracle bit-for-bit.
+    exp_rescue_out, exp_rescue_idx = _independent_frac_rescaled_oracle(tiles[1:7], ka)
+    torch.testing.assert_close(out_cpu[1:7], exp_rescue_out, rtol=0, atol=0)
+    torch.testing.assert_close(idx_cpu[1:7], exp_rescue_idx, rtol=0, atol=0)
+
+    # Tile 7 (non-finite) must remain NaN-poisoned.
+    assert torch.isnan(out_cpu[7, 0]).item()
 
     # Follow-up normal launch on the same stream must observe cleared *d_flag and match oracle.
     normal = torch.randn((2, 256), generator=g, dtype=torch.float32)

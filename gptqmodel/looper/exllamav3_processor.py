@@ -2316,7 +2316,7 @@ class EXL3Processor(LoopProcessor):
             "K": (
                 self._target_bits(module, module_qcfg)
                 if bits_override is None
-                else self._canonical_bits(bits_override)
+                else EXL3Processor._canonical_bits(bits_override)
             ),
             "devices": [device],
             "apply_out_scales": _OUT_SCALES_TO_ARG.get(module_qcfg.out_scales, None),

@@ -726,3 +726,55 @@ def test_remote_forwards_search_options(monkeypatch, tmp_path):
                                   worker_identity=contract["execution"],
                                   checkpoint_store=EXL3ProjectionCheckpointStore(tmp_path))
     assert options.items() <= observed.items()
+
+
+@pytest.mark.parametrize(("bits", "tile_words"), [(1.5, 24), (2.5, 40), (3.5, 56)])
+def test_remote_validators_accept_half_rate_mul1_and_reject_mcg(bits, tile_words) -> None:
+    endpoint = _endpoint("spark-a")
+    weight, hessian = _inputs()
+    contract = {
+        "bits": bits,
+        "codebook": "mul1",
+        "hessian_capture": "raw-xtx-sum-fp32-v1",
+        "hessian_numerical": EXL3_HESSIAN_NUMERICAL_CONTRACT,
+        "hessian_symmetry": EXL3_HESSIAN_SYMMETRY_CONTRACT,
+        "apply_out_scales": None,
+        "sigma_reg": 0.025,
+        "seed": 787,
+        "execution": EXL3RemoteClient.execution_contract(endpoint),
+    }
+    request = build_projection_request(
+        module_full_name="model.layers.7.mlp.experts.31.gate_proj",
+        layer_index=7,
+        input_weight=weight,
+        hessian=hessian,
+        sample_count=1024,
+        quantizer_contract=contract,
+        family_join={"source_revision": "test-source"},
+        route_evidence=None,
+    )
+    exl3_remote.validate_remote_inputs(request, {"input_weight": weight, "hessian": hessian})
+    tensors = {
+        "trellis": torch.zeros((8, 8, tile_words), dtype=torch.int16),
+        "suh": torch.ones(128, dtype=torch.float16),
+        "svh": torch.ones(128, dtype=torch.float16),
+        "mul1": torch.tensor([1], dtype=torch.int32),
+    }
+    validate_remote_output_tensors(request, tensors)
+
+    bad_tensors = {**tensors, "trellis": torch.zeros((8, 8, 32), dtype=torch.int16)}
+    with pytest.raises(ValueError, match="geometry is inconsistent"):
+        validate_remote_output_tensors(request, bad_tensors)
+
+    mcg_request = build_projection_request(
+        module_full_name="model.layers.7.mlp.experts.31.gate_proj",
+        layer_index=7,
+        input_weight=weight,
+        hessian=hessian,
+        sample_count=1024,
+        quantizer_contract={**contract, "codebook": "mcg"},
+        family_join={"source_revision": "test-source"},
+        route_evidence=None,
+    )
+    with pytest.raises(ValueError, match="contract is invalid"):
+        exl3_remote.validate_remote_inputs(mcg_request, {"input_weight": weight, "hessian": hessian})
