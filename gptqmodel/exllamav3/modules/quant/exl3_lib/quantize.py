@@ -25,6 +25,7 @@ from .codebooks.trellis import (
     trellis_tile_words,
 )
 from .host_memory import exl3_host_reservation
+from .refit import refit_exl3_scales, scale_refit_iterations
 
 
 # Constant
@@ -2688,6 +2689,28 @@ def _exl3_finish(
     weight_q, encoded_q = state["weight_q"], state["encoded_q"]
     state.clear()
 
+    # Optional post-LDLQ refit of the serialized channel scales (refit.py). It
+    # needs the dequantized-weight-space Hessian, so it skips a fallback matrix
+    # and a cached H_t conjugated with another projection's scales.
+    refit_iterations = scale_refit_iterations(quant_args)
+    refit = None
+    refit_status = None
+    if refit_iterations:
+        if q_fallback:
+            refit_status = "skipped_fallback"
+        elif not hessian_uses_su_scale:
+            refit_status = "skipped_foreign_hessian_scale"
+        else:
+            try:
+                refit = refit_exl3_scales(
+                    weight_r, weight_q, su, sv, H,
+                    reg_addend=float(quant_args.get("hessian_regularization_diagonal_addend", 0.0)),
+                    iterations=refit_iterations, device=device, had_k=had_k, had_n=had_n,
+                )
+                refit_status = refit.status
+            except torch.OutOfMemoryError:
+                refit_status = "out_of_memory"
+
     # Metrics. Keep every component needed to compare K values; a lone
     # proxy number is insufficient because the fallback and Hessian paths
     # do not have the same meaning.
@@ -2774,6 +2797,28 @@ def _exl3_finish(
     else:
         proxy_err = error_metrics["mse"]
 
+    # The refit's error is the undamped numerator at the serialized FP16
+    # scales, in the H_t (unit-RMS su) scale; hessian_num carries rms(su)^2.
+    proxy_precision = None if q_fallback else "fp32_pre_fp16_cast"
+    refit_metrics = None
+    if refit_iterations:
+        refit_metrics = {"iterations": refit_iterations, "status": refit_status}
+        if refit is not None:
+            su_rms_sq = su_rms * su_rms
+            refit_metrics.update(
+                accepted_steps=refit.accepted,
+                exponent_shift=refit.exponent_shift,
+                hessian_weighted_error_fp16_before=refit.error_before * su_rms_sq,
+                hessian_weighted_error_fp16_after=refit.error_after * su_rms_sq,
+            )
+            if refit.accepted:
+                su, sv = refit.su, refit.sv
+                if hessian_status == "ok" and hessian_den:
+                    hessian_num = refit.error_after * su_rms_sq
+                    hessian_ratio = hessian_num / hessian_den
+                    proxy_err = hessian_ratio
+                    proxy_precision = "fp16_refit_scales"
+
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,
@@ -2791,9 +2836,7 @@ def _exl3_finish(
             error_metrics["mse"] if q_fallback else hessian_ratio
         ),
         "hessian_domain": hessian_domain,
-        "hessian_proxy_precision": (
-            None if q_fallback else "fp32_pre_fp16_cast"
-        ),
+        "hessian_proxy_precision": proxy_precision,
         "hessian_sample_count": int(sample_count),
         "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),
         "hessian_numerical_contract": quant_args.get(
@@ -2824,6 +2867,8 @@ def _exl3_finish(
         "apply_out_scales": bool(apply_out_scales),
         "reconstruction": error_metrics,
     }
+    if refit_metrics is not None:
+        quant_args["error_metrics"]["scale_refit"] = refit_metrics
     weight_r = None
     E = None
 

@@ -5951,6 +5951,13 @@ class EXL3Config(PreProcessorConfig):
         default=None,
         metadata={"help": "Positive regex allowlist of module names eligible for EXL3 quantization."},
     )
+    refit_scales: int = field(
+        default=0,
+        metadata={
+            "help": "Post-LDLQ refit rounds of the serialized scales: suh/svh for the trellis codebooks, "
+            "fitq_srow for FITQ (any positive value). 0 disables it; the packed format is unchanged."
+        },
+    )
 
     def search_options(self) -> Dict[str, Any]:
         """Include only non-default choices in durable projection identities."""
@@ -5961,6 +5968,8 @@ class EXL3Config(PreProcessorConfig):
             options["batch_ldl"] = True
         if self.ldlq_drift:
             options["ldlq_drift"] = True
+        if self.refit_scales:
+            options["refit_scales"] = self.refit_scales
         return options
 
     @property
@@ -6081,6 +6090,10 @@ class EXL3Config(PreProcessorConfig):
             raise ValueError("EXL3Config: fast_batch and ldlq_drift require mcg or mul1")
         if self.g_scale_mode == "fast_batch" and isinstance(self.bits, float) and not float(self.bits).is_integer():
             raise ValueError("EXL3Config: fast_batch requires integer bits")
+
+        if isinstance(self.refit_scales, bool) or not isinstance(self.refit_scales, int) or self.refit_scales < 0:
+            raise ValueError("EXL3Config: `refit_scales` must be a non-negative integer.")
+
         if self.tensor_storage is not None and not isinstance(self.tensor_storage, dict):
             raise ValueError("EXL3Config: `tensor_storage` must be a dictionary when provided.")
         if self.calibration is not None:

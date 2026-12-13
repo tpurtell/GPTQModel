@@ -371,6 +371,9 @@ def validate_remote_inputs(
         or not isinstance(contract.get("batch_ldl", False), bool)
         or not isinstance(contract.get("ldlq_drift", False), bool)
         or contract.get("apply_out_scales") not in (None, True, False)
+        or isinstance(contract.get("refit_scales", 0), bool)
+        or not isinstance(contract.get("refit_scales", 0), int)
+        or contract.get("refit_scales", 0) < 0
         or isinstance(contract.get("sigma_reg"), bool)
         or not isinstance(contract.get("sigma_reg"), (int, float))
         or not isinstance(contract.get("seed"), int)
@@ -529,7 +532,7 @@ def execute_remote_projection(
         "K": contract["bits"],
         "devices": [target],
         "apply_out_scales": contract["apply_out_scales"],
-        **{key: contract[key] for key in ("g_scale_mode", "batch_ldl", "ldlq_drift") if key in contract},
+        **{key: contract[key] for key in ("g_scale_mode", "batch_ldl", "ldlq_drift", "refit_scales") if key in contract},
         "sigma_reg": float(contract["sigma_reg"]),
         "seed": contract["seed"],
         "codebook": contract["codebook"],

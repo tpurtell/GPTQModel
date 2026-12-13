@@ -631,6 +631,31 @@ def test_request_surfaces_authenticated_worker_error(monkeypatch) -> None:
         )
 
 
+@pytest.mark.parametrize("options,accepted", [({}, 0), ({"refit_scales": 2}, 2), ({"refit_scales": -1}, None),
+                                              ({"refit_scales": True}, None)])
+def test_refit_scales_is_bound_to_the_request_and_reaches_the_worker_quantizer(
+    monkeypatch, tmp_path, options, accepted
+) -> None:
+    endpoint = _endpoint("spark-a")
+    weight, hessian = _inputs()
+    request = _request(weight, hessian, endpoint, **options)
+    assert (request["request_sha256"] == _request(weight, hessian, endpoint)["request_sha256"]) is (not options)
+    seen = []
+
+    def quantizer(_weight, _hessian, quant_args, **_kwargs):
+        seen.append(quant_args.get("refit_scales", 0))
+        raise RuntimeError("stop")
+    monkeypatch.setattr(exl3_remote, "quantize_exl3", quantizer)
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    identity = {"name": endpoint.name, "preflight_sha256": endpoint.preflight_sha256,
+                "image_digest": endpoint.image_digest}
+    with pytest.raises(ValueError if accepted is None else RuntimeError):
+        execute_remote_projection(request=request, tensors={"input_weight": weight, "hessian": hessian},
+                                  device="cuda:0", worker_identity=identity,
+                                  checkpoint_store=EXL3ProjectionCheckpointStore(tmp_path / "store"))
+    assert seen == ([] if accepted is None else [accepted])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="EXL3 requires CUDA")
 def test_worker_quantization_resumes_from_its_packed_checkpoint(tmp_path) -> None:
     endpoint = _endpoint("spark-a")

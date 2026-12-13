@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Post-LDLQ scale refit (exl3_lib/refit.py, fitq.refit_row_scales) against an independent FP64 Torch oracle.
+
+The oracle works on dense dequantized matrices in the original basis and shares no code with the refit: its own
+Sylvester Hadamard, the raw covariance, and the reconstruction written out as diag(suh) Q Wq Q diag(svh). The CPU
+tests cover the refit math; the CUDA tests run the shipped quantizers for every codebook.
+"""
+
+import math
+
+import pytest
+import torch
+
+from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
+from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as Q
+from gptqmodel.exllamav3.modules.quant.exl3_lib import refit as R
+from gptqmodel.utils import glm5_core
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+REG = 0.025
+CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4, 6, 8)]
+FITQ_TRELLIS = [2, 2.5, 3, 4, 6]
+
+
+def _rotation(size):
+    h = torch.ones(1, 1, dtype=torch.float64)
+    while h.shape[0] < 128:
+        h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)))
+    return torch.block_diag(*[h / math.sqrt(128)] * (size // 128))
+
+
+def _problem(k=128, n=256, seed=1, noise=0.15, su_scale=1.0, sv_scale=1.0, dead=0):
+    """One encoded matrix with spread scales, a correlated covariance and a reconstruction whose rows and columns
+    are biased, so that a refit has something to find."""
+    g = torch.Generator().manual_seed(seed)
+    wr = torch.randn(k, n, generator=g)
+    wq = (wr + noise * torch.randn(k, n, generator=g)) * (1 + 0.05 * torch.randn(k, 1, generator=g))
+    su = (torch.randn(k, 1, generator=g).sign() * torch.exp(0.5 * torch.randn(k, 1, generator=g))).float() * su_scale
+    sv = (torch.randn(1, n, generator=g).sign() * torch.exp(0.3 * torch.randn(1, n, generator=g))).float() * sv_scale
+    if dead:
+        sv[:, -dead:] = 0
+    X = torch.randn(4 * k, k // 2, generator=g, dtype=torch.float64) @ torch.randn(k // 2, k, generator=g,
+                                                                                  dtype=torch.float64)
+    X += 0.3 * torch.randn(4 * k, k, generator=g, dtype=torch.float64)
+    cov = X.T @ X / len(X)
+    rms = float(su.double().square().mean().sqrt())
+    s = (su.double() / rms).flatten()
+    rot = _rotation(k)
+    damped = s[:, None] * cov * s[None, :]
+    reg = REG * float(damped.diagonal().mean())
+    H = rot @ (damped + reg * torch.eye(k, dtype=torch.float64)) @ rot
+    H = (0.5 * (H + H.T)).float()
+    # The covariance H_t really stands for, after its FP32 storage.
+    G = rot @ H.double() @ rot - reg * torch.eye(k, dtype=torch.float64)
+    return dict(wr=wr, wq=wq, su=su, sv=sv, H=H, reg=reg, G=0.5 * (G + G.T), s=s)
+
+
+def _oracle(p, su, sv):
+    """tr(dW^T cov dW) / rms(su)^2 for dense W and its reconstruction, dW divided by the original s = su / rms(su)."""
+    left, right = _rotation(p["wr"].shape[0]), _rotation(p["wr"].shape[1])
+    target = p["su"].double() * (left @ p["wr"].double() @ right) * p["sv"].double()
+    actual = su.double().reshape(-1, 1) * (left @ p["wq"].double() @ right) * sv.double().reshape(1, -1)
+    delta = (target - actual) / p["su"].double()
+    return float(torch.trace(delta.T @ p["G"] @ delta))
+
+
+def _refit(p, iterations, device="cpu"):
+    return R.refit_exl3_scales(p["wr"].clone().to(device), p["wq"].clone().to(device), p["su"].to(device),
+                               p["sv"].to(device), p["H"].to(device), reg_addend=p["reg"], iterations=iterations,
+                               device=torch.device(device), had_k=128, had_n=128)
+
+
+def _is_fp16(x):
+    return torch.equal(x.to(torch.float16).to(x.dtype), x)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+@pytest.mark.parametrize("k,n,noise", [(128, 256, 0.3), (256, 128, 0.1), (256, 384, 0.01)])
+def test_refit_lowers_the_oracle_error_monotonically_on_the_fp16_scales(device, k, n, noise):
+    p = _problem(k, n, seed=k + n, noise=noise)
+    plain = _oracle(p, p["su"].half(), p["sv"].half())
+    previous = plain
+    for iterations in (1, 2, 4):
+        r = _refit(p, iterations, device)
+        su, sv = r.su.cpu(), r.sv.cpu()
+        assert r.status == "ok" and 1 <= r.accepted <= 2 * iterations
+        assert su.shape == p["su"].shape and sv.shape == p["sv"].shape and _is_fp16(su) and _is_fp16(sv)
+        error = _oracle(p, su, sv)
+        assert r.error_before == pytest.approx(plain, rel=1e-6)
+        assert r.error_after == pytest.approx(error, rel=1e-6)
+        assert error < plain and error <= previous * (1 + 1e-9)
+        previous = error
+
+
+def test_every_accepted_step_strictly_lowers_the_oracle_error(monkeypatch):
+    p = _problem(seed=9)
+    cast = []
+    original = R._Problem.difference
+
+    def spy(self, a, b):
+        change = original(self, a, b)
+        cast.append((a, b, float(change)))
+        return change
+    monkeypatch.setattr(R._Problem, "difference", spy)
+    _refit(p, 6)
+    assert cast
+    su = p["su"].double().flatten()
+    for (rho_a, s_a), (rho_b, s_b), change in cast:
+        before, after = _oracle(p, su * rho_b, s_b), _oracle(p, su * rho_a, s_a)
+        assert change == pytest.approx(after - before, rel=1e-6, abs=1e-9 * before)
+        assert torch.equal((su * rho_a).float().half().float(), (su * rho_a).float())     # evaluated on FP16 values
+
+
+def test_half_steps_match_dense_fp64_solutions():
+    p = _problem(128, 128, seed=3)
+    P = R._Problem(p["wr"], p["wq"], p["su"], p["sv"], p["H"], p["reg"], torch.device("cpu"), 128, 128)
+    ones, sv = torch.ones(128, dtype=torch.float64), p["sv"].double().flatten()
+    left = _rotation(128)
+    target = left @ p["wr"].double() @ left * sv
+    basis = left @ p["wq"].double() @ left
+    G = p["G"]
+    expected_sv = torch.stack([(basis[:, j] @ G @ target[:, j]) / (basis[:, j] @ G @ basis[:, j]) for j in range(128)])
+    ratio = (expected_sv / sv).clamp(0.5, 2.0)
+    torch.testing.assert_close(P.sv_step(ones, sv), sv * ratio, rtol=1e-6, atol=1e-9)
+
+    # su: the normal equations of min_d tr(X^T G X), X = target - (1 + d) o current, built entry by entry.
+    current = basis * sv
+    A = torch.zeros(128, 128, dtype=torch.float64)
+    b = torch.zeros(128, dtype=torch.float64)
+    for j in range(128):
+        q = current[:, j]
+        A += torch.outer(q, q) * G
+        b += q * (G @ (target[:, j] - q))
+    d = torch.linalg.solve(A, b)
+    assert float(d.abs().max()) < 0.5                     # inside the trust interval: the line search takes t = 1
+    torch.testing.assert_close(P.su_step(ones, sv), 1 + d, rtol=1e-6, atol=1e-6)
+
+
+def test_line_search_stays_in_the_trust_interval_and_still_descends():
+    p = _problem(seed=4)
+    p["wq"] = p["wq"] * torch.exp(1.5 * torch.randn(128, 1, generator=torch.Generator().manual_seed(1)))
+    P = R._Problem(p["wr"], p["wq"], p["su"], p["sv"], p["H"], p["reg"], torch.device("cpu"), 128, 128)
+    start = (torch.ones(128, dtype=torch.float64), p["sv"].double().flatten())
+    rho = P.su_step(*start)
+    assert float(rho.min()) >= 0.5 - 1e-12 and float(rho.max()) <= 2 + 1e-12
+    assert float(rho.min()) < 0.5 + 1e-9 or float(rho.max()) > 2 - 1e-9        # the bound is active here
+    assert float(P.objective(rho, start[1])) < float(P.objective(*start))
+
+
+def test_a_fixed_point_keeps_the_original_tensors():
+    p = _problem(noise=0.0)
+    p["wq"] = p["wr"].clone()
+    p["su"], p["sv"] = p["su"].half().float(), p["sv"].half().float()
+    r = _refit(p, 4)
+    assert r.status == "no_improvement" and r.accepted == 0 and r.error_before == r.error_after == 0.0
+    assert torch.equal(r.su, p["su"]) and torch.equal(r.sv, p["sv"])
+
+
+def test_dead_output_columns_stay_zero():
+    r = _refit(_problem(dead=64), 3)
+    assert r.accepted and bool((r.sv[:, -64:] == 0).all()) and bool((r.sv[:, :-64] != 0).all())
+
+
+def test_exponent_shift_is_exact_and_minimal():
+    one = torch.ones(4)
+    assert R.fp16_exponent_shift(one, one) == 0
+    assert R.fp16_exponent_shift(one * 2.0 ** -14, one * 65504) == 0                  # endpoints are representable
+    assert R.fp16_exponent_shift(one * 2.0 ** -15, one) == 1
+    assert R.fp16_exponent_shift(one, one * 2.0 ** -15) == -1
+    assert R.fp16_exponent_shift(one * 2.0 ** 16, one) == -1
+    assert R.fp16_exponent_shift(torch.zeros(4), one) == 0
+
+
+@pytest.mark.parametrize("su_scale,sv_scale,baseline_finite", [(2.0 ** -16, 64.0, True), (2.0 ** 18, 2.0 ** -8, False)])
+def test_balancing_repairs_subnormal_and_overflowing_casts(su_scale, sv_scale, baseline_finite):
+    p = _problem(seed=6, su_scale=su_scale, sv_scale=sv_scale)
+    r = _refit(p, 2)
+    assert r.status == "ok" and r.exponent_shift != 0 and math.isfinite(r.error_before) is baseline_finite
+    for x in (r.su, r.sv):
+        assert _is_fp16(x) and float(x.abs().min()) >= 2.0 ** -14 and bool(torch.isfinite(x).all())
+    assert r.error_after == pytest.approx(_oracle(p, r.su, r.sv), rel=1e-6)
+    # The same matrix with scales in range finds the same error (quadratic in sv): the shift itself costs nothing.
+    assert r.error_after == pytest.approx(_refit(_problem(seed=6), 2).error_after * sv_scale ** 2, rel=1e-2)
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, "2", None])
+def test_refit_scales_is_validated(value):
+    with pytest.raises(ValueError, match="refit_scales"):
+        R.scale_refit_iterations({"refit_scales": value})
+
+
+def _fitq_oracle(p, codes, srow):
+    delta = p["weight"].double() - codes.double() * srow.double()
+    return (delta * (p["G"] @ delta)).sum(0)
+
+
+@pytest.mark.parametrize("bits", FITQ_TRELLIS)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(bits, device):
+    g = torch.Generator().manual_seed(int(10 * bits))
+    k, n = 128, 128
+    trellis = torch.randint(-2 ** 15, 2 ** 15, (k // 16, n // 16, F.tile_width(bits)), generator=g, dtype=torch.int16)
+    base = _problem(k, n, seed=21)
+    codes = F.reconstruct_rotated(trellis, torch.ones(n))
+    true = torch.exp(torch.randn(n, generator=g)) * 0.01
+    weight = (codes * true + 0.1 * codes.std() * true * torch.randn(k, n, generator=g)).float()
+    srow = F.fp16_round(true * (1 + 0.1 * torch.randn(n, generator=g)))
+    H = base["H"]
+    p = dict(weight=weight, G=H.double() - base["reg"] * torch.eye(k, dtype=torch.float64))
+    new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
+                                                base["reg"])
+    new, decoded = new.cpu(), decoded.cpu()
+    before, after = _fitq_oracle(p, codes, srow), _fitq_oracle(p, codes, new)
+    num = (codes.double() * (p["G"] @ weight.double())).sum(0)
+    den = (codes.double() * (p["G"] @ codes.double())).sum(0)
+    expected = (num / den).half().float()
+    changed = new != srow
+    assert accepted == int(changed.sum()) > 0 and _is_fp16(new) and bool((new > 0).all())
+    assert torch.equal(new[changed], expected[changed])
+    assert bool((after[changed] < before[changed]).all()) and torch.equal(after[~changed], before[~changed])
+    kept = ~changed & (expected != srow)                    # rounding the minimizer did not help these columns
+    assert bool((_fitq_oracle(p, codes, expected)[kept] >= before[kept] * (1 - 1e-9)).all())
+    assert torch.equal(decoded, F.reconstruct_rotated(trellis, new))
+    again = F.refit_row_scales(weight, trellis, new, H, base["reg"])
+    assert again[2] == 0 and again[1] is None and torch.equal(again[0], new)
+
+
+# ------------------------------------------------------------------------------------------ shipped quantizers
+def _projection(seed=0, outputs=256, inputs=256, rows=2048):
+    g = torch.Generator().manual_seed(seed)
+    X = torch.randn(rows, inputs, generator=g) @ (torch.eye(inputs) + 0.4 * torch.randn(inputs, inputs, generator=g)
+                                                  / math.sqrt(inputs))
+    X *= torch.exp(0.5 * torch.randn(inputs, generator=g))
+    weight = torch.randn(outputs, inputs, generator=g) * torch.exp(0.4 * torch.randn(outputs, 1, generator=g)) / 8
+    return weight.to(torch.bfloat16).cuda(), {"H": (X.T @ X).float().cuda(), "count": rows, "finalized": False}
+
+
+def _quantize(weight, raw, codebook, bits, **options):
+    """One matrix through quantize_exl3 (every codebook, the markerless 3INST included): (packed, metrics)."""
+    args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": [torch.device("cuda:0")], "codebook": codebook,
+            "apply_out_scales": None, **options}
+    H_data = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
+    _, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=False)
+    return {key: value.cpu() for key, value in packed.items()}, args["error_metrics"]
+
+
+def _packed_error(packed, weight, raw):
+    """Undamped relative error of the serialized tensors under the raw covariance, in FP64."""
+    restored = Q.reconstruct_exl3_tensors(packed, device="cuda:0", dtype=torch.float32).T.double()
+    w, H = weight.double(), raw["H"].double() / raw["count"]
+    delta = w - restored
+    return float(((delta @ H) * delta).sum() / ((w @ H) * w).sum())
+
+
+@cuda
+@pytest.mark.parametrize("codebook,bits", CASES + [("fitq", bits) for bits in (*FITQ_TRELLIS, 8)])
+def test_zero_is_byte_identical_and_refit_lowers_the_packed_error(codebook, bits):
+    weight, raw = _projection(int(10 * bits))
+    default, metrics = _quantize(weight, raw, codebook, bits)
+    zero, zero_metrics = _quantize(weight, raw, codebook, bits, refit_scales=0)
+    assert metrics == zero_metrics and "scale_refit" not in metrics
+    assert default.keys() == zero.keys() and all(torch.equal(default[key], zero[key]) for key in default)
+
+    packed, refit = _quantize(weight, raw, codebook, bits, refit_scales=3)
+    assert packed.keys() == default.keys()
+    assert all(packed[key].dtype == default[key].dtype and packed[key].shape == default[key].shape for key in packed)
+    scales = {"fitq_srow"} if codebook == "fitq" else {"suh", "svh"}
+    assert all(torch.equal(packed[key], default[key]) for key in packed if key not in scales)
+    if codebook == "fitq" and bits == 8:
+        assert refit["scale_refit"]["status"] == "skipped_plain8_refits_in_ldlq"
+        assert torch.equal(packed["fitq_srow"], default["fitq_srow"])
+        return
+    assert refit["scale_refit"]["status"] == "ok"
+    before, after = (_packed_error(x, weight, raw) for x in (default, packed))
+    assert after < before
+    assert refit["hessian_weighted_relative_error"] == pytest.approx(after, rel=1e-3)
+    if codebook == "fitq":
+        F.validate_fitq_tensors(packed)
+        assert bool((packed["suh"].abs() == 1).all()) and bool((packed["svh"].abs() == 1).all())
+
+
+@cuda
+@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 4), ("fitq", 4), ("fitq", 3), ("fitq", 2.5)])
+def test_batched_refit_equals_one_matrix_at_a_time(codebook, bits):
+    items = [_projection(seed) for seed in range(3)]
+    batched = glm5_core.quantize_projections(items, bits=bits, codebook=codebook, refit_scales=2)
+    for (weight, raw), (packed, metrics, _) in zip(items, batched):
+        alone, alone_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook,
+                                                                refit_scales=2)
+        assert all(torch.equal(packed[key], alone[key]) for key in alone) and metrics == alone_metrics
+
+
+@cuda
+def test_the_returned_weight_is_the_packed_reconstruction_after_a_refit():
+    weight, raw = _projection(5)
+    args = {"K": 3, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")], "codebook": "mcg",
+            "apply_out_scales": None, "refit_scales": 2}
+    H_data = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False}
+    returned, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=True)
+    restored = glm5_core.reconstruct_projection({k: v.cpu() for k, v in packed.items()}, list(weight.shape),
+                                                device="cuda:0", dtype=torch.float32, codebook="mcg")
+    torch.testing.assert_close(returned.T, restored, rtol=2e-3, atol=1e-6)
+
+
+@cuda
+def test_refit_out_of_memory_keeps_the_plain_scales(monkeypatch):
+    weight, raw = _projection(6)
+    plain, _, _ = glm5_core.quantize_projection(weight, raw, bits=4, codebook="mcg")
+
+    def fail(*args, **kwargs):
+        raise torch.OutOfMemoryError("test")
+    monkeypatch.setattr(Q, "refit_exl3_scales", fail)
+    packed, metrics, _ = glm5_core.quantize_projection(weight, raw, bits=4, codebook="mcg", refit_scales=2)
+    assert metrics["scale_refit"] == {"iterations": 2, "status": "out_of_memory"}
+    assert all(torch.equal(packed[key], plain[key]) for key in plain)

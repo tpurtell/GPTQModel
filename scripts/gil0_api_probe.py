@@ -421,6 +421,35 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
             raise AssertionError("concurrent torch.linalg.inv diverged from sequential reference")
         return True
 
+    def linalg_cholesky_ex_solve_concurrent() -> bool:
+        with linalg_lock:
+            if "cholesky_ex_solve" not in linalg_state:
+                torch.cuda.set_device(0)
+                init_stream = torch.cuda.current_stream(0)
+                gen = torch.Generator(device="cuda:0").manual_seed(20260503)
+                M = torch.randn((1024, 1536), device="cuda:0", generator=gen, dtype=torch.float64)
+                A = M @ M.T / 1536.0
+                b = torch.randn((1024, 1), device="cuda:0", generator=gen, dtype=torch.float64)
+                factor, info = torch.linalg.cholesky_ex(A)
+                reference = torch.cholesky_solve(b, factor).cpu()
+                if int(info.item()) != 0:
+                    raise AssertionError("probe matrix is not positive definite")
+                ready_event = torch.cuda.Event()
+                ready_event.record(init_stream)
+                init_stream.synchronize()
+                linalg_state["cholesky_ex_solve"] = (A, b, reference, ready_event)
+        A, b, reference, ready_event = linalg_state["cholesky_ex_solve"]
+        stream = _linalg_worker_stream()
+        stream.wait_event(ready_event)
+        with torch.cuda.stream(stream):
+            factor, info = torch.linalg.cholesky_ex(A.clone())
+            solution = torch.cholesky_solve(b.clone(), factor).cpu()
+            failed = int(info.item())
+        stream.synchronize()
+        if failed or not torch.equal(solution, reference):
+            raise AssertionError("concurrent cholesky_ex + cholesky_solve diverged from sequential reference")
+        return True
+
     probes: Dict[str, Callable[[], Any]] = {
         "torch.cuda.is_available": torch.cuda.is_available,
         "torch.cuda.device_count": torch.cuda.device_count,
@@ -479,6 +508,7 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         "torch.linalg.cholesky": linalg_cholesky_concurrent,
         "torch.linalg.inv": linalg_inv_concurrent,
         "exl3.batched_prepare": exl3_batched_prepare,
+        "torch.linalg.cholesky_ex + torch.cholesky_solve": linalg_cholesky_ex_solve_concurrent,
         "torch.einsum": lambda: torch.einsum("ij,jk->ik", t(128), t(128)),
         "torch.where": lambda: torch.where(t(128) > 0, t(128), t(128)),
         "torch.maximum": lambda: torch.maximum(t(128), t(128)),
