@@ -81,6 +81,7 @@ def test_batch_ldlq_matches_per_matrix_and_hands_unsettled_tiles_back():
         A = torch.randn(256, 256, generator=g) / 64
         Ls.append(torch.tril(A, diagonal=-1).contiguous().cuda())      # zero diagonal: later rows feed earlier
     batched = F._ldlq_split_batch(weights, Ls, code, 512)
+    assert len({tr.untyped_storage().data_ptr() for _, tr, _ in batched}) == len(weights)
     for w, L, (wq, tr, sr) in zip(weights, Ls, batched):
         wq_ref, tr_ref, sr_ref = F._ldlq_split_impl(w, L, code, 512, direct_trellis=True)
         assert torch.equal(wq.view(torch.int32), wq_ref.view(torch.int32))

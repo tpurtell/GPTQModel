@@ -319,6 +319,10 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     if len(devices) == 1:
         return quantize_tiles(tiles, quant_args)
 
+    primary = torch.device(devices[0])
+    if not tiles.is_cuda or tiles.device != primary:
+        raise ValueError("tiles must be on the first quantization device")
+
     # Create split slices for input tiles, output tiles and output indices
     ratios = quant_args.get("device_ratios")
     if ratios:
@@ -371,15 +375,18 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
             part = slice(offset, offset + size)
             offset += size
             stream = get_quant_stream(device)
-            with torch.cuda.device(device), torch.cuda.stream(stream):
-                stream.wait_event(ready)
-                dev_tiles = pin_tiles[part].to(device, non_blocking=True)
-                dev_q_tiles = torch.empty_like(dev_tiles)
-                dev_q_idx = torch.empty_like(dev_tiles, dtype=torch.short)
-                codebook.encode_tiles(dev_tiles, K, TileWorkspace(dev_q_tiles, dev_q_idx))
-                pin_q_tiles[part].copy_(dev_q_tiles, non_blocking=True)
-                pin_q_idx[part].copy_(dev_q_idx, non_blocking=True)
-            main_stream.wait_stream(stream)
+            try:
+                with torch.cuda.device(device), torch.cuda.stream(stream):
+                    stream.wait_event(ready)
+                    dev_tiles = pin_tiles[part].to(device, non_blocking=True)
+                    dev_q_tiles = torch.empty_like(dev_tiles)
+                    dev_q_idx = torch.empty_like(dev_tiles, dtype=torch.short)
+                    codebook.encode_tiles(dev_tiles, K, TileWorkspace(dev_q_tiles, dev_q_idx))
+                    pin_q_tiles[part].copy_(dev_q_tiles, non_blocking=True)
+                    pin_q_idx[part].copy_(dev_q_idx, non_blocking=True)
+            finally:
+                # Pinned input may still be in flight if remote allocation or encoding failed.
+                main_stream.wait_stream(stream)
         if remote:
             q_tiles[local:].copy_(pin_q_tiles, non_blocking=True)
             q_idx[local:].copy_(pin_q_idx, non_blocking=True)
@@ -620,7 +627,8 @@ def ldlq(
 ):
     """
     :param weight:
-        Input weights, shape (k, n), on the first quantization device.
+        Input weights, shape (k, n). If device is "cpu", result is collected on CPU as well, saving a bunch of
+        VRAM but adding a little PCIe overhead and many sync points
 
     :param L:
         LDL decomposition of regularized H
@@ -1617,7 +1625,7 @@ def reconstruction_error_metrics(
 def block_trace(A: torch.Tensor, B: torch.Tensor, block_size: int = 1024):
     """Compute trace(A.T @ B @ A), keeping the scalar reduction on device."""
     try:
-        return ((B @ A) * A).sum(dtype=torch.float64)
+        return (B @ A).mul_(A).sum(dtype=torch.float64)
     except torch.OutOfMemoryError:
         pass  # Stream columns of B when the full product does not fit.
     total = None

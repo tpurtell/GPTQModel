@@ -95,9 +95,12 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         with torch.cuda.stream(torch.cuda.Stream()):
             left = torch.ones((3, 112, 16), device="cuda").transpose(1, 2)
             right = torch.full((3, 112, 128), worker + 1.0, device="cuda")
-            comp = torch.ones((3, 128, 128), device="cuda")[:, 16:32]
+            base = torch.ones((3, 128, 128), device="cuda")
+            comp = base[:, 16:32]
             torch.baddbmm(comp, left, right, out=comp)
-            if not torch.equal(comp, torch.full_like(comp, 1 + 112 * (worker + 1))):
+            expected = torch.ones_like(base)
+            expected[:, 16:32].fill_(1 + 112 * (worker + 1))
+            if not torch.equal(base, expected):
                 raise AssertionError("corrupt batched feedback")
         return True
 

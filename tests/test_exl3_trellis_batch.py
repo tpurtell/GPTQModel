@@ -92,11 +92,20 @@ def _bits_equal(a, b):
     return torch.equal(a, b)
 
 
+@pytest.fixture(scope="module")
+def single_thread_oracle():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 @pytest.mark.parametrize("fp16_acc", [True, False], ids=["fp16-cost", "fp32-cost"])
 @pytest.mark.parametrize("bits", [2, 4, 8])
 @pytest.mark.parametrize("kind", ["mul1", "mcg"])
-def test_lockstep_matches_per_matrix_ldlq_on_the_cpu_oracle(monkeypatch, kind, bits, fp16_acc):
-    torch.set_num_threads(1)
+def test_lockstep_matches_per_matrix_ldlq_on_the_cpu_oracle(monkeypatch, kind, bits, fp16_acc, single_thread_oracle):
     book = _OracleCodebook(f"oracle-{kind}", kind, fp16_acc)
     monkeypatch.setitem(registry._CODEBOOKS, book.name, book)
     steps = []
@@ -441,6 +450,8 @@ def test_tile_split_stages_only_remote_suffix(monkeypatch):
     devices = [torch.device("cuda:0"), torch.device("cuda:1")]
     args = {"K": 8, "devices": devices, "codebook": "mul1"}
     source = torch.randn(64, 256, generator=torch.Generator().manual_seed(26)).to(devices[0])
+    with pytest.raises(ValueError, match="first quantization device"):
+        Q.quantize_tiles_multigpu(source, dict(args, devices=devices[::-1]))
     ref, codes = Q.quantize_tiles(source, args)
     original = Q.get_pinned
     staged = []
@@ -455,3 +466,22 @@ def test_tile_split_stages_only_remote_suffix(monkeypatch):
         assert _bits_equal(values, ref)
         assert torch.equal(indices, codes)
     assert staged == [32, 64, 16]
+
+    main, remote = map(Q.get_quant_stream, devices)
+    waits = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def track_wait(stream, other):
+        waits.append((stream, other))
+        wait_stream(stream, other)
+
+    class FailedEncoder:
+        def encode_tiles(self, tiles, bits, workspace):
+            assert tiles.device == devices[1]
+            raise RuntimeError("remote encode failed")
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", track_wait)
+    monkeypatch.setattr(Q, "codebook_for_quant_args", lambda _: FailedEncoder())
+    with pytest.raises(RuntimeError, match="remote encode failed"):
+        Q.quantize_tiles_multigpu(source, dict(args, device_ratios=[0, 1]))
+    assert (main, remote) in waits

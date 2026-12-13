@@ -1,3 +1,4 @@
+#include <climits>
 #include <cuda_fp16.h>
 #include "quantize.cuh"
 #include <c10/cuda/CUDAGuard.h>

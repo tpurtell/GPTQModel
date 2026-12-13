@@ -1087,7 +1087,8 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
         raise RuntimeError("FITQ encoder: non-finite targets in ldlq_split")
     if st_err & 4:
         raise RuntimeError("FITQ ldlq produced non-finite weights")
-    return list(zip(quant, trellises, srows))
+    # Packed projections outlive the batch and may be serialized independently.
+    return [(q, tr.clone(), sr) for q, tr, sr in zip(quant, trellises, srows)]
 
 
 @torch.no_grad()

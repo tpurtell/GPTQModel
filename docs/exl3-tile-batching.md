@@ -9,11 +9,16 @@ flowchart TD
   A["fallback_quant"] --> B["tile_core_permute on whole tile rows"]
   B --> C["quantize_tiles_multigpu"]
   C -->|one device| D["quantize_tiles"]
-  C -->|multiple devices| E["encode_tiles on the first GPU's slice"]
-  C -->|nonempty remote suffix| F["get_pinned in _pinned_tls and record ready"]
+  C -->|multiple devices| P{"tiles on first GPU?"}
+  P -->|no| Q["ValueError"]
+  P -->|yes| E["encode_tiles on the first GPU's slice"]
+  P -->|yes, nonempty remote suffix| F["get_pinned in _pinned_tls and record ready"]
   F --> G["remote streams wait, encode_tiles and copy results back"]
   E --> H["main stream joins remote streams and gathers suffix"]
-  G --> H
+  G -->|success| H
+  G -->|failure| R["main_stream.wait_stream before propagating error"]
+  classDef error fill:#ffd6d6,color:#222
+  class Q,R error
   D --> I["tile_core_permute_i and store codes"]
   H --> I
   J["ldlq_many / _ldlq_syav_many / _ldlq_split_batch"] --> K["stack current span and diagonal factors"]
@@ -22,6 +27,7 @@ flowchart TD
   M -->|earlier rows in span| L
   M -->|earlier spans| N["per-matrix addmm_ into product cache"]
   N --> K
+  M -->|split batch complete| O["clone each packed trellis for independent storage"]
 ```
 
 ```mermaid
@@ -47,6 +53,6 @@ flowchart LR
 | `quantize.py:450–476,1651–1668` | One product per Hadamard block or Hessian column group | One product per operation when memory permits. FP64 trace accumulation can change the last bits |
 | `quantize.py:802–816`, `fitq.py:909–928,1063–1081` | Per-projection feedback at every step | Batched in-span feedback, with one cross-span update per projection |
 | `quantize.py:883–922` | One tile row per encode call | Target 4096 tiles per call, at least one row. The encoder still limits scratch independently |
-| `pack.cu:22,84,113,173`, `reconstruct.cu:25–32,84,116–128` | Two-dimensional grids and 32-bit offset arithmetic | One block per tile for pack and unpack, one per eight adjacent tiles for reconstruction |
+| `pack.cu:22,85,113,172`, `reconstruct.cu:25–32,84,116–128` | Two-dimensional grids and 32-bit offset arithmetic | One block per tile for pack and unpack, one per eight adjacent tiles for reconstruction |
 
 The native entry points accept K from 1 through 8. Trellis buffers are contiguous int16 tensors on one GPU with four-byte alignment. Reconstruction reads eight-tile groups and writes contiguous FP16 output, with both buffers aligned to 16 bytes. The flat grid must fit a signed 32-bit block count. Storage formats and codebook selection are unchanged.
