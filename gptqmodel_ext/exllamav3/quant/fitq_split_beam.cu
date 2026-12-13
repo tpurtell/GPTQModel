@@ -1746,6 +1746,67 @@ static void dispatch_split_one(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+#include "fitq_split_fast.cuh"
+
+template <int QMODE, bool BIMODAL, bool LDLQ_MODE>
+static void dispatch_split_fast_one(
+    int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
+    SplitBeamWorkspace& ws,
+    const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
+    int B, int K, int out_dim, const SplitBeamArgs& a,
+    int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
+  constexpr int HT_N = (QMODE == 2) ? 1536 : 1408;
+  constexpr int BUF_UNIQ = 4480;
+  constexpr int NT = 320;
+  constexpr int NSP = 8;
+  constexpr int MIN_BLKS = 3;
+  using L = split_fast::LaySplitFast<QMODE, HT_N, BUF_UNIQ, NT>;
+  constexpr int smem = L::total;
+  auto kern = split_fast::split_fast_kern<QMODE, BIMODAL, LDLQ_MODE, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  const int active_blks = configure_split_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
+  const int nres = max(1, di.sm_count * active_blks);
+  const bool persistent = (B > nres);
+  const int grid = persistent ? nres : B;
+
+  const int64_t per_blk = L::pool_words_per_blk(K);
+  ws.ensure((int64_t)grid * per_blk,
+            LDLQ_MODE ? 0 : (int64_t)B,
+            !LDLQ_MODE,
+            tdev);
+  if constexpr (!LDLQ_MODE) {
+    ws.h_hdr[0] = 0;
+    ws.h_hdr[1] = 0;
+  }
+
+  int* meta_p = ws.meta.data_ptr<int>();
+  if (!LDLQ_MODE || persistent) {
+    C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 3 * sizeof(int), stream));
+  }
+
+  SplitBeamArgs a_fast = a;
+  a_fast.tmul = 1.25f;
+  split_fast::SplitFastIO io{};
+  io.x_in = Xp;
+  io.b_w = bw_p;
+  io.comp = comp_p;
+  io.srow = srow_p;
+  io.b_q_out = bq_p;
+  io.diff_out = diff_p;
+  io.states_out = states_p;
+  io.status_acc = status_acc_p;
+  io.meta = meta_p;
+  io.tile_ctr = meta_p + 2;
+  io.retry = LDLQ_MODE ? nullptr : ws.retry.data_ptr<int>();
+  io.pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  io.B = B;
+  io.K = K;
+  io.out_dim = out_dim;
+  io.persistent = persistent ? 1 : 0;
+
+  kern<<<grid, NT, smem, stream>>>(a_fast, io);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <int QMODE, bool LDLQ_MODE>
 static void dispatch_split_qmode(
     int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
@@ -1753,6 +1814,18 @@ static void dispatch_split_qmode(
     const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
     int B, int n, int K, int out_dim, const SplitBeamArgs& a,
     int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
+  if (n == 64 && K <= 2048 && a.f_bits <= 1) {
+    if (a.f_bits == 1 && a.delta > 0) {
+      dispatch_split_fast_one<QMODE, true, LDLQ_MODE>(
+          dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+          states_p, bq_p, diff_p, status_acc_p);
+    } else {
+      dispatch_split_fast_one<QMODE, false, LDLQ_MODE>(
+          dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+          states_p, bq_p, diff_p, status_acc_p);
+    }
+    return;
+  }
   if (K <= 1024) {
     if (B <= di.sm_count) {
       dispatch_split_one<QMODE, 1024, 1024, 96, 1, 2, LDLQ_MODE>(
