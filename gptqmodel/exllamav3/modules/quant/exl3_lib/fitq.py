@@ -1100,6 +1100,17 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
     return _ldlq_split_impl(weight, L, code, keep, pb, reference=reference, fma=fma, direct_trellis=False)
 
 
+def _plain8_fused(W: torch.Tensor, lazy: int) -> bool:
+    """Whether ``fitq_plain8_block`` takes this matrix: FP32 on an NVIDIA device (HIP also reports ``is_cuda``),
+    a lazy block the kernel holds, and the extension loaded. Anything else runs the per-column loop, which
+    returns the same bits."""
+    if not W.is_cuda or W.dtype != torch.float32 or lazy > 128:
+        return False
+    from ..... import extension
+    from ....ext import exllamav3_runtime_available
+    return not extension._host_is_rocm() and exllamav3_runtime_available()
+
+
 @torch.no_grad()
 def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H_refit: torch.Tensor | None = None,
                 *, reference: bool = False):
@@ -1112,8 +1123,8 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
     rounding, no refit); H_refit the Hessian of the refit (default H). Returns (weight_q [k, n],
     u uint8 [k, n], srow fp32 [n]).
 
-    On CUDA each lazy block's column loop is one ``fitq_plain8_block`` launch, bit-identical to the
-    per-column loop that ``reference=True`` (and any CPU matrix) runs."""
+    Where ``_plain8_fused`` allows, each lazy block's column loop is one ``fitq_plain8_block`` launch,
+    bit-identical to the per-column loop that ``reference=True`` and every other matrix runs."""
     if not bool(torch.isfinite(weight).all()):
         raise ValueError("FITQ plain8: non-finite weights")
     W = weight.T.contiguous().clone()          # FITQ orientation [out, in]
@@ -1132,7 +1143,7 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
             raise RuntimeError("FITQ plain8: non-finite Hessian inverse factor")
     u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device=W.device)
     Qm = torch.empty_like(W)
-    fused = W.is_cuda and not reference and lazy <= 128
+    fused = not reference and _plain8_fused(W, lazy)
     for i1 in range(0, n_in, lazy):
         i2 = min(i1 + lazy, n_in)
         if fused:

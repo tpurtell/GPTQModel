@@ -99,3 +99,29 @@ def test_fused_plain8_refuses_bad_geometry():
         ext.fitq_plain8_block(W, s, None, u8, Q, None, 0, 200)          # wider than one lazy block
     with pytest.raises(RuntimeError):
         ext.fitq_plain8_block(W.T, s, None, u8, Q, None, 0, 128)        # not contiguous
+
+
+@pytest.mark.parametrize("blocked", ["rocm", "extension"])
+def test_plain8_falls_back_to_the_loop_without_an_nvidia_device_or_the_extension(monkeypatch, blocked):
+    """HIP reports ``is_cuda`` too, and the JIT extension may be missing: both run the column loop."""
+    from gptqmodel import extension
+    from gptqmodel.exllamav3 import ext
+    weight, H = _case(13, 256, 256)
+    fused = F.ldlq_plain8(weight.clone(), H)
+    assert F._plain8_fused(weight, 128)
+    if blocked == "rocm":
+        monkeypatch.setattr(extension, "_host_is_rocm", lambda: True)
+    else:
+        monkeypatch.setattr(ext, "exllamav3_runtime_available", lambda: False)
+
+    def launched(*args):
+        raise AssertionError("the NVIDIA kernel ran")
+    monkeypatch.setattr(type(ext.exllamav3_ext), "fitq_plain8_block", launched)
+    _same(F.ldlq_plain8(weight.clone(), H), fused)
+
+
+def test_plain8_kernel_takes_only_fp32_cuda_matrices_and_its_block_width():
+    weight = torch.zeros(256, 8, device="cuda")
+    assert F._plain8_fused(weight, 128) and not F._plain8_fused(weight, 129)
+    assert not F._plain8_fused(weight.half(), 128) and not F._plain8_fused(weight.double(), 128)
+    assert not F._plain8_fused(weight.cpu(), 128)
