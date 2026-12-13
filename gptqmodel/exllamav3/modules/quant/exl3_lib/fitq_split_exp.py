@@ -1093,7 +1093,10 @@ def _split_exp_finish(
     )
     state.clear()
 
-    trellis = pack_states_to_trellis(states, code)
+    trellis = pack_states_to_trellis(states, code).reshape(k // 16, n // 16, 16 * bits).contiguous()
+    srow, weight_q, refit_metrics = _fitq._refit_finished(
+        quant_args, weight, weight_q, trellis, srow, H, sv,
+        decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
     status, num, den, ratio = "not_applicable_fallback", None, None, None
@@ -1141,12 +1144,14 @@ def _split_exp_finish(
         "fitq_centre": code.centre,
         "reconstruction": error_metrics,
     }
+    if refit_metrics is not None:
+        quant_args["error_metrics"]["scale_refit"] = refit_metrics
     del E, H, weight
 
     out = {
         "suh": su.flatten().contiguous().to(dtype=torch.half, copy=True),
         "svh": sv.flatten().contiguous().to(dtype=torch.half, copy=True),
-        "trellis": trellis.reshape(k // 16, n // 16, 16 * bits).contiguous(),
+        "trellis": trellis,
         "fitq": torch.tensor(int(code.code_id), dtype=torch.int32),
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
     }

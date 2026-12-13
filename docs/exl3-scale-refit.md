@@ -9,7 +9,7 @@ way.
 
 ```mermaid
 flowchart TD
-    A["_exl3_finish / _fitq_finish<br/>codes fixed"] --> B{"refit_scales &gt; 0?"}
+    A["_exl3_finish / _fitq_finish / _split_exp_finish<br/>codes fixed"] --> B{"refit_scales &gt; 0?"}
     B -- no --> P["pack suh, svh, fitq_srow as before"]
     B -- yes --> C{"codebook"}
     C -- "mcg, mul1, 3inst" --> D{"calibrated Hessian built<br/>with this matrix's su?"}
@@ -22,10 +22,20 @@ flowchart TD
     I -- "either kept, rounds left" --> F
     I -- "neither kept, or N rounds done" --> P2["pack the best FP16 scales"]
     E -- OutOfMemoryError --> O["keep scales; record out_of_memory"]
-    C -- "fitq t2, t2p5, t3, t4, t6" --> J["fitq.refit_row_scales: closed form,<br/>FP16 cast, per-column accept"]
+    C -- "fitq t2, t2p5, t3, t4, t6,<br/>fitqq2, fitqq3" --> J["fitq.refit_row_scales: closed form,<br/>FP16 cast, per-column accept"]
     J --> P2
+    J -- OutOfMemoryError --> O
     C -- "fitq plain8" --> K["unchanged: ldlq_plain8 already refits"]
+    classDef kept fill:#eeeeee,stroke:#888888,color:#333333
+    class S,O,K kept
 ```
+
+| | Before | With `refit_scales > 0` |
+| --- | --- | --- |
+| `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales chosen before LDLQ | fitted to the codes, kept only if the error drops |
+| `fitq_srow` of the FITQ trellis codes | RMS of each rotated output, chosen before LDLQ | fitted to the codes, per output |
+| `fitq_srow` of FITQ plain8 | fitted inside `ldlq_plain8` | the same |
+| codes, markers, FITQ signs | | unchanged, byte for byte |
 
 Before this change `_exl3_finish` cast the pre-LDLQ `su` and `sv` to FP16, and only FITQ's plain8 code refitted its row
 scale (inside `ldlq_plain8`).
@@ -40,23 +50,28 @@ LDLQ Hessian with its diagonal regularizer removed.
   solves `((R R^T) o G + lam I) d = rowsum(R o (G X))`, where `o` is the elementwise product. An exact line search along
   `d` uses the undamped quadratic.
 - One step changes no scale by more than a factor of two.
-- If a scale would leave FP16's normal range, a power of two moves between `su` and `sv`, which is exact.
-- A candidate is kept only if its FP16 values strictly lower the objective, evaluated in FP64.
+- If a scale would leave FP16's normal range, a power of two moves between `su` and `sv`, which is exact. Where the
+  scales span more than that range, avoiding overflow comes first.
+- A candidate is kept only if its FP16 values strictly lower the objective, evaluated in FP64, to a value not below
+  zero. The Hessian is stored in FP32, so the undamped one can be slightly indefinite; a negative error is round-off.
 
 ## FITQ
 
 `suh` and `svh` stay pure signs. Each entry of `fitq_srow` takes the FP16 rounding of its closed-form minimum if that
-strictly lowers its column's error. The columns are independent, so one pass is enough and any positive `refit_scales`
-gives the same result. Padded or dead outputs couple the columns, so for such a matrix the new scales are kept only if
-they also strictly lower the error of the delivered outputs. The fit runs in `_fitq_finish`, after every LDLQ variant, so batched and single-matrix calls
-agree.
+strictly lowers its column's error, again to a value not below zero. The columns are independent, so one pass is enough
+and any positive `refit_scales` gives the same result. Padded or dead outputs couple the columns, so for such a matrix
+the new scales are kept only if they also strictly lower the error of the delivered outputs. The fit runs in the finish
+phase, after every LDLQ variant, so batched and single-matrix calls agree. The experimental Q2 and Q3 codes use the same
+function with their own decoder.
 
 ## Metrics and identity
 
-`error_metrics["scale_refit"]` holds the status and, for the trellis codebooks, the error before and after. When a refit
-was kept, `hessian_proxy_precision` is `fp16_refit_scales` and the reported relative error is that of the serialized
-scales. A non-zero value is also part of the checkpoint metadata, the projection checkpoint request and the remote worker
-request, so a resumed run never mixes refitted and plain projections.
+`error_metrics["scale_refit"]` holds the status and, for the trellis codebooks, the error before and after (null when
+the cast overflows and there is none). When a refit was kept, `hessian_proxy_precision` is `fp16_refit_scales`: the
+reported relative error is that of the serialized `suh` / `svh`. Without one it is `fp32_pre_fp16_cast`. FITQ always
+reports `fp32_fp16_row_scales`, because its row scales are FP16 values from the start. A `dynamic` rule can set
+`refit_scales` for some modules only. A non-zero value is also part of the checkpoint metadata, the projection
+checkpoint request and the remote worker request, so a resumed run never mixes refitted and plain projections.
 
 The proxy error measures fit to the calibration covariance. It does not by itself show better model quality.
 Tests: `tests/test_exl3_scale_refit.py` and `tests/test_exl3_scale_refit_config.py`.

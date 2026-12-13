@@ -1188,18 +1188,22 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
     return Qm.T.contiguous(), u8.T.contiguous(), s.flatten()
 
 
+_REFIT_CHUNK_ELEMENTS = 1 << 24      # elements per column chunk of the refit's FP64 work matrices
+
+
 @torch.no_grad()
 def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, H: torch.Tensor,
-                     reg_addend: float, sv: torch.Tensor):
-    """Closed-form FP16-aware refit of the t2 / t2p5 / t3 / t4 / t6 row scales on fixed codes: plain8's refit
-    (`ldlq_plain8`) for the trellis codes, which have no refit of their own.
+                     reg_addend: float, sv: torch.Tensor, decode=reconstruct_rotated):
+    """Closed-form FP16-aware refit of the row scales of a FITQ trellis code on fixed codes: plain8's refit
+    (`ldlq_plain8`) for the codes that have no refit of their own.
 
-    weight [k, n] the rotated matrix, trellis its packed tiles, srow fp32 [n] (fp16 values) the row scales the
-    LDLQ used, H [k, k] the finished conjugated Hessian and reg_addend its diagonal regularizer. Output column j
-    decodes to srow_j * c_j, so with the undamped Hessian G = H - reg_addend I its error under scale s is the
-    quadratic (w_j - s c_j)^T G (w_j - s c_j). Each column takes the FP16 rounding of its minimizer only when that
-    rounded scale is finite, positive and strictly lowers the column's error, evaluated in FP64 as a difference
-    from the current scale. suh / svh stay pure signs.
+    weight [k, n] the rotated matrix, trellis its packed tiles, srow [n] the row scales the LDLQ used, H [k, k]
+    the finished conjugated Hessian and reg_addend its diagonal regularizer; ``decode(trellis, srow)`` is the
+    code's reference decoder. Output column j decodes to srow_j * c_j, so with the undamped Hessian
+    G = H - reg_addend I its error under scale s is the quadratic (w_j - s c_j)^T G (w_j - s c_j). Each column takes
+    the FP16 rounding of its minimizer only when that rounded scale is finite, positive and strictly lowers the
+    column's error to a value not below zero (G can be slightly indefinite after its FP32 storage), evaluated in
+    FP64 as a difference from the current scale. suh / svh stay pure signs.
 
     The columns are independent only while every output is delivered. A padded or dead output (a zero in sv) drops
     its error after the output rotation, which couples the columns, so there the new scales are kept only when
@@ -1210,20 +1214,23 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     k, n = weight.shape
     device = weight.device
     f64 = torch.float64
-    base = reconstruct_rotated(trellis, srow.to(torch.float16))
+    half = srow.to(device=device, dtype=torch.float16).flatten()      # what is serialized, and the baseline
+    base = decode(trellis, half)
     G = H.to(device=device, dtype=f64, copy=True)
     G.diagonal().sub_(float(reg_addend))
     G = (G + G.T).mul_(0.5)
-    a = torch.empty(n, dtype=f64, device=device)
-    g = torch.empty(n, dtype=f64, device=device)
-    step = max(1, (1 << 24) // max(k, 1))
-    for start in range(0, n, step):
-        c = slice(start, min(start + step, n))
+    a, g, e = (torch.empty(n, dtype=f64, device=device) for _ in range(3))
+    # Whole output rotation blocks per chunk, so that the delivered check below can rotate a chunk on its own.
+    step = max(1, _REFIT_CHUNK_ELEMENTS // (max(k, 1) * had_n)) * had_n
+    chunks = [slice(start, min(start + step, n)) for start in range(0, n, step)]
+    for c in chunks:
         Wc = base[:, c].to(f64)
-        GW = G @ Wc
-        a[c] = (Wc * GW).sum(dim=0)
-        g[c] = (GW * (weight[:, c].to(f64) - Wc)).sum(dim=0)
-    s = srow.to(device=device, dtype=f64).flatten()
+        X = weight[:, c].to(f64) - Wc
+        GX = G @ X
+        e[c] = (X * GX).sum(dim=0)
+        g[c] = (Wc * GX).sum(dim=0)
+        a[c] = (Wc * (G @ Wc)).sum(dim=0)
+    s = half.to(f64)
     live = (a > 0) & torch.isfinite(a) & torch.isfinite(g)
     target = s * (1.0 + g / torch.where(live, a, torch.ones_like(a)))
     s_cand = target.to(torch.float16).to(f64)
@@ -1231,23 +1238,50 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     delta = s_cand / s - 1.0
     # error(s_cand) - error(s) for the column, as a function of the step alone (no cancellation)
     change = delta * (delta * a - 2.0 * g)
-    accept = ok & (change < 0.0)
+    accept = ok & (change < 0.0) & (e + change >= 0.0)
     accepted = int(accept.sum().item())
     if not accepted:
         return srow, None, 0
     new_srow = torch.where(accept, s_cand, s).to(torch.float32)
-    new = reconstruct_rotated(trellis, new_srow.to(torch.float16))
-    dropped = (sv == 0).reshape(1, n)
+    new = decode(trellis, new_srow.to(torch.float16))
+    dropped = (sv == 0).to(device=device).reshape(1, n)
     if bool(dropped.any()):
         # error(new) - error(base) over the delivered outputs: tr((Xn - Xb)^T G (Xn + Xb))
-        diff = base.to(f64) - new.to(f64)
-        total = 2.0 * weight.to(f64) - base.to(f64) - new.to(f64)
-        for part in (diff, total):
-            blockwise_preapply_had_r_(part, had_n)
-            part.masked_fill_(dropped, 0.0)
-        if not float((diff * (G @ total)).sum()) < 0.0:
+        moved = torch.zeros((), dtype=f64, device=device)
+        for c in chunks:
+            b64, n64 = base[:, c].to(f64), new[:, c].to(f64)
+            diff, total = b64 - n64, 2.0 * weight[:, c].to(f64) - b64 - n64
+            del b64, n64
+            for part in (diff, total):
+                blockwise_preapply_had_r_(part, had_n)
+                part.masked_fill_(dropped[:, c], 0.0)
+            moved += (diff * (G @ total)).sum()
+        if not float(moved) < 0.0:
             return srow, None, 0
     return new_srow, new, accepted
+
+
+def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *, plain8=False,
+                    decode=reconstruct_rotated):
+    """The optional refit (``refit_scales``) of one encoded matrix, shared by the finish phases of every FITQ code.
+    Returns (srow, weight_q, metrics): the inputs when nothing was kept, metrics None when the option is off."""
+    iterations = scale_refit_iterations(quant_args)
+    if not iterations:
+        return srow, weight_q, None
+    metrics = {"iterations": iterations}
+    if H is None:
+        metrics["status"] = "skipped_fallback"
+    elif plain8:
+        metrics["status"] = "skipped_plain8_refits_in_ldlq"
+    else:
+        reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
+        try:
+            srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode)
+            metrics.update(status="ok" if accepted else "no_improvement", accepted_columns=accepted)
+            weight_q = weight_q if refit_q is None else refit_q
+        except torch.OutOfMemoryError:
+            metrics["status"] = "out_of_memory"
+    return srow, weight_q, metrics
 
 
 # --------------------------------------------------------------------------------------------- quantizer entry
@@ -1337,21 +1371,9 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
 
     trellis = trellis.reshape(k // 16, n // 16, tile_width(bits))
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
-    # Optional row-scale refit (`refit_row_scales`) for the trellis codes; plain8 refits inside ldlq_plain8.
-    refit_iterations = scale_refit_iterations(quant_args)
-    refit_metrics = None
-    if refit_iterations:
-        refit_metrics = {"iterations": refit_iterations}
-        if H is None:
-            refit_metrics["status"] = "skipped_fallback"
-        elif bits == PLAIN8_BITS:
-            refit_metrics["status"] = "skipped_plain8_refits_in_ldlq"
-        else:
-            srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv)
-            refit_metrics.update(status="ok" if accepted else "no_improvement", accepted_columns=accepted)
-            if refit_q is not None:
-                weight_q = refit_q
-            del refit_q
+    # plain8 refits its scales inside ldlq_plain8.
+    srow, weight_q, refit_metrics = _refit_finished(quant_args, weight, weight_q, trellis, srow, H, sv,
+                                                    plain8=bits == PLAIN8_BITS)
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)

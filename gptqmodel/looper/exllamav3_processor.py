@@ -694,6 +694,8 @@ def clone_exllamav3_config_for_module(
         if calibration_override is not None:
             qcfg_clone.calibration = calibration_override
 
+        qcfg_clone.refit_scales = qcfg.dynamic_get(module_full_name, "refit_scales", qcfg_clone.refit_scales)
+
     qcfg_clone.__post_init__()
     return qcfg_clone
 

@@ -5,9 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from gptqmodel.looper.exllamav3_processor import EXL3Processor
+from gptqmodel.looper.exllamav3_processor import EXL3Processor, clone_exllamav3_config_for_module
 from gptqmodel.quantization.config import EXL3Config
-from gptqmodel.utils import exl3_remote
 
 
 def _args(config):
@@ -30,3 +29,11 @@ def test_set_value_reaches_metadata_and_the_quantizer():
 def test_invalid_values_are_rejected(value):
     with pytest.raises(ValueError, match="refit_scales"):
         EXL3Config(bits=4, refit_scales=value)
+
+
+def test_a_dynamic_rule_turns_the_refit_on_for_its_modules_only():
+    config = EXL3Config(bits=4, dynamic={r".*experts.*": {"bits": 2, "refit_scales": 2}})
+    expert, core = (clone_exllamav3_config_for_module(config, f"model.layers.0.{name}")
+                    for name in ("mlp.experts.0.down_proj", "self_attn.q_proj"))
+    assert (expert.bits, expert.refit_scales, core.bits, core.refit_scales) == (2, 2, 4, 0)
+    assert "refit_scales" not in _args(core) and _args(expert)["refit_scales"] == 2

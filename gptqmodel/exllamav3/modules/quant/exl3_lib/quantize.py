@@ -562,8 +562,8 @@ def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
     tiny 1x1 probe once under a process-wide lock avoids the cold-start race
     with zero steady-state contention.
 
-    ``_cuda_linalg_initialized`` is only set to ``True`` after both
-    ``cholesky_ex`` and ``inv_ex`` probes succeed and synchronize; if either
+    ``_cuda_linalg_initialized`` is only set to ``True`` after the
+    ``cholesky_ex``, ``cholesky_solve`` and ``inv_ex`` probes succeed and synchronize; if any
     fails (e.g., ``OutOfMemoryError`` under low VRAM), it stays ``False``.
     """
     global _cuda_linalg_initialized
@@ -574,7 +574,8 @@ def _ensure_cuda_linalg_initialized(device: torch.device) -> None:
             return
         with torch.cuda.device(device):
             eye = torch.eye(1, device=device, dtype=torch.float32)
-            _ = torch.linalg.cholesky_ex(eye)
+            factor, _ = torch.linalg.cholesky_ex(eye)
+            _ = torch.cholesky_solve(eye, factor)
             _ = torch.linalg.inv_ex(eye.unsqueeze(0))
             torch.cuda.current_stream(device).synchronize()
         _cuda_linalg_initialized = True
@@ -2805,16 +2806,19 @@ def _exl3_finish(
         refit_metrics = {"iterations": refit_iterations, "status": refit_status}
         if refit is not None:
             su_rms_sq = su_rms * su_rms
+            # An overflowing cast has no error: strict JSON (checkpoints, ledger, remote replies) takes None.
+            before, after = (value * su_rms_sq if math.isfinite(value) else None
+                             for value in (refit.error_before, refit.error_after))
             refit_metrics.update(
                 accepted_steps=refit.accepted,
                 exponent_shift=refit.exponent_shift,
-                hessian_weighted_error_fp16_before=refit.error_before * su_rms_sq,
-                hessian_weighted_error_fp16_after=refit.error_after * su_rms_sq,
+                hessian_weighted_error_fp16_before=before,
+                hessian_weighted_error_fp16_after=after,
             )
             if refit.accepted:
                 su, sv = refit.su, refit.sv
                 if hessian_status == "ok" and hessian_den:
-                    hessian_num = refit.error_after * su_rms_sq
+                    hessian_num = after
                     hessian_ratio = hessian_num / hessian_den
                     proxy_err = hessian_ratio
                     proxy_precision = "fp16_refit_scales"

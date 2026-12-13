@@ -24,8 +24,10 @@ moves magnitude between ``su`` and ``sv`` when FP16 would otherwise
 overflow or go subnormal, then both are cast to FP16. A candidate is kept only
 when its error under the undamped Hessian, evaluated on those FP16 values in
 FP64, is strictly lower than the best kept so far, starting from the plain
-FP16 cast that is serialized without a refit. The packed format and inference
-are unchanged.
+FP16 cast that is serialized without a refit. The stored FP32 Hessian can leave
+the undamped one slightly indefinite, so an error below zero is round-off, not
+a fit: such a candidate is never kept. The packed format and inference are
+unchanged.
 
 Coordinates. The finished EXL3 Hessian is ``H_t = Q_k (S H S + r I) Q_k``
 with ``S = diag(su / rms(su))`` and ``r`` the diagonal regularizer; the
@@ -78,7 +80,9 @@ class ScaleRefit:
     ``su`` / ``sv`` are FP32 holding FP16 values (the tensors to serialize),
     shaped like the inputs; when no step was accepted they are the input
     tensors themselves. ``error_before`` / ``error_after`` are
-    ``tr(X^T G X)`` at the plain FP16 cast and at the kept scales."""
+    ``tr(X^T G X)`` at the plain FP16 cast and at the kept scales, infinite
+    when that cast overflows; after an accepted step ``error_after`` is finite
+    and not negative."""
 
     su: torch.Tensor
     sv: torch.Tensor
@@ -94,8 +98,9 @@ def fp16_exponent_shift(su: torch.Tensor, sv: torch.Tensor) -> int:
 
     The product ``su_i sv_j`` is unchanged exactly. ``0`` when every non-zero
     magnitude of both vectors is already a normal FP16 value; otherwise the
-    smallest ``|e|`` that makes them all normal, or, when none does, the ``e``
-    that maximizes the smallest log2 margin to the FP16 normal range."""
+    smallest ``|e|`` that makes them all normal. When none does, overflow is
+    avoided first (it makes the tensor useless) and only then the largest
+    log2 excursion into the subnormal range (it only costs precision)."""
     log2_max = math.log2(FP16_MAX)
 
     def bounds(x: torch.Tensor):
@@ -110,9 +115,9 @@ def fp16_exponent_shift(su: torch.Tensor, sv: torch.Tensor) -> int:
         return 0
     best_key, best = None, 0
     for e in range(-_SHIFT_LIMIT, _SHIFT_LIMIT + 1):
-        margin = min(u[0] + e - FP16_MIN_NORMAL_EXP, log2_max - u[1] - e,
-                     v[0] - e - FP16_MIN_NORMAL_EXP, log2_max - v[1] + e)
-        key = (min(margin, 0.0), -abs(e), e)
+        overflow = min(log2_max - u[1] - e, log2_max - v[1] + e)
+        subnormal = min(u[0] + e, v[0] - e) - FP16_MIN_NORMAL_EXP
+        key = (min(overflow, 0.0), min(subnormal, 0.0), -abs(e), e)
         if best_key is None or key > best_key:
             best_key, best = key, e
     return best
@@ -292,7 +297,7 @@ def refit_exl3_scales(
             if not change < 0.0:
                 return False
             value = error + change
-        if not math.isfinite(value):
+        if not (math.isfinite(value) and value >= 0.0):
             return False
         best, error, kept = cand[2:], value, cand[:2]
         accepted += 1
