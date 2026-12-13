@@ -244,11 +244,23 @@ def _quantize(weight, raw, codebook, bits, **options):
     return {key: value.cpu() for key, value in packed.items()}, args["error_metrics"]
 
 
-def _packed_error(packed, weight, raw):
-    """Undamped relative error of the serialized tensors under the raw covariance, in FP64."""
-    restored = Q.reconstruct_exl3_tensors(packed, device="cuda:0", dtype=torch.float32).T.double()
+def _decode(packed, codebook):
+    """Packed tensors [in, out] in FP64: the native code values, then the oracle's own rotations and scales.
+    ``reconstruct_exl3_tensors`` instead rounds to FP16 after each rotation and scale (about 1.6e-7 relative error)."""
+    trellis = packed["trellis"].cuda().contiguous()
+    if codebook == "fitq":
+        codes = F.reconstruct_rotated(trellis, packed["fitq_srow"].cuda())
+    else:
+        codes = torch.empty(packed["suh"].numel(), packed["svh"].numel(), dtype=torch.float16, device="cuda")
+        Q.ext.reconstruct(codes, trellis, trellis.shape[-1] // 16, codebook == "mcg", codebook == "mul1")
+    left, right = (_rotation(size).cuda() for size in codes.shape)
+    return packed["suh"].cuda().double()[:, None] * (left @ codes.double() @ right) * packed["svh"].cuda().double()
+
+
+def _relative_error(restored, weight, raw):
+    """Undamped relative error of a dense [in, out] reconstruction under the raw covariance, in FP64."""
     w, H = weight.double(), raw["H"].double() / raw["count"]
-    delta = w - restored
+    delta = w - restored.T.double()
     return float(((delta @ H) * delta).sum() / ((w @ H) * w).sum())
 
 
@@ -271,9 +283,12 @@ def test_zero_is_byte_identical_and_refit_lowers_the_packed_error(codebook, bits
         assert torch.equal(packed["fitq_srow"], default["fitq_srow"])
         return
     assert refit["scale_refit"]["status"] == "ok"
-    before, after = (_packed_error(x, weight, raw) for x in (default, packed))
+    before, after = (_relative_error(_decode(x, codebook), weight, raw) for x in (default, packed))
     assert after < before
     assert refit["hessian_weighted_relative_error"] == pytest.approx(after, rel=1e-3)
+    # The gain survives the FP16 arithmetic of the shipped reference decode.
+    replay = [_relative_error(Q.reconstruct_exl3_tensors(x, device="cuda:0"), weight, raw) for x in (default, packed)]
+    assert replay[1] < replay[0]
     if codebook == "fitq":
         F.validate_fitq_tensors(packed)
         assert bool((packed["suh"].abs() == 1).all()) and bool((packed["svh"].abs() == 1).all())
@@ -297,9 +312,7 @@ def test_the_returned_weight_is_the_packed_reconstruction_after_a_refit():
             "apply_out_scales": None, "refit_scales": 2}
     H_data = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False}
     returned, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=True)
-    restored = glm5_core.reconstruct_projection({k: v.cpu() for k, v in packed.items()}, list(weight.shape),
-                                                device="cuda:0", dtype=torch.float32, codebook="mcg")
-    torch.testing.assert_close(returned.T, restored, rtol=2e-3, atol=1e-6)
+    torch.testing.assert_close(returned.double(), _decode(packed, "mcg"), rtol=1e-6, atol=1e-6)
 
 
 @cuda
