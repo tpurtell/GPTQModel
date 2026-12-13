@@ -63,12 +63,12 @@ void quantize_tiles_batch_wrapper(
 
 void pack_trellis_wrapper(torch::Tensor& packed, torch::Tensor unpacked, int64_t K)
 {
-    pack_trellis(packed, unpacked, static_cast<int>(K));
+    pack_trellis(packed, unpacked, K);
 }
 
 void unpack_trellis_wrapper(torch::Tensor& unpacked, torch::Tensor packed, int64_t K)
 {
-    unpack_trellis(unpacked, packed, static_cast<int>(K));
+    unpack_trellis(unpacked, packed, K);
 }
 
 void pack_signs_wrapper(torch::Tensor& packed, torch::Tensor unpacked)
@@ -78,7 +78,7 @@ void pack_signs_wrapper(torch::Tensor& packed, torch::Tensor unpacked)
 
 void reconstruct_wrapper(torch::Tensor& unpacked, torch::Tensor packed, int64_t K, bool mcg, bool mul1)
 {
-    reconstruct(unpacked, packed, static_cast<int>(K), mcg, mul1);
+    reconstruct(unpacked, packed, K, mcg, mul1);
 }
 
 void had_r_128_wrapper(

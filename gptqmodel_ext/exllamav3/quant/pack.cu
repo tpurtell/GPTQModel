@@ -19,8 +19,8 @@ void pack_trellis_kernel
     __shared__ uint16_t s_packed[packed_size];
 
     int t = threadIdx.x;
-    g_packed += (gridDim.x * blockIdx.y + blockIdx.x) * packed_size;
-    g_unpacked += (gridDim.x * blockIdx.y + blockIdx.x) * 256;
+    g_packed += static_cast<size_t>(blockIdx.x) * packed_size;
+    g_unpacked += static_cast<size_t>(blockIdx.x) * 256;
 
     ((uint32_t*) s_unpacked)[t] = ((uint32_t*) g_unpacked)[t];
     __syncthreads();
@@ -63,26 +63,41 @@ constexpr auto pack_trellis_kernel_instances = std::array
 };
 #undef __
 
-void pack_trellis
-(
-    at::Tensor packed,
-    at::Tensor unpacked,
-    int K
-)
+static unsigned int check_trellis(const at::Tensor& packed, const at::Tensor& unpacked, int64_t K)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-
+    TORCH_CHECK(K >= 1 && K <= 8, "K must be between 1 and 8");
+    TORCH_CHECK(packed.is_cuda() && packed.device() == unpacked.device(), "expected one GPU");
+    TORCH_CHECK(packed.is_contiguous() && unpacked.is_contiguous(), "expected contiguous tensors");
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK_DIM(packed, 3);
+    TORCH_CHECK_DTYPE(unpacked, kShort);
+    TORCH_CHECK_DIM(unpacked, 3);
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(packed.data_ptr()) |
+                 reinterpret_cast<uintptr_t>(unpacked.data_ptr())) % 4 == 0, "expected 4-byte alignment");
     TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
     TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
     TORCH_CHECK_SIZE(unpacked, 2, 256);
     TORCH_CHECK_SIZE(packed, 2, 256 * K / 16);
 
-    int rows = packed.size(0);
-    int cols = packed.size(1);
+    const auto total_tiles = unpacked.numel() / 256;
+    TORCH_CHECK(total_tiles <= INT_MAX, "too many trellis tiles");
+    return static_cast<unsigned int>(total_tiles);
+}
 
+void pack_trellis
+(
+    at::Tensor packed,
+    at::Tensor unpacked,
+    int64_t K
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const auto total_tiles = check_trellis(packed, unpacked, K);
+    if (!total_tiles) return;
     dim3 blockDim(128);
-    dim3 gridDim(rows, cols);
+    dim3 gridDim(total_tiles);
 
     // Bind the selected instantiation to a local before launching. Torch's HIPify
     // rewrites `<<<...>>>` launches by scanning backwards for the kernel name and
@@ -110,8 +125,8 @@ void unpack_trellis_kernel
     __shared__ uint16_t s_packed[packed_size];
 
     int t = threadIdx.x;
-    g_packed += (gridDim.x * blockIdx.y + blockIdx.x) * packed_size;
-    g_unpacked += (gridDim.x * blockIdx.y + blockIdx.x) * 256;
+    g_packed += static_cast<size_t>(blockIdx.x) * packed_size;
+    g_unpacked += static_cast<size_t>(blockIdx.x) * 256;
 
     // Read packed tile
     if (t < packed_size / 2)
@@ -154,22 +169,16 @@ void unpack_trellis
 (
     at::Tensor unpacked,
     at::Tensor packed,
-    int K
+    int64_t K
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
-    TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
-    TORCH_CHECK_SIZE(unpacked, 2, 256);
-    TORCH_CHECK_SIZE(packed, 2, 256 * K / 16);
-
-    int rows = packed.size(0);
-    int cols = packed.size(1);
-
+    const auto total_tiles = check_trellis(packed, unpacked, K);
+    if (!total_tiles) return;
     dim3 blockDim(128);
-    dim3 gridDim(cols, rows);
+    dim3 gridDim(total_tiles);
 
     // See pack_trellis: an indexed instantiation is mis-parsed by HIPify.
     auto unpack_trellis_kernel = unpack_trellis_kernel_instances[K - 1];
@@ -186,11 +195,11 @@ void pack_signs_kernel
 (
     uint16_t* __restrict__ g_packed,
     const uint16_t* __restrict__ g_unpacked,
-    int cols
+    size_t cols
 )
 {
     int t = threadIdx.x;
-    int idx = 32 * blockIdx.x + t;
+    size_t idx = static_cast<size_t>(blockIdx.x) * 32 + t;
     if (idx >= cols) return;
     g_unpacked += 16 * idx;
     g_packed += idx;
@@ -220,7 +229,14 @@ void pack_signs
     TORCH_CHECK_DTYPE(unpacked, kHalf);
     TORCH_CHECK_DTYPE(packed, kShort);
 
-    int cols = packed.size(0);
+    TORCH_CHECK_DIM(packed, 1);
+    TORCH_CHECK_DIM(unpacked, 1);
+    TORCH_CHECK(packed.is_cuda() && packed.device() == unpacked.device(), "expected one GPU");
+    TORCH_CHECK(packed.is_contiguous() && unpacked.is_contiguous(), "expected contiguous tensors");
+    const size_t cols = packed.size(0);
+    TORCH_CHECK(CEIL_DIVIDE(cols, 32) <= INT_MAX, "too many signs");
+    TORCH_CHECK_SHAPES(unpacked, 0, packed, 0, 16);
+    if (!cols) return;
     dim3 blockDim(32);
     dim3 gridDim(CEIL_DIVIDE(cols, 32));
 

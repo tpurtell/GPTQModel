@@ -14,7 +14,8 @@ __global__ __launch_bounds__(256)
 void reconstruct_kernel
 (
     half* __restrict__ g_unpacked,
-    const uint16_t* __restrict__ g_packed
+    const uint16_t* __restrict__ g_packed,
+    unsigned int groups_n
 )
 {
     constexpr int packed_size = 256 * K / 16;  // in uint16s
@@ -22,10 +23,9 @@ void reconstruct_kernel
     int t = threadIdx.x;
     int lane_id = t % 32;
     int warp_id = t / 32;
-    int k = blockIdx.y;
-    int n = blockIdx.x * 8;
-    int tiles_n = gridDim.x;
-    int blocks_n = tiles_n * 8;
+    const size_t k = blockIdx.x / groups_n;
+    const size_t n = static_cast<size_t>(blockIdx.x % groups_n) * 8;
+    const size_t blocks_n = static_cast<size_t>(groups_n) * 8;
 
     // Load packed 16*128 tile
     __shared__ uint32_t s_packed[8][packed_size / 2];
@@ -101,7 +101,7 @@ void reconstruct
 (
     at::Tensor unpacked,
     at::Tensor packed,
-    int K,
+    int64_t K,
     bool mcg,
     bool mul1
 )
@@ -109,20 +109,31 @@ void reconstruct
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    TORCH_CHECK(K >= 1 && K <= 8, "K must be between 1 and 8");
+    TORCH_CHECK(packed.is_cuda() && packed.device() == unpacked.device(), "expected one GPU");
+    TORCH_CHECK(packed.is_contiguous() && unpacked.is_contiguous(), "expected contiguous tensors");
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK_DIM(packed, 3);
+    TORCH_CHECK_DIM(unpacked, 2);
+    TORCH_CHECK_DIV(packed, 1, 8);
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(packed.data_ptr()) |
+                 reinterpret_cast<uintptr_t>(unpacked.data_ptr())) % 16 == 0, "expected 16-byte alignment");
     TORCH_CHECK_SHAPES(unpacked, 0, packed, 0, 16);
     TORCH_CHECK_SHAPES(unpacked, 1, packed, 1, 16);
     TORCH_CHECK_SIZE(packed, 2, 256 * K / 16);
     TORCH_CHECK_DTYPE(unpacked, kHalf);
 
-    int rows = packed.size(0);
-    int cols = packed.size(1);
-
+    const auto groups = unpacked.numel() / (16 * 128);
+    TORCH_CHECK(groups <= INT_MAX, "too many reconstruction groups");
+    if (!groups) return;
     dim3 blockDim(256);
-    dim3 gridDim(cols / 8, rows);
+    dim3 gridDim(static_cast<unsigned int>(groups));
 
     int cbi = K - 1;
     if (mcg) cbi += 8;
     else if (mul1) cbi += 16;
+
+    TORCH_CHECK(cbi >= 0 && static_cast<size_t>(cbi) < reconstruct_kernel_instances.size(), "invalid codebook index");
 
     // See pack.cu: an indexed instantiation is mis-parsed by HIPify, so bind it to
     // a local identifier before the launch.
@@ -130,7 +141,8 @@ void reconstruct
     reconstruct_kernel<<<gridDim, blockDim, 0, stream>>>
     (
         (half*) unpacked.data_ptr(),
-        (const uint16_t*) packed.data_ptr()
+        (const uint16_t*) packed.data_ptr(),
+        static_cast<unsigned int>(packed.size(1) / 8)
     );
     cuda_check(cudaPeekAtLastError());
 }

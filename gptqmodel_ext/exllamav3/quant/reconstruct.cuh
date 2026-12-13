@@ -6,7 +6,7 @@ void reconstruct
 (
     at::Tensor unpacked,
     at::Tensor packed,
-    int K,
+    int64_t K,
     bool mcg,
     bool mul1
 );

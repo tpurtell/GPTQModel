@@ -950,3 +950,81 @@ def test_quantize_exl3_records_quant_stream_for_L_and_matches_concurrent_runs():
     for out in outputs:
         for key in ("trellis", "suh", "svh"):
             assert torch.equal(out[key], ref_cpu[key])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("bits", range(1, 9))
+def test_trellis_packed_bytes_and_states(bits):
+    """Each input contributes its low K bits, most significant first within each uint32."""
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    source = torch.arange(-32768, 32768, dtype=torch.int32).short().view(16, 16, 256)
+    stream = (source.long().unsqueeze(-1) >> torch.arange(bits - 1, -1, -1)) & 1
+    words = (stream.reshape(16, 16, -1, 32) << torch.arange(31, -1, -1)).sum(-1)
+    expected = words.int().view(torch.int16)
+    packed = exl3_quantize.pack_trellis(source.cuda(), {"K": bits})
+    assert torch.equal(packed.cpu(), expected)
+    restored = torch.empty_like(source, device="cuda")
+    ext.unpack_trellis(restored, packed, bits)
+    states = _independent_unpack_trellis_codes(expected, bits)
+    assert torch.equal(restored.cpu(), states.short())
+    result = torch.empty((256, 256), device="cuda", dtype=torch.float16)
+    ext.reconstruct(result, packed, bits, True, False)
+    reference = _independent_codebook_lut("mcg")[states].half()
+    reference = reference.reshape(16, 16, 8, 4, 2, 2, 2).permute(0, 5, 3, 6, 1, 4, 2).reshape(256, 256)
+    assert torch.equal(result.cpu().view(torch.int16), reference.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_trellis_large_grid_and_bounds():
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    # A row of 65536 tiles fails the former pack grid. Reinterpret it as a
+    # column to exercise unpack, then as 65536 groups to exercise reconstruction.
+    rows = 65536
+    source = torch.arange(rows, device="cuda").short().view(1, rows, 1).expand(1, rows, 256).contiguous()
+    packed = exl3_quantize.pack_trellis(source, {"K": 4})
+    expected = ((source[0, :, 0].int() & 15) * 0x1111).short()
+    assert torch.equal(packed[0], expected[:, None].expand(rows, 64))
+    restored = torch.empty_like(source).view(rows, 1, 256)
+    ext.unpack_trellis(restored, packed.view(rows, 1, 64), 4)
+    assert torch.equal(restored[:, 0], expected[:, None].expand(rows, 256))
+    result = torch.empty((rows * 16, 128), dtype=torch.float16, device="cuda")
+    groups = packed.view(rows, 1, 64).expand(rows, 8, 64).contiguous()
+    ext.reconstruct(result, groups, 4, True, False)
+    ref = _independent_codebook_lut("mcg").half().cuda()[expected.long() & 65535]
+    assert torch.equal(result.view(rows, -1), ref[:, None].expand(rows, 2048))
+
+    codes, words, out = source[:, :8], packed[:, :8], result[:16]
+    for bits in (0, 9, 2**32 + 4):
+        with pytest.raises(RuntimeError, match="K must"):
+            ext.pack_trellis(words, codes, bits)
+        with pytest.raises(RuntimeError, match="K must"):
+            ext.unpack_trellis(codes, words, bits)
+        with pytest.raises(RuntimeError, match="K must"):
+            ext.reconstruct(out, words, bits, True, False)
+    with pytest.raises(RuntimeError, match="datatype"):
+        ext.pack_trellis(words, codes.float(), 4)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        ext.unpack_trellis(codes, words[..., ::2], 2)
+    with pytest.raises(RuntimeError, match="divisible"):
+        ext.reconstruct(out[:, :112].contiguous(), words[:, :7], 4, False, False)
+    with pytest.raises(RuntimeError, match="alignment"):
+        ext.reconstruct(out, packed.flatten()[1:513].view_as(words), 4, True, False)
+    with pytest.raises(RuntimeError, match="datatype"):
+        ext.reconstruct(out, words.float(), 4, False, True)
+    ext.pack_trellis(words[:0], codes[:0], 4)
+    ext.unpack_trellis(codes[:0], words[:0], 4)
+    ext.reconstruct(out[:0], words[:0], 4, True, False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_pack_signs_bits_and_shape():
+    from gptqmodel.exllamav3.ext import exllamav3_ext as ext
+
+    signs = torch.tensor([-0.0, 0.0, 1.0, -1.0, -65504, 65504, -2**-24, 2**-24], dtype=torch.half).repeat(6)
+    expected = (signs.signbit().view(-1, 16).long() << torch.arange(16)).sum(-1).short()
+    packed = exl3_quantize.pack_signs(signs.cuda(), {})
+    assert torch.equal(packed.cpu(), expected)
+    with pytest.raises(RuntimeError, match="incompatible shapes"):
+        ext.pack_signs(packed, signs[:-1].cuda())

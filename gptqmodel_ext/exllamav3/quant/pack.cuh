@@ -6,14 +6,14 @@ void pack_trellis
 (
     at::Tensor packed,
     at::Tensor unpacked,
-    int K
+    int64_t K
 );
 
 void unpack_trellis
 (
     at::Tensor unpacked,
     at::Tensor packed,
-    int K
+    int64_t K
 );
 
 void pack_signs
