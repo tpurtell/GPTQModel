@@ -72,6 +72,7 @@ def _request(
     weight: torch.Tensor,
     hessian: torch.Tensor,
     endpoint: RemoteEndpoint,
+    **overrides,
 ) -> dict:
     return build_projection_request(
         module_full_name="model.layers.7.mlp.experts.31.gate_proj",
@@ -89,6 +90,7 @@ def _request(
             "sigma_reg": 0.025,
             "seed": 787,
             "execution": EXL3RemoteClient.execution_contract(endpoint),
+            **overrides,
         },
         family_join={"source_revision": "test-source"},
         route_evidence=None,
@@ -664,3 +666,63 @@ def test_worker_quantization_resumes_from_its_packed_checkpoint(tmp_path) -> Non
         torch.equal(first_tensors[name], second_tensors[name])
         for name in first_tensors
     )
+
+
+def test_projection_search_contract_round_trip_and_digest():
+    from gptqmodel.looper.exllamav3_processor import EXL3Processor
+    from gptqmodel.quantization.config import EXL3Config, QuantizeConfig
+
+    weight, hessian = _inputs()
+    endpoint = _endpoint("spark-a")
+    digests = set()
+    for options in ({}, {"batch_ldl": True}, {"ldlq_drift": True}, {"g_scale_mode": "fast_batch"}):
+        config = EXL3Config(bits=2, codebook="mcg", **options)
+        restored = QuantizeConfig.from_quant_config(config.to_dict())
+        assert restored.search_options() == options
+        args = EXL3Processor._build_quant_args(None, None, restored, torch.device("cpu"), bits_override=2)
+        assert options.items() <= args.items()
+        contract = EXL3Processor._projection_quantizer_contract(restored, args)
+        assert options.items() <= contract.items()
+        request = _request(weight, hessian, endpoint, **contract)
+        assert request["request_sha256"] not in digests
+        digests.add(request["request_sha256"])
+        if not options:
+            assert request == _request(weight, hessian, endpoint)
+
+
+@pytest.mark.parametrize("invalid", [{"batch_ldl": 1}, {"ldlq_drift": "true"}, {"g_scale_mode": "auto"}])
+def test_remote_rejects_invalid_search_options(invalid):
+    weight, hessian = _inputs()
+    request = _request(weight, hessian, _endpoint("spark-a"), **invalid)
+    with pytest.raises(ValueError, match="quantizer contract"):
+        exl3_remote.validate_remote_inputs(request, dict(input_weight=weight, hessian=hessian))
+
+
+def test_remote_forwards_search_options(monkeypatch, tmp_path):
+    endpoint = _endpoint("spark-a")
+    weight, hessian = _inputs()
+    options = dict(batch_ldl=True, ldlq_drift=True, g_scale_mode="fast_batch")
+    request = _request(weight, hessian, endpoint, **options)
+    tensors = dict(input_weight=weight, hessian=hessian)
+    _, _, contract = exl3_remote.validate_remote_inputs(request, tensors)
+    assert options.items() <= contract.items()
+    observed = {}
+
+    def capture(w, data, args, **kwargs):
+        observed.update(args)
+        return None, None, None
+
+    original = torch.Tensor.to
+
+    def stage(tensor, *args, **kwargs):
+        if tensor is weight or tensor is hessian:
+            return tensor
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", stage)
+    monkeypatch.setattr(exl3_remote, "quantize_exl3", capture)
+    with pytest.raises(RuntimeError, match="incomplete metrics"):
+        execute_remote_projection(request=request, tensors=tensors, device="cuda:0",
+                                  worker_identity=contract["execution"],
+                                  checkpoint_store=EXL3ProjectionCheckpointStore(tmp_path))
+    assert options.items() <= observed.items()

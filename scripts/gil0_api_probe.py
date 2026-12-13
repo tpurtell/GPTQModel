@@ -349,17 +349,29 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
             raise AssertionError("concurrent torch.linalg.cholesky diverged from sequential reference")
         return True
 
+    batched_ready = threading.Barrier(THREADS)
+
     def exl3_batched_prepare() -> bool:
-        # Serialize the lazy CUDA linalg loader only, then use worker-local streams.
-        stream = _linalg_worker_stream()
-        with torch.cuda.stream(stream):
+        if not hasattr(linalg_tls, "device"):
             with linalg_lock:
-                if "batched" not in linalg_state:
-                    eye = torch.eye(1, device="cuda")
-                    torch.linalg.cholesky_ex(eye)
-                    torch.linalg.inv_ex(eye)
-                    stream.synchronize()
-                    linalg_state["batched"] = True
+                worker = linalg_state.get("workers", 0)
+                linalg_state["workers"] = worker + 1
+                dev = worker % torch.cuda.device_count()
+                torch.cuda.set_device(dev)
+                linalg_tls.device = dev
+                linalg_tls.stream = torch.cuda.Stream(device=dev)
+                # Serialize lazy initialization once per device.
+                if dev not in linalg_state.setdefault("warmed", set()):
+                    with torch.cuda.stream(linalg_tls.stream):
+                        eye = torch.eye(1, device=dev)
+                        torch.linalg.cholesky_ex(eye)
+                        torch.linalg.inv_ex(eye)
+                    linalg_tls.stream.synchronize()
+                    linalg_state["warmed"].add(dev)
+            batched_ready.wait(timeout=20)
+        torch.cuda.set_device(linalg_tls.device)
+        stream = linalg_tls.stream
+        with torch.cuda.stream(stream):
             factors = torch.eye(16, device="cuda", dtype=torch.float64).expand(4, 8, 16, 16).clone()
             factors[:, :, 1, 0] = 0.5
             h = torch.matmul(factors, factors.mT)
@@ -368,7 +380,7 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
             normalized = torch.bmm(actual.reshape(-1, 16, 16), inverse.reshape(-1, 16, 16))
             if info.tolist() != [[0] * 8] * 4 or not torch.equal(actual, factors):
                 raise AssertionError("concurrent Cholesky failed")
-            if not torch.equal(normalized, torch.eye(16, device="cuda").expand_as(normalized)):
+            if not torch.equal(normalized, torch.eye(16, device="cuda", dtype=torch.float64).expand_as(normalized)):
                 raise AssertionError("concurrent block normalization failed")
             energy = h.square().mean((-1, -2))
             sample = torch.argsort(energy, dim=1, stable=True)[:, ::3]
@@ -510,7 +522,7 @@ def _no_grad_result(torch: Any, context: Callable[[], Any]) -> bool:
 
 def _requires_two_gpus(name: str) -> bool:
     return (".comm." in name or "cuda:0 -> cuda:1" in name
-            or name.endswith("can_device_access_peer") or name == "gptqmodel_nf12.ops")
+            or name.endswith("can_device_access_peer") or name in ("gptqmodel_nf12.ops", "exl3.batched_prepare"))
 
 
 def run_child(name: str) -> int:

@@ -153,6 +153,8 @@ results below for that build.
 | `torch.diagonal` | SAFE (concurrent) | math kernels | - |
 | `torch.baddbmm(..., out=comp)` | SAFE (concurrent, CPU and CUDA). ROCm unverified | EXL3 and FITQ batched LDLQ feedback | Python 3.14.6t, GIL disabled, Torch 2.13.0+cu130. Three CPU processes with 8 threads × 4 tasks compared all seven FP32 updates (3 matrices, 16 rows, 384 columns) bitwise to per-matrix `addmm`. Three runs of `scripts/gil0_api_probe.py --only torch.baddbmm` passed on two RTX PRO 6000 Blackwell GPUs (8 threads × 4 tasks per run, strided FP32 output). |
 | `torch.matmul` | SAFE (concurrent) | calibration, Hessian | cuBLAS/hipBLAS handle per stream; safe. |
+| `torch.linalg.cholesky_ex` | UNVERIFIED | EXL3 batched preparation | Requires serialized linalg warm-up. |
+| `torch.bmm` | UNVERIFIED | EXL3 batched normalization | See EXL3 batched preparation. |
 | `torch.linalg.cholesky` | CAUTION (cold-start lazy-load race; post-init concurrent verified on CUDA GIL build, 3.14t GIL=0 pending) | EXL3 `block_ldl` / `finalize_capture_H` | First-ever CUDA linalg call in a process races PyTorch's lazy `libtorch_cuda_linalg.so` wrapper (`RuntimeError: lazy wrapper should be called at most once`); serialize a 1x1 warmup once via `_ensure_cuda_linalg_initialized` (see manual finding 6). Post-init on NVIDIA RTX PRO 6000 Max-Q SM120 (Python `3.12.7`, Torch `2.14.1+cu130`, CUDA `13.0`, 2026-12-05): 4 threads x 3 waves x 3 trials at `4096x4096` and `8192x8192` FP32/FP64 and 3 trials of `scripts/gil0_api_probe.py --only torch.linalg.cholesky` (8 threads x 4 iters) were 100% bit-exact with 0 errors/hangs. Re-run `gil0_api_probe.py` on a free-threaded `3.14t` wheel before upgrading to `SAFE (concurrent)` for GIL=0. |
 | `torch.linalg.inv` | CAUTION (cold-start lazy-load race; post-init concurrent verified on CUDA GIL build, 3.14t GIL=0 pending) | EXL3 `block_ldl` diagonal block inverse | Shares PyTorch's lazy `libtorch_cuda_linalg.so` loader; prewarmed alongside `cholesky_ex` in `_ensure_cuda_linalg_initialized` (manual finding 6). Post-init on NVIDIA RTX PRO 6000 Max-Q SM120 (Python `3.12.7`, Torch `2.14.1+cu130`, CUDA `13.0`, 2026-12-05): 4 threads x 4 waves x 3 trials on `(256, 16, 16)` and `(512, 16, 16)` FP32/FP64 and 3 trials of `scripts/gil0_api_probe.py --only torch.linalg.inv` (8 threads x 4 iters) were 100% bit-exact with 0 errors/hangs. Re-run on a free-threaded `3.14t` wheel before upgrading for GIL=0. |
 | `torch.einsum` | SAFE (concurrent) | math kernels | - |
@@ -343,7 +345,7 @@ measures each directed link. `P2PConfig` is a no-op for CPU-only runs and for
 CPU<->CPU transfers: CPU devices are skipped, no warning is emitted, and the
 move helpers keep their regular copy path.
 
-### EXL3 batched preparation
+## EXL3 batched preparation
 
 `scripts/gil0_api_probe.py --only exl3.batched_prepare` covers concurrent
 `torch.linalg.cholesky_ex`, batched `torch.linalg.inv`, `torch.bmm`, rank

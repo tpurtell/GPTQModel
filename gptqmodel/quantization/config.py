@@ -6059,6 +6059,9 @@ class EXL3Config(PreProcessorConfig):
                 + "."
             )
 
+        if self.codebook not in ("mcg", "mul1") and (self.g_scale_mode != "gss" or self.ldlq_drift):
+            raise ValueError("EXL3Config: fast_batch and ldlq_drift require mcg or mul1")
+
         if self.tensor_storage is not None and not isinstance(self.tensor_storage, dict):
             raise ValueError("EXL3Config: `tensor_storage` must be a dictionary when provided.")
         if self.calibration is not None:

@@ -182,3 +182,92 @@ def test_stratified_sample_uses_tensor_core_layout(device):
     sample, _ = Q._stratified_tiles(weight, 123)
     expected = Q.tile_core_permute(weight[-16:], 8)
     assert torch.equal(sample[-1], expected[-1])
+
+
+@pytest.mark.parametrize("name", ["batch_ldl", "ldlq_drift"])
+@pytest.mark.parametrize("value", [1, "true"])
+def test_config_boolean_types(name, value):
+    with pytest.raises(ValueError, match="booleans"):
+        EXL3Config(**{name: value})
+
+
+@pytest.mark.parametrize("book", ["fitq", "3inst"])
+def test_unsupported_scale_options(book):
+    assert EXL3Config(codebook=book, batch_ldl=True).search_options() == {"batch_ldl": True}
+    for options in (dict(g_scale_mode="fast_batch"), dict(ldlq_drift=True)):
+        with pytest.raises(ValueError, match="mcg or mul1"):
+            EXL3Config(codebook=book, **options)
+    with pytest.raises(ValueError, match="mcg or mul1"):
+        Q.g_scale_search_batch([torch.eye(16)], [dict(codebook=book, K=2)])
+
+
+def test_scale_batch_validation():
+    w = torch.eye(16)
+    args = dict(codebook="mcg", K=2)
+    for weights, arguments in [
+        ([], []), ([w], []), ([w, w], [args]), ([w], [dict(codebook="mcg")]),
+        ([w, w], [args, dict(args, K=3)]), ([w, w], [args, dict(args, codebook="mul1")]),
+        ([w, w.to("meta")], [args, args]),
+    ]:
+        with pytest.raises(ValueError, match="scale search"):
+            Q.g_scale_search_batch(weights, arguments)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_reject_nonfinite_hessians(bad):
+    h = torch.eye(128)
+    h[0, 0] = bad
+    with pytest.raises(ValueError, match="non-finite"):
+        Q.block_ldl_batch(h[None])
+    capture = _capture(h)
+    args = dict(batch_ldl=True)
+    with pytest.raises(ValueError, match="non-finite"):
+        Q._prefactor_private([capture], [torch.ones(128, 1)], [args])
+    assert not capture["finalized"] and "hessian_symmetry_correction_max_abs" not in args
+
+
+def test_fp64_factor_storage():
+    x = torch.randn(2, 32, 64, generator=torch.Generator().manual_seed(33), dtype=torch.float64)
+    h = x @ x.mT
+    h[1, 0, 0] = -1
+    factor, failed = Q.block_ldl_batch(h)
+    assert failed is None and factor.is_contiguous()
+    assert factor.untyped_storage().nbytes() == factor.nbytes
+    chol = torch.linalg.cholesky(h[0])
+    reference = chol @ torch.block_diag(torch.linalg.inv(chol[:16, :16]), torch.linalg.inv(chol[16:, 16:]))
+    torch.testing.assert_close(factor, reference, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("tiles", [1, 2, 8])
+def test_zero_weight_sampling(tiles):
+    sample, counts = Q._stratified_tiles(torch.zeros(16, 16 * tiles), 38)
+    assert counts.sum() == tiles and (counts > 0).all()
+    assert not sample.any()
+
+
+def test_fitq_batch_packed_signs_and_fallback(monkeypatch):
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq
+
+    # Admit the CPU oracle to the same chunk path as CUDA. Only the encoder is stubbed.
+    monkeypatch.setattr(fitq, "_batch_key", lambda w, a: (3, 128, 128, 128, "cpu"))
+    seen = []
+
+    def encode(state):
+        seen.append(state["L"] is None)
+        weight = state["weight"]
+        codes = torch.empty((8, 8, fitq.tile_width(3)), dtype=torch.int16)
+        return weight.clone(), codes, torch.ones(128)
+
+    monkeypatch.setattr(fitq, "_fitq_ldlq", encode)
+    gen = torch.Generator().manual_seed(53)
+    weights = torch.randn(2, 128, 128, generator=gen)
+    captures = [_capture(torch.eye(128)) for _ in weights]
+    captures[1]["H"][0, 0] = -1
+    args = [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True) for _ in captures]
+    results = fitq.quantize_fitq_many(list(zip(weights, captures, args)), max_batch_bytes=1 << 22)
+    assert seen == [False, True]
+    for index, (_, _, packed) in enumerate(results):
+        assert args[index]["q_fallback"] == bool(index)
+        for key in ("suh", "svh"):
+            assert (packed[key].abs() == 1).all()
+            assert torch.equal(packed[key], results[0][2][key])

@@ -158,7 +158,8 @@ dtype and Torch operation. Only the boolean finiteness predicate is partitioned.
 The default keeps FP64 signed-Hadamard congruence, FP32 Hessian storage and
 factorization, and golden-section search (GSS). Three independent opt-ins on
 `EXL3Config` and the corresponding quantizer argument dictionaries enter
-projection checkpoint identities. They leave the packed format unchanged.
+projection checkpoint identities. Only MCG and MUL1 accept fast search and drift.
+These options leave the packed format unchanged.
 
 | Previous mechanism (exl3_lib at a7a3dd467931) | Selected path |
 |---|---|
@@ -188,8 +189,10 @@ flowchart TD
   C --> M["Trellis or FITQ LDLQ"]
   L --> M
   L -->|no energy| X
+  L -->|non-PD| E["Raise LinAlgError"]
+  H -->|nonfinite| V["Raise ValueError"]
   classDef failure fill:#fee,stroke:#b00,color:#600
-  class F,X failure
+  class F,X,E,V failure
 ```
 
 Scale search sorts all tiles by RMS and includes every tile above twice the

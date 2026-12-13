@@ -2322,6 +2322,20 @@ class EXL3Processor(LoopProcessor):
 
         return quant_args
 
+    @staticmethod
+    def _projection_quantizer_contract(module_qcfg: EXL3Config, quant_args: dict) -> dict:
+        return {
+            "bits": int(quant_args["K"]),
+            **module_qcfg.search_options(),
+            "codebook": module_qcfg.codebook,
+            "apply_out_scales": quant_args["apply_out_scales"],
+            "sigma_reg": float(quant_args["sigma_reg"]),
+            "seed": int(quant_args["seed"]),
+            "hessian_capture": EXL3_HESSIAN_CAPTURE_CONTRACT,
+            "hessian_numerical": EXL3_HESSIAN_NUMERICAL_CONTRACT,
+            "hessian_symmetry": EXL3_HESSIAN_SYMMETRY_CONTRACT,
+        }
+
     def _quant_input_weight(self, capture: GPTQ, device: torch.device) -> torch.Tensor:
         """Exports the captured dense weight matrix in EXL3 quantizer layout."""
 
@@ -2890,17 +2904,7 @@ class EXL3Processor(LoopProcessor):
                 if isinstance(ledger_provenance, dict)
                 else None
             )
-            quantizer_contract = {
-                "bits": int(quant_args["K"]),
-                **module_qcfg.search_options(),
-                "codebook": module_qcfg.codebook,
-                "apply_out_scales": quant_args["apply_out_scales"],
-                "sigma_reg": float(quant_args["sigma_reg"]),
-                "seed": int(quant_args["seed"]),
-                "hessian_capture": EXL3_HESSIAN_CAPTURE_CONTRACT,
-                "hessian_numerical": EXL3_HESSIAN_NUMERICAL_CONTRACT,
-                "hessian_symmetry": EXL3_HESSIAN_SYMMETRY_CONTRACT,
-            }
+            quantizer_contract = self._projection_quantizer_contract(module_qcfg, quant_args)
             if inline_context is not None:
                 quantizer_contract["inline_mixed"] = copy.deepcopy(
                     inline_context

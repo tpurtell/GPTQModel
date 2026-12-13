@@ -1029,6 +1029,8 @@ def block_ldl_batch(H: torch.Tensor, b: int = 16):
     batch, n, width = H.shape
     if not batch or n != width or not n or b <= 0 or n % b or H.dtype not in (torch.float32, torch.float64):
         raise ValueError("EXL3 block LDL requires square, block-aligned Hessians")
+    if not torch.isfinite(H).all():
+        raise ValueError("EXL3 cannot factor a non-finite Hessian")
     if H.is_cuda:
         _ensure_cuda_linalg_initialized(H.device)
     factors, info = torch.linalg.cholesky_ex(H.double())
@@ -1052,13 +1054,15 @@ def block_ldl_batch(H: torch.Tensor, b: int = 16):
         target.copy_(product.view_as(target))
         del source, product
     diagonal.copy_(torch.eye(b, device=H.device, dtype=factors.dtype))
-    return [None if code else factors[i].to(dtype=H.dtype, memory_format=torch.contiguous_format)
+    return [None if code else factors[i].to(dtype=H.dtype, copy=True, memory_format=torch.contiguous_format)
             for i, code in enumerate(status)]
 
 
 def _batch_congruence(captures, scales, arguments):
     """Work on private copies so any workspace OOM can retry from normalized H."""
     H = torch.stack([data["H"] for data in captures]).double()
+    if not torch.isfinite(H).all():
+        raise ValueError("EXL3 cannot transform a non-finite Hessian")
     su = torch.stack(scales).double()
     sigmas = [_hessian_sigma(args) for args in arguments]
     means = (H.diagonal(dim1=-2, dim2=-1) * su.squeeze(-1).square()).mean(-1)
@@ -1086,7 +1090,7 @@ def _factor_captures(captures, scales, arguments):
             factor = None
         if factor is not None:
             factor.diagonal().zero_()
-        result.append((host[i], factor))
+        result.append((host[i].clone(), factor))
     return result
 
 
@@ -1501,8 +1505,17 @@ def _scale_fit(errors, center, step):
 
 def g_scale_search_batch(weights, arguments):
     """One encode for three probes across same-codebook, same-K projections."""
+    if not weights or len(weights) != len(arguments):
+        raise ValueError("EXL3 scale search requires equal, non-empty weights and arguments")
     args = arguments[0]
     codebook = codebook_for_quant_args(args)
+    if codebook.name not in _SCALE_PRIORS:
+        raise ValueError("EXL3 fast scale search requires mcg or mul1")
+    for weight, entry in zip(weights, arguments):
+        bits = entry.get("K")
+        if (not isinstance(bits, int) or not codebook.supports(bits) or bits != args.get("K")
+                or codebook_for_quant_args(entry).name != codebook.name or weight.device != weights[0].device):
+            raise ValueError("EXL3 scale search requires a uniform supported K, codebook and device")
     center, step = _SCALE_PRIORS[codebook.name]
     samples, counts = zip(*[_stratified_tiles(w, a.get("seed", 787)) for w, a in zip(weights, arguments)])
     tiles = torch.cat(samples)
@@ -1523,8 +1536,10 @@ def _search_scales(weights, arguments, pb=None):
     if mode not in ("gss", "fast_batch"):
         raise ValueError("EXL3 g_scale_mode must be gss or fast_batch")
     result = None
-    if (mode == "fast_batch" and len(args["devices"]) == 1
-            and codebook_for_quant_args(args).name in _SCALE_PRIORS):
+    if any((mode == "fast_batch" or a.get("ldlq_drift")) and codebook_for_quant_args(a).name not in _SCALE_PRIORS
+           for a in arguments):
+        raise ValueError("EXL3 fast_batch and ldlq_drift require mcg or mul1")
+    if mode == "fast_batch" and len(args["devices"]) == 1:
         try:
             result = g_scale_search_batch(weights, arguments)
         except RuntimeError as exc:
