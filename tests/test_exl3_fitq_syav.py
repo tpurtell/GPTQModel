@@ -215,6 +215,25 @@ def test_cpu_encoder_matches_fitq_reference_encoder(name, keep):
         assert torch.equal(F.decode_tiles(tile).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
 
 
+@pytest.mark.parametrize("name", ["t2", "t3"])
+def test_cpu_syav_strided_chunk_tail_matches_reference(name):
+    """A repeated tile in a singleton tail must keep its own overlap and packed stream."""
+    code = F.SYAV_CODES[name]
+    targets = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
+    expected = _arr(GOLD["encode"][f"{code.name}_keep64"], np.int64, (-1, 64))
+    order = [7, 0, 4, 1, 7]
+    # Interleave unused lanes with different targets to catch a contiguous read of the view.
+    storage = torch.stack((targets[order], targets[order[::-1]]), dim=-1)
+    view = storage[..., 0]
+    assert not view.is_contiguous()
+    states = F.encode_tiles(view, code, 64, chunk=4)
+    assert torch.equal(states, expected[order])
+    assert F.check_tailbiting(states, code)
+    words = F.states_to_fitq_words(states, code)
+    assert torch.equal(F.syav_stream_states(words, code), expected[order])
+    assert torch.equal(view, targets[order])
+
+
 def test_encoder_beats_plain_rounding_and_keep_helps():
     """The beam finds better paths with a wider beam (sanity bound, not a quality gate)."""
     g = torch.Generator().manual_seed(7)
