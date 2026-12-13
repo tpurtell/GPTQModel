@@ -8,6 +8,7 @@ import torch
 
 from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
 from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+from gptqmodel.utils.torch import tf32_high_precision_guard
 
 
 def _get_quantize_exl3():
@@ -96,6 +97,7 @@ def _host_block_trace(A: torch.Tensor, B: torch.Tensor, block_size: int = 1024) 
 
 @pytest.mark.parametrize("columns", [0, 1, 1024, 1025, 4096])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
+@tf32_high_precision_guard()  # Match ModuleLooper.loop even on builds that default to TF32.
 def test_exllamav3_block_trace_matches_fp64_oracle(columns: int, device: str, monkeypatch):
     """The full trace stays on device. The bounded retry preserves the old reduction."""
 
