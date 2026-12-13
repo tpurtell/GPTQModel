@@ -5928,12 +5928,26 @@ class EXL3Config(PreProcessorConfig):
     head_bits: Optional[float] = field(default=None)
     out_scales: Optional[str] = field(default="auto")
     codebook: str = field(default="mcg")
+    g_scale_mode: str = field(default="gss")
+    batch_ldl: bool = field(default=False)
+    ldlq_drift: bool = field(default=False)
     tensor_storage: Optional[Dict[str, Any]] = field(default=None)
     calibration: Optional[Dict[str, int]] = field(default=None)
     module_include: Optional[List[str]] = field(
         default=None,
         metadata={"help": "Positive regex allowlist of module names eligible for EXL3 quantization."},
     )
+
+    def search_options(self) -> Dict[str, Any]:
+        """Include only non-default choices in durable projection identities."""
+        options = {}
+        if self.g_scale_mode != "gss":
+            options["g_scale_mode"] = self.g_scale_mode
+        if self.batch_ldl:
+            options["batch_ldl"] = True
+        if self.ldlq_drift:
+            options["ldlq_drift"] = True
+        return options
 
     @property
     def runtime_bits(self) -> int:
@@ -6015,6 +6029,11 @@ class EXL3Config(PreProcessorConfig):
                     valid_bit_widths=[],
                     checkpoint_format=FORMAT.EXL3,
                 )
+
+        if self.g_scale_mode not in ("gss", "fast_batch"):
+            raise ValueError("EXL3Config: g_scale_mode must be gss or fast_batch")
+        if not isinstance(self.batch_ldl, bool) or not isinstance(self.ldlq_drift, bool):
+            raise ValueError("EXL3Config: batch_ldl and ldlq_drift must be booleans")
 
         if self.out_scales is not None:
             normalized_out_scales = str(self.out_scales).strip().lower()
@@ -6102,6 +6121,7 @@ class EXL3Config(PreProcessorConfig):
         out["bits"] = int(self.bits)
         out["head_bits"] = None if self.head_bits is None else int(self.head_bits)
         out["out_scales"] = self.out_scales
+        out.update(self.search_options())
         out["codebook"] = self.codebook
         out["tensor_storage"] = self.tensor_storage
         out["calibration"] = self.calibration

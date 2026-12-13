@@ -148,8 +148,9 @@ def test_host_copy_is_a_cpu_copy():
 def test_batch_key_admits_only_lockstep_safe_matrices():
     args = {"K": 4, "seed": 787, "devices": [torch.device("cuda:0")], "codebook": "mul1"}
     weight = torch.empty((4096, 2048), device="meta")
-    assert Q._trellis_batch_key(weight, args) == (4, 4096, 2048, 128, "cuda:0")
-    assert Q._trellis_batch_key(weight, {**args, "buf_size_k": 64}) == (4, 4096, 2048, 64, "cuda:0")
+    assert Q._trellis_batch_key(weight, args) == (4, 4096, 2048, 128, "cuda:0", "mul1", "gss")
+    assert Q._trellis_batch_key(weight, {**args, "buf_size_k": 64}) == (4, 4096, 2048, 64, "cuda:0", "mul1", "gss")
+    assert Q._trellis_batch_key(weight, dict(args, g_scale_mode="fast_batch"))[-1] == "fast_batch"
     assert Q._trellis_batch_key(weight, {k: v for k, v in args.items() if k != "seed"}) is None
     assert Q._trellis_batch_key(weight, {**args, "devices": ["cuda:0", "cuda:1"]}) is None
     assert Q._trellis_batch_key(weight, {**args, "devices": ["cpu"]}) is None

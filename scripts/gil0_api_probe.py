@@ -349,6 +349,35 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
             raise AssertionError("concurrent torch.linalg.cholesky diverged from sequential reference")
         return True
 
+    def exl3_batched_prepare() -> bool:
+        # Serialize the lazy CUDA linalg loader only, then use worker-local streams.
+        stream = _linalg_worker_stream()
+        with torch.cuda.stream(stream):
+            with linalg_lock:
+                if "batched" not in linalg_state:
+                    eye = torch.eye(1, device="cuda")
+                    torch.linalg.cholesky_ex(eye)
+                    torch.linalg.inv_ex(eye)
+                    stream.synchronize()
+                    linalg_state["batched"] = True
+            factors = torch.eye(16, device="cuda", dtype=torch.float64).expand(4, 8, 16, 16).clone()
+            factors[:, :, 1, 0] = 0.5
+            h = torch.matmul(factors, factors.mT)
+            actual, info = torch.linalg.cholesky_ex(h)
+            inverse = torch.linalg.inv(actual)
+            normalized = torch.bmm(actual.reshape(-1, 16, 16), inverse.reshape(-1, 16, 16))
+            if info.tolist() != [[0] * 8] * 4 or not torch.equal(actual, factors):
+                raise AssertionError("concurrent Cholesky failed")
+            if not torch.equal(normalized, torch.eye(16, device="cuda").expand_as(normalized)):
+                raise AssertionError("concurrent block normalization failed")
+            energy = h.square().mean((-1, -2))
+            sample = torch.argsort(energy, dim=1, stable=True)[:, ::3]
+            rows = torch.arange(4, device="cuda")[:, None]
+            if not torch.equal(h[rows, sample].amax((-1, -2)), torch.full_like(sample, 1.25, dtype=h.dtype)):
+                raise AssertionError("concurrent tile selection failed")
+        stream.synchronize()
+        return True
+
     def linalg_inv_concurrent() -> bool:
         with linalg_lock:
             if "inv" not in linalg_state:
@@ -437,6 +466,7 @@ def build_probes() -> Dict[str, Callable[[], Any]]:
         "torch.matmul": lambda: torch.matmul(t(256), t(256)),
         "torch.linalg.cholesky": linalg_cholesky_concurrent,
         "torch.linalg.inv": linalg_inv_concurrent,
+        "exl3.batched_prepare": exl3_batched_prepare,
         "torch.einsum": lambda: torch.einsum("ij,jk->ik", t(128), t(128)),
         "torch.where": lambda: torch.where(t(128) > 0, t(128), t(128)),
         "torch.maximum": lambda: torch.maximum(t(128), t(128)),

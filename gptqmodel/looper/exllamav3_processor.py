@@ -2317,6 +2317,7 @@ class EXL3Processor(LoopProcessor):
             "sigma_reg": _EXL3_SIGMA_REG,
             "seed": 787,
             "codebook": module_qcfg.codebook,
+            **module_qcfg.search_options(),
         }
 
         return quant_args
@@ -2891,6 +2892,7 @@ class EXL3Processor(LoopProcessor):
             )
             quantizer_contract = {
                 "bits": int(quant_args["K"]),
+                **module_qcfg.search_options(),
                 "codebook": module_qcfg.codebook,
                 "apply_out_scales": quant_args["apply_out_scales"],
                 "sigma_reg": float(quant_args["sigma_reg"]),

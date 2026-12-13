@@ -342,3 +342,11 @@ partial reduction, and shared-Hessian adoption. Control it with
 measures each directed link. `P2PConfig` is a no-op for CPU-only runs and for
 CPU<->CPU transfers: CPU devices are skipped, no warning is emitted, and the
 move helpers keep their regular copy path.
+
+### EXL3 batched preparation
+
+`scripts/gil0_api_probe.py --only exl3.batched_prepare` covers concurrent
+`torch.linalg.cholesky_ex`, batched `torch.linalg.inv`, `torch.bmm`, rank
+selection and reductions on worker-local streams after the serialized
+linalg warm-up. Free-threaded multi-GPU status is **UNVERIFIED** pending
+repeated device runs. The scalar default remains available.

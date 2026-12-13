@@ -1189,6 +1189,7 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 # --------------------------------------------------------------------------------------------- quantizer entry
 @torch.no_grad()
 def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose: bool = False, *,
+                  defer_factor: bool = False,
                   swap_to_device: torch.device | None = None, save_reg: str | None = None) -> dict:
     """Phase 1 of quantize_fitq: sign streams, rotation and the finalized Hessian of one matrix.
 
@@ -1226,16 +1227,24 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     if save_reg:
         Q.save_tensor_image(weight, save_reg)
 
-    q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, generator=generator,
-                                                        su_scale=su)
+    state = dict(weight=weight, su=su, sv=sv, bits=bits, name=name, k=k, n=n,
+                 keep=int(quant_args.get("fitq_keep", _default_keep(bits))), count=int(H_data["count"]))
+    if defer_factor:
+        return state
+    Q._prefactor_private([H_data], [su], [quant_args])
+    return _finish_fitq_prepare(state, H_data, quant_args, verbose)
+
+
+def _finish_fitq_prepare(state, H_data, quant_args, verbose):
+    from . import quantize as Q
+
+    device = state["weight"].device
+    q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, su_scale=state["su"])
     if H_data.get("L") is not None and H_data.get("single_use"):
         H_data["L"] = None
-    H = None if q_fallback else H.to(device)
-    L = None if (q_fallback or L is None) else L.to(device)
-
-    keep = int(quant_args.get("fitq_keep", _default_keep(bits)))
-    return dict(weight=weight, su=su, sv=sv, H=H, L=L, q_fallback=q_fallback, bits=bits, name=name, k=k, n=n,
-                keep=keep, count=int(H_data["count"]))
+    state.update(H=None if q_fallback else H.to(device), L=None if q_fallback or L is None else L.to(device),
+                 q_fallback=q_fallback)
+    return state
 
 
 def _fitq_ldlq(state: dict, pb=None):
@@ -1407,12 +1416,19 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
         size = max(1, min(int(max_batch), budget // batch_entry_bytes(k, n)))
         for start in range(0, len(members), size):
             chunk = members[start:start + size]
+            from . import quantize as Q
+
             states = {}
-            for index in chunk:
-                weight, H_data, args = entries[index]
-                entries[index] = None
-                states[index] = _fitq_prepare(weight, H_data, args, verbose)
-                del weight, H_data
+            if any(arguments[i].get("batch_ldl") for i in chunk):
+                states = {i: _fitq_prepare(*entries[i], verbose, defer_factor=True) for i in chunk}
+                Q._prefactor_private([entries[i][1] for i in chunk], [states[i]["su"] for i in chunk],
+                                     [arguments[i] for i in chunk])
+            for i in chunk:
+                if i in states:
+                    _finish_fitq_prepare(states[i], entries[i][1], arguments[i], verbose)
+                else:
+                    states[i] = _fitq_prepare(*entries[i], verbose)
+                entries[i] = None
             # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as quantize_fitq would.
             lockstep = [index for index in chunk if states[index]["L"] is not None]
             results = None

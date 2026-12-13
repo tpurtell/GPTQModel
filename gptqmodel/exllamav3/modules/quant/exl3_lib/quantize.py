@@ -916,13 +916,20 @@ def restore_hessian_symmetry_(H: torch.Tensor, quant_args: dict) -> None:
         raise ValueError(
             "EXL3 Hessian symmetry restoration requires FP32 or FP64 input"
         )
-    symmetric = (H + H.transpose(0, 1)) * 0.5
-    correction_max_abs = float((H - symmetric).abs().max().item())
+    _record_symmetry(quant_args, H.dtype, _symmetrize_(H).item())
+
+
+def _symmetrize_(H):
+    symmetric = (H + H.mT) * 0.5
+    correction = (H - symmetric).abs().amax((-2, -1))
     H.copy_(symmetric)
-    del symmetric
+    return correction
+
+
+def _record_symmetry(quant_args, dtype, correction_max_abs):
     quant_args["hessian_symmetry_restoration"] = (
         "mean-with-transpose-fp64"
-        if H.dtype == torch.float64
+        if dtype == torch.float64
         else "mean-with-transpose-fp32"
     )
     quant_args["hessian_symmetry_correction_max_abs"] = correction_max_abs
@@ -959,17 +966,7 @@ def regularize_and_transform_hessian_(
     ):
         raise ValueError("EXL3 FP64 Hessian congruence received invalid input")
 
-    sigma_reg = quant_args.get("sigma_reg", 0.025)
-    if (
-        isinstance(sigma_reg, bool)
-        or not isinstance(sigma_reg, (int, float))
-        or not math.isfinite(float(sigma_reg))
-        or float(sigma_reg) < 0.0
-    ):
-        raise ValueError(
-            "EXL3 Hessian regularization sigma must be finite and non-negative"
-        )
-
+    sigma_reg = _hessian_sigma(quant_args)
     regularization = float(sigma_reg) * float(diag_mean.item())
     transformed = H.to(dtype=torch.float64)
     su_fp64 = su.to(dtype=torch.float64)
@@ -991,12 +988,128 @@ def regularize_and_transform_hessian_(
     if quant_args["hessian_symmetry_restoration"] != EXL3_HESSIAN_SYMMETRY_CONTRACT:
         raise RuntimeError("EXL3 FP64 Hessian symmetry contract was not recorded")
     H.copy_(transformed)
+    _record_congruence(quant_args, regularization)
 
+
+def _hessian_sigma(quant_args):
+    sigma_reg = quant_args.get("sigma_reg", 0.025)
+    if (
+        isinstance(sigma_reg, bool)
+        or not isinstance(sigma_reg, (int, float))
+        or not math.isfinite(float(sigma_reg))
+        or float(sigma_reg) < 0.0
+    ):
+        raise ValueError(
+            "EXL3 Hessian regularization sigma must be finite and non-negative"
+        )
+
+    return float(sigma_reg)
+
+
+def _record_congruence(quant_args, regularization):
     quant_args["hessian_numerical_contract"] = EXL3_HESSIAN_NUMERICAL_CONTRACT
     quant_args["hessian_transform_compute_dtype"] = "torch.float64"
     quant_args["hessian_storage_dtype"] = "torch.float32"
     quant_args["hessian_regularization_placement"] = "before-fp64-congruence"
     quant_args["hessian_regularization_diagonal_addend"] = regularization
+
+
+def _is_oom(exc):
+    return isinstance(exc, torch.OutOfMemoryError) or any(
+        msg in str(exc) for msg in ("CUDA out of memory", "HIP out of memory")
+    )
+
+
+def block_ldl_batch(H: torch.Tensor, b: int = 16):
+    """Factor a batch without modifying H. None marks a non-positive-definite member.
+
+    Preserve the FP64 factor through block normalization. Never feed a failed
+    Cholesky result to inv. The caller owns the smaller scalar retry on OOM.
+    """
+    batch, n, width = H.shape
+    if not batch or n != width or not n or b <= 0 or n % b or H.dtype not in (torch.float32, torch.float64):
+        raise ValueError("EXL3 block LDL requires square, block-aligned Hessians")
+    if H.is_cuda:
+        _ensure_cuda_linalg_initialized(H.device)
+    factors, info = torch.linalg.cholesky_ex(H.double())
+    status = info.tolist()
+    if any(code < 0 for code in status):
+        raise RuntimeError(f"EXL3 invalid Cholesky argument: {status}")
+    m = n // b
+    # Bound the two contiguous GEMM temporaries together to 64 MiB.
+    chunk = max(1, (64 << 20) // (2 * batch * n * b * factors.element_size()))
+    for i, code in enumerate(status):
+        if code:
+            factors[i].zero_().diagonal().fill_(1)
+    blocks = factors.view(batch, m, b, m, b)
+    diagonal = blocks.diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2)
+    inverse = torch.linalg.inv(diagonal)
+    columns = factors.view(batch, n, m, b).transpose(1, 2)
+    for start in range(0, m, chunk):
+        target = columns[:, start:start + chunk]
+        source = target.contiguous().view(-1, n, b)
+        product = torch.bmm(source, inverse[:, start:start + chunk].reshape(-1, b, b))
+        target.copy_(product.view_as(target))
+        del source, product
+    diagonal.copy_(torch.eye(b, device=H.device, dtype=factors.dtype))
+    return [None if code else factors[i].to(dtype=H.dtype, memory_format=torch.contiguous_format)
+            for i, code in enumerate(status)]
+
+
+def _batch_congruence(captures, scales, arguments):
+    """Work on private copies so any workspace OOM can retry from normalized H."""
+    H = torch.stack([data["H"] for data in captures]).double()
+    su = torch.stack(scales).double()
+    sigmas = [_hessian_sigma(args) for args in arguments]
+    means = (H.diagonal(dim1=-2, dim2=-1) * su.squeeze(-1).square()).mean(-1)
+    addends = means * torch.tensor(sigmas, dtype=H.dtype, device=H.device)
+    H.mul_(su.mT).mul_(su)
+    H.diagonal(dim1=-2, dim2=-1).add_(addends[:, None])
+    batch, n, _ = H.shape
+    had = get_hadamard_dt(had_k, H.device, H.dtype, 1 / math.sqrt(had_k))
+    H = (H.view(-1, had_k) @ had).view(-1, had_k, n)
+    H = (had @ H).view(batch, n, n)
+    corrections = _symmetrize_(H)
+    for args, correction, addend in zip(arguments, corrections.tolist(), addends.tolist()):
+        _record_symmetry(args, H.dtype, correction)
+        _record_congruence(args, addend)
+    return H.float(), means.tolist()
+
+
+def _factor_captures(captures, scales, arguments):
+    matrices, means = _batch_congruence(captures, scales, arguments)
+    factors = block_ldl_batch(matrices)
+    host = _host_copy(matrices)
+    result = []
+    for i, (data, mean, factor) in enumerate(zip(captures, means, factors)):
+        if data["raw_q_fallback"] or mean < 1e-20:
+            factor = None
+        if factor is not None:
+            factor.diagonal().zero_()
+        result.append((host[i], factor))
+    return result
+
+
+def _prefactor_private(captures, scales, arguments):
+    """Populate only private, fresh captures, leaving shared cache semantics intact."""
+    eligible = [i for i, data in enumerate(captures)
+                if arguments[i].get("batch_ldl", False) and data.get("single_use")
+                and not data["finalized"] and data["H"].device == scales[i].device]
+    if not eligible:
+        return
+    if any(captures[i]["H"].dtype != torch.float32 for i in eligible):
+        raise ValueError("EXL3 batch Hessian storage must be FP32")
+    try:
+        pairs = _factor_captures([captures[i] for i in eligible], [scales[i] for i in eligible],
+                                 [arguments[i] for i in eligible])
+    except RuntimeError as exc:
+        if not _is_oom(exc):
+            raise
+        # The existing scalar path handles GPU-to-CPU retry. No capture was mutated.
+        return
+    for i, (H, L) in zip(eligible, pairs):
+        captures[i].update(H=H, L=L, finalized=True, su_scale=None, q_fallback=L is None,
+                           _cached_q_fallback=L is None)
 
 
 def _normalize_su_for_hessian(
@@ -1335,6 +1448,93 @@ def _sample_gss_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
     flat = flat.reshape(count, width, 256)
     flat = flat[..., tensor_core_perm(weight_r.device)]
     return weight_r.reshape(-1)[flat].reshape(count * width, 256)
+
+
+# Centers in regularize()'s normalized weight space, with equally spaced probes.
+_SCALE_PRIORS = {"mcg": (0.95, 0.15), "mul1": (1.0, 0.15)}
+_LDLQ_DRIFT = {2: 1.018, 3: 1.004}
+
+
+def _stratified_tiles(weight, seed):
+    """Sample ordinary tiles by RMS rank, including every extreme tile at unit weight.
+
+    One independent uniform draw per rank interval represents its entire
+    population. Retain the maximum and all tiles above twice global RMS.
+    """
+    k, n = weight.shape
+    layout = weight.view(k // 16, 16, n // 16, 16).transpose(1, 2)
+    energy = layout.square().mean((-1, -2)).flatten()
+    order = torch.argsort(energy, stable=True)
+    ordinary = min(len(order) - 1, int((energy <= 4 * energy.mean()).sum().item()))
+    strata = min(ordinary, max(k, n) // 16)
+    extremes = order[ordinary:]
+    counts = torch.ones_like(extremes)
+    selected = extremes
+    if strata:
+        bounds = torch.arange(strata + 1, device=weight.device) * ordinary // strata
+        sizes = bounds[1:] - bounds[:-1]
+        generator = torch.Generator(device=weight.device).manual_seed(seed)
+        draws = torch.rand(strata, device=weight.device, generator=generator, dtype=torch.float64)
+        ranks = bounds[:-1] + (draws * sizes).long()
+        selected = torch.cat((order[ranks], extremes))
+        counts = torch.cat((sizes, counts))
+    tiles = layout[selected // (n // 16), selected % (n // 16)].reshape(-1, 256)
+    # The same tile layout as tile_core_permute, with no cross-stream index cache.
+    tiles = tiles.view(-1, 2, 4, 2, 2, 8).permute(0, 5, 2, 4, 1, 3).reshape(-1, 256)
+    return tiles, counts
+
+
+def _scale_fit(errors, center, step):
+    """Use the convex stationary point inside the bracket, else the best probe."""
+    left, middle, right = errors
+    if not all(math.isfinite(value) for value in errors):
+        raise RuntimeError("EXL3 fast scale search encountered non-finite tile errors")
+    curvature = left + right - 2 * middle
+    if curvature > 0:
+        offset = (left - right) / (2 * curvature)
+        if abs(offset) <= 1:
+            return center + step * offset
+    if middle <= min(left, right):
+        return center
+    return center - step if left <= right else center + step
+
+
+def g_scale_search_batch(weights, arguments):
+    """One encode for three probes across same-codebook, same-K projections."""
+    args = arguments[0]
+    codebook = codebook_for_quant_args(args)
+    center, step = _SCALE_PRIORS[codebook.name]
+    samples, counts = zip(*[_stratified_tiles(w, a.get("seed", 787)) for w, a in zip(weights, arguments)])
+    tiles = torch.cat(samples)
+    probes = tiles.new_tensor([center - step, center, center + step])[:, None, None]
+    inputs = (tiles * probes).view(-1, 256)
+    workspace = TileWorkspace(torch.empty_like(inputs), torch.empty_like(inputs, dtype=torch.short))
+    quant, _ = codebook.encode_tiles(inputs, args["K"], workspace)
+    errors = (quant.view(3, -1, 256) / probes - tiles).square().mean(-1)
+    errors = errors.double() * torch.cat(counts)
+    chunks = errors.split([len(c) for c in counts], dim=1)
+    mse = torch.stack([e.sum(1) / (w.numel() // 256) for e, w in zip(chunks, weights)])
+    return [(_scale_fit(row, center, step), min(row)) for row in mse.tolist()]
+
+
+def _search_scales(weights, arguments, pb=None):
+    args = arguments[0]
+    mode = args.get("g_scale_mode", "gss")
+    if mode not in ("gss", "fast_batch"):
+        raise ValueError("EXL3 g_scale_mode must be gss or fast_batch")
+    result = None
+    if (mode == "fast_batch" and len(args["devices"]) == 1
+            and codebook_for_quant_args(args).name in _SCALE_PRIORS):
+        try:
+            result = g_scale_search_batch(weights, arguments)
+        except RuntimeError as exc:
+            if not _is_oom(exc):
+                raise
+    if result is None:
+        result = [(scale, mse.item()) for scale, mse in
+                  (g_scale_gss(w, False, a, pb=pb) for w, a in zip(weights, arguments))]
+    return [(scale * (_LDLQ_DRIFT.get(a["K"], 1.0) if a.get("ldlq_drift") else 1.0), mse)
+            for (scale, mse), a in zip(result, arguments)]
 
 
 def g_scale_gss(
@@ -1861,14 +2061,14 @@ def regularize(
     weight /= su
     blockwise_preapply_had_l_(weight, had_k)
 
-    # Determine best scale for matrix by test quantizing a sample of tiles along a wrapped diagonal
+    # Search now unless a joint search has been deferred until all projections are rotated.
     if not skip_g_scale:
-        g_scale, mse_scale = g_scale_gss(weight, False, quant_args, pb = pb)
+        (g_scale, mse_scale), = _search_scales([weight], [quant_args], pb)
+        weight *= g_scale
+        su /= g_scale
     else:
         g_scale = 1.0
         mse_scale = None
-    weight *= g_scale
-    su /= g_scale
 
     # ext.test_distribution(weight_os, dist_r, dist_ref, -3.8, 3.8)
     # js_os = jsd(dist_r, dist_ref)
@@ -1877,14 +2077,14 @@ def regularize(
         print(f"     - su/sv std: {su.std().item():.6f}   {sv.std().item():.6f}")
         print(f"     - global scale: {g_scale:.6f}")
         if mse_scale is not None:
-            print(f"     - sample mse: {mse_scale.item():.6f}")
+            print(f"     - sample mse: {mse_scale:.6f}")
         print(f"     - apply_out_scales: {str(apply_out_scales)}")
 
     return (
         apply_out_scales,
         weight,
         g_scale,
-        None if mse_scale is None else mse_scale.item(),
+        mse_scale,
         su,
         sv,
     )
@@ -2086,7 +2286,8 @@ def _trellis_batch_key(weight: torch.Tensor, quant_args: dict):
     if (device.type != "cuda" or k % 16 or n % 128 or buf_size_k % 16 or n % buf_size_k or k % buf_size_k
             or exl3_uses_cpu_offload(k, n)):
         return None
-    return int(quant_args["K"]), k, n, buf_size_k, str(device)
+    return (int(quant_args["K"]), k, n, buf_size_k, str(device),
+            quant_args["codebook"], quant_args.get("g_scale_mode", "gss"))
 
 
 @torch.no_grad()
@@ -2123,7 +2324,7 @@ def quantize_trellis_many(entries: list, return_weight_q: bool = False, verbose:
         entries[index] = None
         out[index] = _quantize_exl3_body(weight, H_data, args, return_weight_q, verbose=verbose)
         del weight, H_data, args
-    for (_bits, k, n, _buf, device), members in groups.items():
+    for (_bits, k, n, _buf, device, _codebook, mode), members in groups.items():
         budget = max_batch_bytes
         if budget is None:
             budget = torch.cuda.mem_get_info(torch.device(device))[0] // 2
@@ -2131,11 +2332,12 @@ def quantize_trellis_many(entries: list, return_weight_q: bool = False, verbose:
         for start in range(0, len(members), size):
             chunk = members[start:start + size]
             states = {}
+            if mode == "fast_batch" or any(arguments[i].get("batch_ldl") for i in chunk):
+                states = dict(zip(chunk, _prepare_trellis_chunk([entries[i] for i in chunk])))
             for index in chunk:
-                weight, H_data, args = entries[index]
+                if index not in states:
+                    states[index] = _exl3_prepare(*entries[index], None)
                 entries[index] = None
-                states[index] = _exl3_prepare(weight, H_data, args, None)
-                del weight, H_data
             # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as the body would.
             lockstep = [index for index in chunk if not states[index]["q_fallback"]]
             ok = {}
@@ -2209,6 +2411,29 @@ def _exl3_prepare(
     """Phase 1 of the shared body: sign streams, regularization and the finalized
     Hessian and block-LDL factor of one matrix. Returns the prepared state."""
 
+    return _prepare_trellis_chunk([(weight, H_data, quant_args)], pb, verbose, swap_to_device, save_reg)[0]
+
+
+def _prepare_trellis_chunk(entries, pb=None, verbose=False, swap_to_device=None, save_reg=None):
+    rotated = [_rotate_trellis(w, data, args, pb, verbose=verbose, swap_to_device=swap_to_device)
+               for w, data, args in entries]
+    captures = [data for _, data, _ in entries]
+    arguments = [args for _, _, args in entries]
+    searching = [i for i, r in enumerate(rotated) if r.pop("search")]
+    if searching:
+        results = _search_scales([rotated[i]["weight_r"] for i in searching], [arguments[i] for i in searching], pb)
+        for i, (scale, mse) in zip(searching, results):
+            r = rotated[i]
+            r["weight_r"].mul_(scale)
+            r["su"].div_(scale)
+            r.update(g_scale=scale, scale_search_mse=mse)
+    norms = [_normalize_su_for_hessian(r["su"], r.pop("su_signs")) for r in rotated]
+    _prefactor_private(captures, [norm for norm, _ in norms], arguments)
+    return [_finish_trellis_prepare(r, data, args, norm, rms, verbose, save_reg)
+            for r, data, args, (norm, rms) in zip(rotated, captures, arguments, norms)]
+
+
+def _rotate_trellis(weight, H_data, quant_args, pb, *, verbose, swap_to_device):
     codebook = codebook_for_quant_args(quant_args)
 
     assert weight.dtype == torch.float
@@ -2267,6 +2492,7 @@ def _exl3_prepare(
 
     # Phase 2: Regularize weights -> compute channel scales su, sv and search-space W_r
     scale_plan = codebook.scales(weight_r, quant_args["K"])
+    defer_search = scale_plan.global_scale_search and quant_args.get("g_scale_mode") == "fast_batch" and not verbose
     apply_out_scales, weight_r, g_scale, scale_search_mse, su, sv = regularize(
         weight_r,
         su_signs,
@@ -2275,15 +2501,21 @@ def _exl3_prepare(
         verbose,
         H_diag_skew,
         pb,
-        skip_g_scale = not scale_plan.global_scale_search,
+        skip_g_scale = defer_search or not scale_plan.global_scale_search,
         q_fallback = q_fallback,
         fixed_out_scales = scale_plan.out_scales
     )
 
-    # Phase 3: Build D_u-conjugated H_t and block-LDL L using unit-RMS su_norm
-    # so LDLQ optimizes true post-dequant output error (D_u S_u Q_k E Q_n S_v D_v).
-    su_norm, su_rms = _normalize_su_for_hessian(su, su_signs)
-    had_unfinalized_or_hmean = (not H_data["finalized"]) or ("H_mean" in H_data)
+    return dict(codebook=codebook, device=device, tiles_k=tiles_k, weight_r=weight_r, weight_copy=weight_copy,
+                su=su, sv=sv, su_signs=su_signs, apply_out_scales=apply_out_scales, g_scale=g_scale,
+                scale_search_mse=scale_search_mse, search=defer_search,
+                fresh=not H_data["finalized"] or "H_mean" in H_data)
+
+
+def _finish_trellis_prepare(state, H_data, quant_args, su_norm, su_rms, verbose, save_reg):
+    device = state["device"]
+    weight_r = state["weight_r"]
+    had_unfinalized_or_hmean = state.pop("fresh")
     cached_scale_before = H_data.get("su_scale")
     cached_scale_matches = (
         cached_scale_before is not None
@@ -2293,7 +2525,6 @@ def _exl3_prepare(
         H_data,
         quant_args,
         verbose,
-        generator=generator,
         su_scale=su_norm,
     )
     hessian_uses_su_scale = had_unfinalized_or_hmean or cached_scale_matches
@@ -2328,12 +2559,9 @@ def _exl3_prepare(
     if exl3_uses_cpu_offload(*weight_r.shape):
         weight_r = weight_r.cpu()
 
-    return dict(
-        codebook=codebook, device=device, tiles_k=tiles_k, weight_r=weight_r, weight_copy=weight_copy,
-        su=su, sv=sv, H=H, L=L, q_fallback=q_fallback, apply_out_scales=apply_out_scales, g_scale=g_scale,
-        scale_search_mse=scale_search_mse, su_rms=su_rms, hessian_uses_su_scale=hessian_uses_su_scale,
-        count=H_data["count"],
-    )
+    state.update(weight_r=weight_r, H=H, L=L, q_fallback=q_fallback, su_rms=su_rms,
+                 hessian_uses_su_scale=hessian_uses_su_scale, count=H_data["count"])
+    return state
 
 
 def _exl3_encode(state: dict, quant_args: dict, pb: ProgressBar | None) -> None:

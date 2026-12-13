@@ -350,6 +350,9 @@ def validate_remote_inputs(
         or contract.get("hessian_capture") != EXL3_HESSIAN_CAPTURE_CONTRACT
         or contract.get("hessian_numerical") != EXL3_HESSIAN_NUMERICAL_CONTRACT
         or contract.get("hessian_symmetry") != EXL3_HESSIAN_SYMMETRY_CONTRACT
+        or contract.get("g_scale_mode", "gss") not in ("gss", "fast_batch")
+        or not isinstance(contract.get("batch_ldl", False), bool)
+        or not isinstance(contract.get("ldlq_drift", False), bool)
         or contract.get("apply_out_scales") not in (None, True, False)
         or isinstance(contract.get("sigma_reg"), bool)
         or not isinstance(contract.get("sigma_reg"), (int, float))
@@ -510,6 +513,7 @@ def execute_remote_projection(
         "K": contract["bits"],
         "devices": [target],
         "apply_out_scales": contract["apply_out_scales"],
+        **{key: contract[key] for key in ("g_scale_mode", "batch_ldl", "ldlq_drift") if key in contract},
         "sigma_reg": float(contract["sigma_reg"]),
         "seed": contract["seed"],
         "codebook": contract["codebook"],
@@ -523,6 +527,7 @@ def execute_remote_projection(
                 "H": device_hessian,
                 "count": request["sample_count"],
                 "finalized": False,
+                "single_use": True,
             },
             quant_args,
             return_weight_q=False,

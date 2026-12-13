@@ -152,3 +152,57 @@ The reservation includes reusable host Hessian caches, optional verbose
 source copies, and the larger of the factorization and reconstruction phases.
 All floating-point reductions still use their original shape, strides,
 dtype and Torch operation. Only the boolean finiteness predicate is partitioned.
+
+## Expert preparation and global scale selection
+
+The default keeps FP64 signed-Hadamard congruence, FP32 Hessian storage and
+factorization, and golden-section search (GSS). Three independent opt-ins on
+`EXL3Config` and the corresponding quantizer argument dictionaries enter
+projection checkpoint identities. They leave the packed format unchanged.
+
+| Previous mechanism (exl3_lib at a7a3dd467931) | Selected path |
+|---|---|
+| Per-projection congruence and factor in quantize.py lines 2159–2167 and fitq.py lines 1385–1391 | `batch_ldl=True` groups fresh private captures. It factors the FP32 stored Hessian in FP64, then returns FP32 L. This can change codes relative to FP32 factorization. |
+| Wrapped diagonal GSS in quantize.py lines 1366–1443 | `g_scale_mode="fast_batch"` probes three scales per MCG or MUL1 projection in one tile encode. |
+| Scale applied unchanged in quantize.py lines 1893–1899 | `ldlq_drift=True` multiplies the selected scale by 1.018 at K2 and 1.004 at K3, independently of search mode. |
+
+```mermaid
+flowchart TD
+  T["quantize_trellis_many"] --> R["_prepare_trellis_chunk"]
+  R --> S{"fast_batch, MCG or MUL1,<br/>one device and search enabled?"}
+  S -->|yes| B["g_scale_search_batch"]
+  S -->|default or unsupported| G["g_scale_gss"]
+  S -->|search disabled| D["Unit scale"]
+  B -->|OOM| G
+  B -->|nonfinite| F["Raise RuntimeError"]
+  B --> A["Apply scale and optional ldlq_drift"]
+  G --> A
+  A --> P{"_prefactor_private<br/>batch_ldl and fresh single_use?"}
+  D --> P
+  Q["quantize_fitq_many"] --> P
+  P -->|yes| H["_batch_congruence and block_ldl_batch"]
+  P -->|no| L["finalize_capture_H with scalar factor or cache"]
+  H -->|workspace OOM| L
+  H -->|non-PD or no energy| X["Unweighted fallback for that projection"]
+  H -->|success| C["Publish private H and L"]
+  C --> M["Trellis or FITQ LDLQ"]
+  L --> M
+  L -->|no energy| X
+  classDef failure fill:#fee,stroke:#b00,color:#600
+  class F,X failure
+```
+
+Scale search sorts all tiles by RMS and includes every tile above twice the
+projection RMS and the maximum. Each remaining rank interval contributes one
+seeded uniform draw, with its squared error weighted by the interval size.
+The three probes are centered at 0.95 for MCG and 1.0 for MUL1, spaced by
+0.15. A convex fit with a vertex inside the bracket selects that vertex.
+Otherwise the best measured probe wins, favoring the center on ties.
+`scale_search_mse` records the lowest **measured** probe error before
+interpolation and drift. The actual selected scale is recorded separately.
+
+Run `python scripts/benchmark_exl3_batch_prepare.py gate_up.pt down.pt` with
+captured lists of native weights and undamped Hessians. The harness excludes a
+warm-up, alternates order and reports per-projection FP64 error on decoded
+packed tensors, normalized by reference energy with and without the Hessian.
+These measurements cover calibration only.
