@@ -208,7 +208,7 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(bits
     H = base["H"]
     p = dict(weight=weight, G=H.double() - base["reg"] * torch.eye(k, dtype=torch.float64))
     new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
-                                                base["reg"])
+                                                base["reg"], torch.ones(1, n, device=device))
     new, decoded = new.cpu(), decoded.cpu()
     before, after = _fitq_oracle(p, codes, srow), _fitq_oracle(p, codes, new)
     num = (codes.double() * (p["G"] @ weight.double())).sum(0)
@@ -221,8 +221,38 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(bits
     kept = ~changed & (expected != srow)                    # rounding the minimizer did not help these columns
     assert bool((_fitq_oracle(p, codes, expected)[kept] >= before[kept] * (1 - 1e-9)).all())
     assert torch.equal(decoded, F.reconstruct_rotated(trellis, new))
-    again = F.refit_row_scales(weight, trellis, new, H, base["reg"])
+    again = F.refit_row_scales(weight, trellis, new, H, base["reg"], torch.ones(1, n))
     assert again[2] == 0 and again[1] is None and torch.equal(again[0], new)
+
+
+def test_fitq_refit_is_judged_on_the_delivered_outputs():
+    """With padded outputs a per-column gain can raise the delivered error: such a refit is dropped whole."""
+    k, n = 128, 128
+    base = _problem(k, n, seed=21)
+    G = base["H"].double() - base["reg"] * torch.eye(k, dtype=torch.float64)
+    kept = dropped = 0
+    for seed in range(24):
+        g = torch.Generator().manual_seed(seed)
+        trellis = torch.randint(-2 ** 15, 2 ** 15, (8, 8, F.tile_width(4)), generator=g, dtype=torch.int16)
+        codes = F.reconstruct_rotated(trellis, torch.ones(n))
+        srow = F.fp16_round(torch.full((n,), 0.01) * (1 + 0.002 * torch.randn(n, generator=g)))
+        weight = (codes * 0.01 + 0.3 * 0.01 * codes.std() * torch.randn(k, n, generator=g)).float()
+        sv = torch.ones(1, n)
+        sv[:, 1:] = 0                                                       # one delivered output
+        new, decoded, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], sv)
+
+        def delivered(scale):
+            X = ((weight.double() - codes.double() * scale.double()) @ _rotation(n)) * (sv != 0)
+            return float((X * (G @ X)).sum())
+        per_column, _, columns = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], torch.ones(1, n))
+        if accepted:
+            kept += 1
+            assert accepted == columns and torch.equal(new, per_column) and decoded is not None
+            assert delivered(new) < delivered(srow)
+        else:
+            dropped += 1
+            assert torch.equal(new, srow) and decoded is None and delivered(per_column) >= delivered(srow)
+    assert kept and dropped
 
 
 # ------------------------------------------------------------------------------------------ shipped quantizers
@@ -303,6 +333,18 @@ def test_batched_refit_equals_one_matrix_at_a_time(codebook, bits):
         alone, alone_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook,
                                                                 refit_scales=2)
         assert all(torch.equal(packed[key], alone[key]) for key in alone) and metrics == alone_metrics
+
+
+@cuda
+@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 4), ("3inst", 4), ("fitq", 4), ("fitq", 2)])
+def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits):
+    weight, raw = _projection(11, outputs=200)
+    padded = torch.zeros(256, 256, dtype=weight.dtype, device="cuda")
+    padded[:200] = weight
+    plain, refit = (_quantize(padded, raw, codebook, bits, refit_scales=n)[0] for n in (0, 3))
+    before, after = (_relative_error(_decode(x, codebook)[:, :200], weight, raw) for x in (plain, refit))
+    assert after <= before and torch.equal(refit["trellis"], plain["trellis"])
+    assert bool((refit["svh"][200:] == 0).all())
 
 
 @cuda

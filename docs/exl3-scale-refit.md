@@ -47,7 +47,8 @@ LDLQ Hessian with its diagonal regularizer removed.
 
 `suh` and `svh` stay pure signs. Each entry of `fitq_srow` takes the FP16 rounding of its closed-form minimum if that
 strictly lowers its column's error. The columns are independent, so one pass is enough and any positive `refit_scales`
-gives the same result. The fit runs in `_fitq_finish`, after every LDLQ variant, so batched and single-matrix calls
+gives the same result. Padded or dead outputs couple the columns, so for such a matrix the new scales are kept only if
+they also strictly lower the error of the delivered outputs. The fit runs in `_fitq_finish`, after every LDLQ variant, so batched and single-matrix calls
 agree.
 
 ## Metrics and identity
