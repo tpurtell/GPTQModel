@@ -1206,6 +1206,10 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     k, n = weight.shape
     if k % 128 or n % 128:
         raise ValueError("FITQ codebook needs 128-aligned stored dimensions")
+    had_in = Q.research_input_had(quant_args)
+    if k % had_in:
+        raise ValueError(f"research_fitq_rot_in {had_in} does not divide the input width {k}")
+    in_scales = bool(quant_args.get("research_fitq_in_scales", False))
     generator = None
     if "seed" in quant_args:
         generator = torch.Generator(device=device)
@@ -1219,15 +1223,25 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     zero_out = (weight.abs().amax(dim=0, keepdim=True) <= 1e-30)
     weight *= sv                                   # signs, then Hadamard (FITQ 7.1)
     Q.blockwise_preapply_had_r_(weight, Q.had_n)
-    weight *= su
-    Q.blockwise_preapply_had_l_(weight, Q.had_k)
+    if in_scales:
+        # Research only (#791): input-channel RMS scales in su, as the MCG / MUL1 path takes them after the output
+        # Hadamard (quantize.regularize), normalized to unit RMS (row magnitude stays in fitq_srow). The Hessian
+        # congruence below receives the same su, so the error stays the dequantized-weight-space error.
+        scales = Q.block_rms(weight, dim=1, keepdim=True)
+        scales[scales.abs() < 1e-30] = 0.1
+        scales = scales / scales.to(torch.float64).square().mean().sqrt().to(torch.float32)
+        su = (su * scales).float()
+        weight /= su
+    else:
+        weight *= su
+    Q.blockwise_preapply_had_l_(weight, had_in)
     sv = sv.clone()
     sv[zero_out] = 0.0
     quant_args["zeros"] = bool(zero_out.all())
     if save_reg:
         Q.save_tensor_image(weight, save_reg)
 
-    state = dict(weight=weight, su=su, sv=sv, bits=bits, name=name, k=k, n=n,
+    state = dict(weight=weight, su=su, sv=sv, bits=bits, name=name, k=k, n=n, had_in=had_in,
                  keep=int(quant_args.get("fitq_keep", _default_keep(bits))), count=int(H_data["count"]))
     if defer_factor:
         return state
@@ -1269,6 +1283,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
 
     weight, su, sv, H, q_fallback, bits, name, keep, k, n, count = (state[key] for key in (
         "weight", "su", "sv", "H", "q_fallback", "bits", "name", "keep", "k", "n", "count"))
+    had_in = state.get("had_in", Q.had_k)
     state.clear()
 
     E = weight - weight_q
@@ -1324,7 +1339,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
     }
     if return_weight_q:
-        weight_q = Q.preapply_had_l(weight_q, Q.had_k)
+        weight_q = Q.preapply_had_l(weight_q, had_in)
         weight_q *= su
         weight_q = Q.preapply_had_r(weight_q, Q.had_n)
         weight_q *= sv

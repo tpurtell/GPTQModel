@@ -30,6 +30,20 @@ from .host_memory import exl3_host_reservation
 # Constant
 had_k, had_n = 128, 128
 
+
+def research_input_had(quant_args: dict) -> int:
+    """Research only (#791): the input Hadamard block of a FITQ encode.
+
+    ``quant_args["research_fitq_rot_in"]`` absent or None is ``had_k`` (128), the shipped layout; any other value
+    is a power of two of at least ``had_k`` and changes the input rotation of the weight and the Hessian congruence
+    together. No packed tensor records it: such codes only decode with the same block."""
+    value = quant_args.get("research_fitq_rot_in")
+    if value is None:
+        return had_k
+    if isinstance(value, bool) or not isinstance(value, int) or value < had_k or value & (value - 1):
+        raise ValueError("research_fitq_rot_in must be a power of two of at least 128")
+    return value
+
 EXL3_HESSIAN_NUMERICAL_CONTRACT = "signed-block-hadamard-congruence-fp64-v1"
 EXL3_HESSIAN_SYMMETRY_CONTRACT = "mean-with-transpose-fp64"
 EXL3_OUT_SCALE_SKEW_CUTOFF = 0.15
@@ -1040,8 +1054,9 @@ def regularize_and_transform_hessian_(
     # ``diagonal()`` is a view, so this avoids the index tensors and the
     # gather/scatter pair that advanced indexing performs.
     transformed.diagonal().add_(regularization)
-    blockwise_preapply_had_r_(transformed, had_k)
-    blockwise_preapply_had_l_(transformed, had_k)
+    had_in = research_input_had(quant_args)
+    blockwise_preapply_had_r_(transformed, had_in)
+    blockwise_preapply_had_l_(transformed, had_in)
     restore_hessian_symmetry_(transformed, quant_args)
     if quant_args["hessian_symmetry_restoration"] != EXL3_HESSIAN_SYMMETRY_CONTRACT:
         raise RuntimeError("EXL3 FP64 Hessian symmetry contract was not recorded")
@@ -1118,6 +1133,8 @@ def block_ldl_batch(H: torch.Tensor, b: int = 16):
 
 def _batch_congruence(captures, scales, arguments):
     """Work on private copies so any workspace OOM can retry from normalized H."""
+    if any(research_input_had(args) != had_k for args in arguments):
+        raise ValueError("research_fitq_rot_in is not supported by the batched Hessian congruence")
     H = torch.stack([data["H"] for data in captures]).double()
     if not torch.isfinite(H).all():
         raise ValueError("EXL3 cannot transform a non-finite Hessian")
