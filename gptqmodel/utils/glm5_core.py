@@ -92,9 +92,11 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
     if plain_scales:
         args["plain_scales"] = True
     if fitq_input_scales is not None:
+        # The dtype before the float32 cast: a bool or int vector would otherwise pass as floats.
         if (marked.marker_suffix != "fitq" or not isinstance(fitq_input_scales, torch.Tensor)
-                or tuple(fitq_input_scales.shape) != (inputs,)):
-            raise ValueError(f"fitq_input_scales is a FITQ [{inputs}] input-scale vector (fitq_input_scales())")
+                or not fitq_input_scales.dtype.is_floating_point or tuple(fitq_input_scales.shape) != (inputs,)):
+            raise ValueError(f"fitq_input_scales is a floating FITQ [{inputs}] input-scale vector "
+                             "(fitq_input_scales())")
         args["fitq_input_scales"] = fitq_input_scales.to(device=target, dtype=torch.float32)
     return working, raw, args, shape, raw_hessian["count"], identity_rows
 

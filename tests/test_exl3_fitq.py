@@ -893,3 +893,19 @@ def test_suh_magnitudes_scale_input_rows_in_every_reader():
                                rtol=1e-5, atol=1e-7)
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=scaled)
     torch.testing.assert_close(layer.get_weight_tensor(torch.float32), got, rtol=0, atol=1e-6)
+
+
+def test_projection_entry_refuses_input_scales_that_are_not_floating():
+    """glm5_core checks the dtype before its float32 cast: a bool or int vector is refused, not read as floats."""
+    from gptqmodel.utils import glm5_core
+
+    weight = torch.randn(128, 128)
+    raw = {"H": torch.eye(128), "count": 8, "finalized": False}
+
+    def stage(scales):
+        return glm5_core._projection_inputs(weight, raw, bits=4, seed=1, sigma=.025, device="cpu", codebook="fitq",
+                                            apply_out_scales=None, fitq_keep=None, fitq_input_scales=scales)
+    for scales in (torch.ones(128, dtype=torch.bool), torch.ones(128, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="floating FITQ"):
+            stage(scales)
+    assert stage(torch.ones(128, dtype=torch.float64))[2]["fitq_input_scales"].dtype == torch.float32
