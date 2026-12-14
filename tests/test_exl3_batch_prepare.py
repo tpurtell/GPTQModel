@@ -164,13 +164,13 @@ def test_prepare_chunk_matches_per_item_with_private_rng(monkeypatch, device):
 @pytest.mark.parametrize("scales", ["unit", "own"])
 def test_fitq_uses_batched_private_factors(scales):
     """Deferred FITQ factors, prefactored as one private batch, are the factors each matrix takes on its own. With
-    unit input scales an identity Hessian stays diagonal through the rotation (L = 0); with each matrix's own scales
-    (the FITQp default) the rotated Hessian H128 diag(s^2) H128 is not diagonal, and the batched L must still equal
+    signs alone an identity Hessian stays diagonal through the rotation (L = 0); with each matrix's own input scales
+    the rotated Hessian H128 diag(s^2) H128 is not diagonal, and the batched L must still equal
     the direct one."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq
 
     inputs = torch.randn(2, 128, 128, generator=torch.Generator().manual_seed(42))
-    extra = dict(fitq_input_scales=torch.ones(128)) if scales == "unit" else {}
+    extra = {} if scales == "unit" else dict(fitq_input_scales=True)
 
     def arguments():
         return [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True, **extra) for _ in inputs]

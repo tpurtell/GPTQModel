@@ -25,11 +25,11 @@ REG = 0.025
 CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4, 6, 8)]
 # Every FITQ trellis code (plain8 refits inside its LDLQ): the codebook's own FITQp table and the Q2 / SyAv codes.
 FITQ_CODES = [code for code in F.CODES_BY_ID.values() if code is not F.PLAIN8]
-# The FITQ packages the shipped quantizer writes: (codebook, bits, code table). The `fitq` codebook writes FITQp;
+# The FITQ packages with a trellis code that the shipped quantizer writes: (bits, code table). The `fitq` codebook writes FITQp;
 # the Q2 and SyAv tables encode through fitq.quantize_fitq(codes=...).
 FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES, "syav": F.SYAV_CODES}
-FITQ_PACKAGES = ([("fitq", bits, "fitqp") for bits in (2, 2.5, 3, 4, 6)]
-                 + [("fitq", bits, table) for table in ("q2", "syav") for bits in (2, 3)])
+FITQ_PACKAGES = ([(bits, "fitqp") for bits in (2, 2.5, 3, 4, 6)]
+                 + [(bits, table) for table in ("q2", "syav") for bits in (2, 3)])
 
 
 def _fitq_decoder(code):
@@ -320,10 +320,6 @@ def test_plain_scales_is_validated(args, message):
                                      plain_scales=args["plain_scales"])
     assert not R.plain_scales_requested({"refit_scales": 2}) and R.plain_scales_requested(
         {"refit_scales": 2, "plain_scales": True})
-    # The FITQ finish steps validate it too, also when the refit itself is off.
-    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
-    with pytest.raises(ValueError, match=message):
-        F._refit_finished(args, weight, weight, trellis, srow, H, sv, decode=ROW_DECODE)
 
 
 def test_the_trellis_finish_returns_the_plain_scales_and_their_error(monkeypatch):
@@ -369,15 +365,12 @@ def test_the_projection_api_checks_the_plain_scales(monkeypatch):
             "hessian_weighted_relative_error": .2}
     refit = {"scale_refit": {"plain": good}}
     _checked_outputs(monkeypatch, stored | plain, refit, plain_scales=True)
-    fitq = stored | {"fitq_srow": torch.ones(128).half()}
-    _checked_outputs(monkeypatch, fitq | {"plain.fitq_srow": torch.ones(128).half()}, refit, plain_scales=True)
     on = {"plain_scales": True}
     for packed, metrics, args, message in (
             (stored | plain, refit, {}, "not asked for"),
             (stored, refit, on, "none that were"),
             (stored | {"plain.suh": plain["plain.suh"]}, refit, on, "exactly"),                  # half a pair
             (stored | plain | {"plain.trellis": stored["trellis"]}, refit, on, "exactly"),      # no code swaps
-            (fitq | plain, refit, on, "exactly"),                                               # FITQ: the row scales
             (stored | {"plain.fitq_srow": torch.ones(128).half()}, refit, on, "exactly"),
             (stored | plain, {}, on, "no calibrated metrics"),
             (stored | plain, {"scale_refit": None}, on, "no calibrated metrics"),
@@ -411,7 +404,7 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     codes = decode(trellis, torch.ones(n))
     true = torch.exp(torch.randn(n, generator=g)) * 0.01
     weight = (codes * true + 0.1 * codes.std() * true * torch.randn(k, n, generator=g)).float()
-    srow = F.fp16_round(true * (1 + 0.1 * torch.randn(n, generator=g)))
+    srow = F.fp16_round(true * (1 + 0.05 * torch.randn(n, generator=g)))       # within the refit's factor limits
     H = base["H"]
     p = {"weight": weight, "G": H.double() - base["reg"] * torch.eye(k, dtype=torch.float64)}
     new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
@@ -492,95 +485,78 @@ def test_fitq_refit_counts_against_the_serialized_scale():
     assert accepted == int((new != F.fp16_round(srow)).sum())
 
 
-def test_fitq_refit_out_of_memory_keeps_the_plain_scales(monkeypatch):
-    weight, trellis, srow, H, reg, sv = _row_case()
-
-    def fail(*args, **kwargs):
-        raise torch.OutOfMemoryError("test")
-    monkeypatch.setattr(F, "refit_row_scales", fail)
-    args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
-    kept, weight_q, metrics, plain = F._refit_finished(args, weight, weight, trellis, srow, H, sv, decode=ROW_DECODE)
-    assert kept is srow and weight_q is weight and plain == {}
-    assert metrics == {"iterations": 1, "status": "out_of_memory"}      # the finish step adds its own fields
+def _finish_refit(case, rows=F.REFIT_MIN_ROWS, **options):
+    weight, trellis, srow, H, reg, sv = case
+    return F._refit_finished(weight, ROW_DECODE(trellis, srow.half()), trellis, srow, H, sv, reg=reg, rows=rows,
+                             decode=ROW_DECODE, **options)
 
 
-def test_fitq_finish_returns_the_plain_row_scales_and_their_error():
-    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
-    weight_q = ROW_DECODE(trellis, srow.half())
-    args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
-    kept, refit_q, metrics, plain = F._refit_finished(args, weight, weight_q, trellis, srow, H, sv, decode=ROW_DECODE)
-    assert plain == {} and metrics["status"] == "ok" and not torch.equal(kept, srow)
-    both_args = dict(args, plain_scales=True)
-    _, _, both_metrics, plain = F._refit_finished(both_args, weight, weight_q, trellis, srow, H, sv,
-                                                  decode=ROW_DECODE)
-    assert both_metrics == metrics and list(plain) == ["plain.fitq_srow"]
-    assert plain["plain.fitq_srow"].dtype == torch.float16 and torch.equal(plain["plain.fitq_srow"], srow.half())
-    # The error the same finish reports with the option off.
-    assert metrics["plain"] == F.finished_error_fields(weight - weight_q, weight, H, args)
-    assert metrics["plain"]["hessian_weighted_relative_error"] == F.hessian_error(weight - weight_q, weight, H, reg)[3]
-    assert metrics["plain"]["hessian_weighted_relative_error"] > F.hessian_error(weight - refit_q, weight, H, reg)[3]
+def test_the_fitq_refit_moves_no_scale_outside_its_factor_range():
+    """Columns whose best scale is 0.5, 0.9, 1.1 and 2 times the stored one: the outer two stop at the limits, which
+    still lowers their error; the inner two reach the FP16 rounding of their minimum."""
+    g = torch.Generator().manual_seed(5)
+    n = 128
+    base, trellis = _problem(128, n, seed=21), _fitq_tiles(ROW_CODE, 128, n, g)
+    codes = ROW_DECODE(trellis, torch.ones(n))
+    best = torch.tensor([0.5, 0.9, 1.1, 2.0]).repeat(n // 4)
+    srow = torch.full((n,), 2.0 ** -7)
+    weight = (codes * best * srow).float()
+    G = base["H"].double() - base["reg"] * torch.eye(128, dtype=torch.float64)
+    new, _, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], torch.ones(1, n), ROW_DECODE)
+    factor = (new / srow).reshape(-1, 4)
+    assert accepted == n
+    for column, expected in enumerate((0.8, 0.9, 1.1, 1.25)):
+        assert torch.allclose(factor[:, column], torch.tensor(expected), rtol=1e-3, atol=0)
+    p = {"weight": weight, "G": G}
+    assert bool((_fitq_oracle(p, codes, new) < _fitq_oracle(p, codes, srow)).all())
 
 
-def _fitq_state(weight, srow_trellis, H, sv, code=ROW_CODE):
-    k, n = weight.shape
-    return {"weight": weight.clone(), "su": torch.ones(k, 1), "sv": sv, "H": H, "q_fallback": False, "code": code,
-            "scales": "matrix", "keep": 64, "k": k, "n": n, "count": 1024}
+def test_a_matrix_with_few_calibration_rows_keeps_its_row_scales():
+    case = _row_case(dead=0)
+    srow, _, metrics = _finish_refit(case, rows=F.REFIT_MIN_ROWS - 1)
+    assert srow is case[2] and metrics == {"status": "skipped_few_rows"}
+    srow, weight_q, metrics = _finish_refit(case)
+    assert metrics["status"] == "ok" and metrics["accepted_columns"] > 0 and not torch.equal(srow, case[2])
+    assert torch.equal(weight_q, ROW_DECODE(case[1], srow))
 
 
-def test_a_fitq_finish_that_keeps_no_refit_reuses_its_own_error_fields(monkeypatch):
-    """Nothing kept: the fields of the package without the refit are the finish step's, computed once."""
-    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
-    weight_q = ROW_DECODE(trellis, srow.half())
-    monkeypatch.setattr(F, "refit_row_scales", lambda *args: (srow, None, 0))
-    calls, error = [], F.hessian_error
-    monkeypatch.setattr(F, "hessian_error", lambda *args: calls.append(1) or error(*args))
-    args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
-    F._fitq_finish(_fitq_state(weight, trellis, H, sv), weight_q.clone(), trellis, srow, args, False)
-    off_args = {"hessian_regularization_diagonal_addend": reg}
-    F._fitq_finish(_fitq_state(weight, trellis, H, sv), weight_q.clone(), trellis, srow, off_args, False)
-    assert len(calls) == 2                                    # one per finish step, none twice
-    assert args["error_metrics"]["scale_refit"]["status"] == "no_improvement"
-    assert _as_off(args["error_metrics"]) == off_args["error_metrics"]
+def test_the_fitq_finish_reports_why_it_kept_the_scales():
+    case = _row_case(dead=0)
+    assert _finish_refit(case, plain8=True)[2] == {"status": "plain8_refits_in_ldlq"}
+    assert _finish_refit((*case[:3], None, *case[4:]))[2] == {"status": "skipped_fallback"}
 
 
 @pytest.mark.parametrize("table,bits", [(table, bits) for table, codes in FITQ_TABLES.items() for bits in codes])
-def test_every_fitq_code_returns_its_plain_row_scales_and_keeps_its_input_scales(table, bits):
-    """One FITQ finish step for every code (#796/#797): with plain_scales the encode returns `plain.fitq_srow`, the
-    row scales an encode with the option off stores, and nothing else; the refit changes only fitq_srow, so the
-    input scales in suh, the trellis and the marker are what the encode without the refit writes."""
+def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypatch):
+    """One finish step for every code: against the same encode with the refit held off, only fitq_srow changes."""
     g = torch.Generator().manual_seed(int(10 * bits))
-    k, n = 128, 128
-    acts = torch.randn(1024, k, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)]
-    raw = {"H": acts.T @ acts, "count": 1024}
+    k, n, rows = 128, 128, 2 * F.REFIT_MIN_ROWS
+    acts = torch.randn(rows, k, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)]
+    raw = {"H": acts.T @ acts, "count": rows}
     weight = torch.randn(k, n, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)][:, None]
 
-    def encode(**options):
-        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8,
-                **options}
+    def encode():
+        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
         _, _, packed = F.quantize_fitq(weight.clone(), H, args, False, codes=FITQ_TABLES[table])
         return packed, args["error_metrics"]
     code = F.code_for_width(bits, FITQ_TABLES[table])
-    off, off_metrics = encode()
-    both, both_metrics = encode(refit_scales=2, plain_scales=True)
-    plain = R.plain_tensors(both)
-    stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
-    assert list(plain) == ["fitq_srow"] and plain["fitq_srow"].dtype == torch.float16
-    assert stored.keys() == off.keys() and F.validate_fitq_tensors(stored) is code
-    assert all(torch.equal(stored[key], off[key]) for key in off if key != "fitq_srow")
-    assert not bool((stored["suh"].abs() == 1).all())                   # real input scales, left as encoded
-    swapped = stored | plain
-    assert all(torch.equal(swapped[key], off[key]) for key in off)
-    assert _as_off(both_metrics) == off_metrics
+    new, metrics = encode()
+    monkeypatch.setattr(F, "REFIT_MIN_ROWS", rows + 1)
+    old, old_metrics = encode()
+    assert new.keys() == old.keys() == {"suh", "svh", "trellis", "fitq", "fitq_srow"}
+    assert all(torch.equal(new[key], old[key]) for key in old if key != "fitq_srow")
+    assert bool((new["suh"].abs() == 1).all()) and metrics["fitq_input_scales"] is False
     if code is F.PLAIN8:
-        assert both_metrics["scale_refit"]["status"] == "skipped_plain8_refits_in_ldlq"
+        assert metrics["scale_refit"] == {"status": "plain8_refits_in_ldlq"} and torch.equal(new["fitq_srow"], old["fitq_srow"])
     else:
-        assert both_metrics["scale_refit"]["status"] in ("ok", "no_improvement")
+        assert metrics["scale_refit"]["status"] == "ok" and not torch.equal(new["fitq_srow"], old["fitq_srow"])
+        assert metrics["hessian_weighted_relative_error"] < old_metrics["hessian_weighted_relative_error"]
 
 
 @pytest.mark.parametrize("bits", [2, 4])
-def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(bits):
-    """Review #2869: FITQp suh holds input scales with a wide spread. The refit (fitq_srow only) is scored here by an
+def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(bits, monkeypatch):
+    """Review #2869: suh can hold input scales with a wide spread. The refit (fitq_srow only) is scored here by an
     independent FP64 oracle in the original basis: the dense reconstruction diag(suh) H Wr H diag(svh) against the
     raw covariance, sharing no code with the refit. The reported error is the oracle's, and the refit lowers it."""
     g = torch.Generator().manual_seed(31 + bits)
@@ -591,9 +567,9 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
         torch.eye(k, dtype=torch.float64) + 0.3 * torch.randn(k, k, generator=g, dtype=torch.float64) / math.sqrt(k))
     raw = {"H": (acts.T @ acts).float(), "count": 2048}
 
-    def encode(**options):
+    def encode():
         args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 16,
-                **options}
+                "fitq_input_scales": True}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
         _, _, packed = F.quantize_fitq(weight.clone(), H, args, False)
         return packed, args["error_metrics"]
@@ -603,16 +579,15 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
         C, W = raw["H"].double(), weight.double()
         delta = W - dense
         return float(torch.trace(delta.T @ C @ delta) / torch.trace(W.T @ C @ W))
-    both, metrics = encode(refit_scales=2, plain_scales=True)
-    stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
-    plain = stored | R.plain_tensors(both)
-    spread = stored["suh"].float().abs()
+    new, metrics = encode()
+    monkeypatch.setattr(F, "REFIT_MIN_ROWS", 4096)
+    old, old_metrics = encode()
+    spread = new["suh"].float().abs()
     assert float(spread.max() / spread.min()) > 50                              # strongly non-unit suh
-    assert metrics["scale_refit"]["status"] == "ok"
-    refit_error, plain_error = oracle(stored), oracle(plain)
-    assert refit_error < plain_error
-    assert metrics["hessian_weighted_relative_error"] == pytest.approx(refit_error, rel=1e-3)
-    assert metrics["scale_refit"]["plain"]["hessian_weighted_relative_error"] == pytest.approx(plain_error, rel=1e-3)
+    assert metrics["scale_refit"]["status"] == "ok" and old_metrics["scale_refit"]["status"] == "skipped_few_rows"
+    assert oracle(new) < oracle(old)
+    assert metrics["hessian_weighted_relative_error"] == pytest.approx(oracle(new), rel=1e-3)
+    assert old_metrics["hessian_weighted_relative_error"] == pytest.approx(oracle(old), rel=1e-3)
 
 
 @pytest.mark.parametrize("after,su_scale", [(-1e-3, 1.0), (1.7e308, 2.0 ** 8)])
@@ -632,23 +607,23 @@ def test_the_trellis_finish_keeps_the_plain_scales_when_a_refit_reports_an_inval
 
 @pytest.mark.parametrize("negative,accepted", [(True, 0), (False, 128)])
 def test_fitq_refit_never_takes_a_step_below_zero(negative, accepted):
-    """Every column: code c = e1, scale 1, weight 2 e1 + e2, so the step to scale 2 lowers the column error by 1.
-    With G = diag(1, -0.5, 1, ...) the error would go from 0.5 to -0.5, which is round-off of an indefinite G, not a
-    fit; with G = diag(1, 0.5, 1, ...) it goes from 1.5 to 0.5 and is taken."""
+    """Every column: code c = e1, scale 1, weight 1.2 e1 + e2, so the step to scale 1.2 lowers the column error by
+    0.04. With G = diag(1, -0.02, 1, ...) the error would go from 0.02 to -0.02, which is round-off of an indefinite
+    G, not a fit; with G = diag(1, 0.02, 1, ...) it goes from 0.06 to 0.02 and is taken."""
     k = n = 128
     codes = torch.zeros(k, n)
     codes[0] = 1.0
-    weight = codes * 2.0
+    weight = codes * 1.2
     weight[1] = 1.0
     G = torch.ones(k)
-    G[1] = -0.5 if negative else 0.5
+    G[1] = -0.02 if negative else 0.02
     reg = 0.25
     H = torch.diag(G + reg)
     new, decoded, kept = F.refit_row_scales(weight, None, torch.ones(n), H, reg, torch.ones(1, n),
                                             decode=lambda trellis, srow: codes * srow.float())
     assert kept == accepted and (decoded is None) == (not accepted)
     if accepted:
-        assert bool((new == 2.0).all())
+        assert torch.equal(new, torch.full((n,), 1.2).half().float())
 
 
 # ------------------------------------------------------------------------------------------ shipped quantizers
@@ -695,36 +670,42 @@ def _relative_error(restored, weight, raw):
 
 
 @cuda
-@pytest.mark.parametrize("codebook,bits,table", [(book, bits, "fitqp") for book, bits in CASES] + FITQ_PACKAGES
-                         + [("fitq", 8, "fitqp")])
-def test_zero_is_byte_identical_and_refit_lowers_the_packed_error(codebook, bits, table):
+@pytest.mark.parametrize("codebook,bits", CASES)
+def test_zero_is_byte_identical_and_refit_lowers_the_packed_error(codebook, bits):
     weight, raw = _projection(int(10 * bits))
-    default, metrics = _quantize(weight, raw, codebook, bits, table)
-    zero, zero_metrics = _quantize(weight, raw, codebook, bits, table, refit_scales=0)
+    default, metrics = _quantize(weight, raw, codebook, bits)
+    zero, zero_metrics = _quantize(weight, raw, codebook, bits, refit_scales=0)
     assert metrics == zero_metrics and "scale_refit" not in metrics
     assert default.keys() == zero.keys() and all(torch.equal(default[key], zero[key]) for key in default)
 
-    packed, refit = _quantize(weight, raw, codebook, bits, table, refit_scales=3)
+    packed, refit = _quantize(weight, raw, codebook, bits, refit_scales=3)
+    _refit_lowers_the_error(weight, raw, codebook, (default, packed), refit, {"suh", "svh"})
+
+
+def _refit_lowers_the_error(weight, raw, codebook, pair, metrics, scales):
+    default, packed = pair
     assert packed.keys() == default.keys()
     assert all(packed[key].dtype == default[key].dtype and packed[key].shape == default[key].shape for key in packed)
-    scales = {"fitq_srow"} if "fitq_srow" in packed else {"suh", "svh"}
     assert all(torch.equal(packed[key], default[key]) for key in packed if key not in scales)
-    if codebook == "fitq" and bits == 8:
-        assert refit["scale_refit"]["status"] == "skipped_plain8_refits_in_ldlq"
-        assert torch.equal(packed["fitq_srow"], default["fitq_srow"])
-        return
-    assert refit["scale_refit"]["status"] == "ok"
-    before, after = (_relative_error(_decode(x, codebook), weight, raw) for x in (default, packed))
+    assert metrics["scale_refit"]["status"] == "ok"
+    before, after = (_relative_error(_decode(x, codebook), weight, raw) for x in pair)
     assert after < before
-    assert refit["hessian_weighted_relative_error"] == pytest.approx(after, rel=1e-3)
+    assert metrics["hessian_weighted_relative_error"] == pytest.approx(after, rel=1e-3)
     # The gain survives the FP16 arithmetic of the shipped reference decode.
-    replay = [_relative_error(Q.reconstruct_exl3_tensors(x, device="cuda:0"), weight, raw) for x in (default, packed)]
+    replay = [_relative_error(Q.reconstruct_exl3_tensors(x, device="cuda:0"), weight, raw) for x in pair]
     assert replay[1] < replay[0]
-    if "fitq_srow" in packed:
-        # The refit changes only fitq_srow: the input scales in suh stay what the encode stored.
-        assert F.validate_fitq_tensors(packed) is F.code_for_width(bits, FITQ_TABLES[table])
-        assert torch.equal(packed["suh"], default["suh"]) and not bool((packed["suh"].abs() == 1).all())
-        assert bool((packed["svh"].abs() == 1).all())
+
+
+@cuda
+@pytest.mark.parametrize("bits,table", FITQ_PACKAGES)
+def test_every_fitq_package_is_refitted_by_default(bits, table, monkeypatch):
+    weight, raw = _projection(int(10 * bits))
+    packed, metrics = _quantize(weight, raw, "fitq", bits, table)
+    monkeypatch.setattr(F, "REFIT_MIN_ROWS", raw["count"] + 1)
+    without, _ = _quantize(weight, raw, "fitq", bits, table)
+    _refit_lowers_the_error(weight, raw, "fitq", (without, packed), metrics, {"fitq_srow"})
+    assert F.validate_fitq_tensors(packed) is F.code_for_width(bits, FITQ_TABLES[table])
+    assert bool((packed["suh"].abs() == 1).all()) and bool((packed["svh"].abs() == 1).all())
 
 
 @cuda
@@ -732,21 +713,24 @@ def test_zero_is_byte_identical_and_refit_lowers_the_packed_error(codebook, bits
                                            ("fitq", 2), ("mul1", 2)])
 def test_batched_refit_equals_one_matrix_at_a_time(codebook, bits):
     items = [_projection(seed) for seed in range(3)]
-    batched = glm5_core.quantize_projections(items, bits=bits, codebook=codebook, refit_scales=2)
+    options = {} if codebook == "fitq" else {"refit_scales": 2}
+    batched = glm5_core.quantize_projections(items, bits=bits, codebook=codebook, **options)
     for (weight, raw), (packed, metrics, _) in zip(items, batched):
-        alone, alone_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook,
-                                                                refit_scales=2)
+        alone, alone_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook, **options)
+        assert metrics["scale_refit"]["status"] == "ok"
         assert all(torch.equal(packed[key], alone[key]) for key in alone) and metrics == alone_metrics
 
 
 @cuda
 @pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 4), ("3inst", 4), ("fitq", 4), ("fitq", 2),
                                            ("fitq", 3), ("mul1", 2)])
-def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits):
+def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits, monkeypatch):
     weight, raw = _projection(11, outputs=200)
     padded = torch.zeros(256, 256, dtype=weight.dtype, device="cuda")
     padded[:200] = weight
-    plain, refit = (_quantize(padded, raw, codebook, bits, refit_scales=n)[0] for n in (0, 3))
+    refit, _ = _quantize(padded, raw, codebook, bits, **({} if codebook == "fitq" else {"refit_scales": 3}))
+    monkeypatch.setattr(F, "REFIT_MIN_ROWS", raw["count"] + 1)
+    plain, _ = _quantize(padded, raw, codebook, bits)
     before, after = (_relative_error(_decode(x, codebook)[:, :200], weight, raw) for x in (plain, refit))
     assert after <= before and torch.equal(refit["trellis"], plain["trellis"])
     assert bool((refit["svh"][200:] == 0).all())
@@ -770,8 +754,7 @@ def test_one_encode_yields_both_packages_for_the_markerless_3inst(bits):
 
 
 @cuda
-@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 2), ("mul1", 4)]
-                         + [("fitq", bits) for bits in (2, 2.5, 3, 4, 6, 8)])
+@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 2), ("mul1", 4)])
 def test_one_encode_yields_both_packages(codebook, bits):
     """plain_scales: the packed result is the refit package, and with the plain scales swapped in it is,
     byte for byte and with the same error, what an encode with the option off returns."""
@@ -784,12 +767,11 @@ def test_one_encode_yields_both_packages(codebook, bits):
     stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
     assert both_metrics == refit_metrics and evidence == off_evidence
     assert stored.keys() == refit.keys() and all(torch.equal(stored[key], refit[key]) for key in refit)
-    assert set(plain) == ({"fitq_srow"} if "fitq_srow" in off else {"suh", "svh"})
+    assert set(plain) == {"suh", "svh"}
     swapped = stored | plain
     assert swapped.keys() == off.keys() and all(torch.equal(swapped[key], off[key]) for key in off)
     assert _as_off(refit_metrics) == off_metrics
-    if not (codebook == "fitq" and bits == 8):
-        assert any(not torch.equal(stored[key], off[key]) for key in plain)
+    assert any(not torch.equal(stored[key], off[key]) for key in plain)
     batched = glm5_core.quantize_projections([(weight, raw)] * 2, bits=bits, codebook=codebook, refit_scales=3,
                                              plain_scales=True)
     for packed, metrics, _ in batched:

@@ -5954,8 +5954,8 @@ class EXL3Config(PreProcessorConfig):
     refit_scales: int = field(
         default=0,
         metadata={
-            "help": "Post-LDLQ refit rounds of the serialized scales: suh/svh for the trellis codebooks, "
-            "fitq_srow for FITQ (any positive value). 0 disables it; the packed format is unchanged."
+            "help": "Post-LDLQ refit rounds of the serialized suh/svh of the trellis codebooks. 0 disables it; the "
+            "packed format is unchanged. FITQ always refits its row scales and takes no rounds."
         },
     )
 
@@ -6093,6 +6093,8 @@ class EXL3Config(PreProcessorConfig):
 
         if isinstance(self.refit_scales, bool) or not isinstance(self.refit_scales, int) or self.refit_scales < 0:
             raise ValueError("EXL3Config: `refit_scales` must be a non-negative integer.")
+        if self.refit_scales and self.codebook == "fitq":
+            raise ValueError("EXL3Config: `refit_scales` is for the other codebooks: FITQ always refits its row scales.")
 
         if self.tensor_storage is not None and not isinstance(self.tensor_storage, dict):
             raise ValueError("EXL3Config: `tensor_storage` must be a dictionary when provided.")

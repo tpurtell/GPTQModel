@@ -222,21 +222,19 @@ def test_placement_or_image_options_take_the_single_entry_path(monkeypatch):
         assert all(torch.equal(packed[k], b[k]) for k in packed)
 
 
-def test_shared_input_scales_batch_and_store_one_suh():
-    """Routed experts: one input-scale vector per layer over every expert's gate and up projection. Each expert then
-    stores the same suh (the shared FC1 rotation needs it bit for bit), batched or one at a time."""
-    raws = [_raw(256, 400 + e) for e in range(3)]
-    items = [(_weight(384, 256, 500 + 2 * e + j), raws[e]) for e in range(3) for j in range(2)]
-    vector = glm5_core.fitq_input_scales([w for w, _ in items])
-    assert vector.shape == (256,) and vector.dtype == torch.float32
+def test_routed_experts_store_the_same_signs_and_input_scales_batch_like_one_at_a_time():
+    """Routed experts store signs alone, the same ones for every expert of a shape, so one rotation serves them all.
+    With input scales each projection stores its own, batched or not."""
+    items = [(_weight(384, 256, 500 + e), _raw(256, 400 + e)) for e in range(3)]
     for bits in (2, 4):
-        alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
-                                               fitq_input_scales=vector) for w, r in items]
-        batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
-                                                 fitq_input_scales=vector)
-        for a, b in zip(alone, batched):
-            _same(a, b)
-        suh = [packed["suh"] for packed, _, _ in alone]
-        assert all(torch.equal(s.view(torch.int16), suh[0].view(torch.int16)) for s in suh)
-        assert not bool((suh[0].abs() == 1).all())
-        assert all(metrics["fitq_input_scales"] == "given" for _, metrics, _ in alone)
+        for scales in (False, True):
+            alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
+                                                   fitq_input_scales=scales) for w, r in items]
+            batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
+                                                     fitq_input_scales=scales)
+            for a, b in zip(alone, batched):
+                _same(a, b)
+            suh = [packed["suh"] for packed, _, _ in alone]
+            assert all(torch.equal(s, suh[0]) for s in suh) is not scales
+            assert all(bool((s.abs() == 1).all()) is not scales for s in suh)
+

@@ -11,8 +11,9 @@
 # fitq/format/specs/{t2,t2p5,t3}/spec.py. The CUDA encoders are the vendored
 # gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6), fitq_split_beam.cu (Q codes) and fitq_syav.cu (SyAv).
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, t6 and plain8, each with
-# input-channel scales in `suh` (`input_scales`). The SyAv and Q2 tables encode through the `codes` argument.
+# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, t6 and plain8. `suh` holds
+# signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
+# scores an encode on held-out rows. The SyAv and Q2 tables encode through the `codes` argument.
 #
 # Layout contract: docs/exl3-fitq-layout.md.
 
@@ -25,7 +26,6 @@ import torch
 
 from . import fitq_q
 from .fitq_q import FITQ_K0, FITQ_K1, QCode
-from .refit import PLAIN_PREFIX, plain_scales_requested, scale_refit_iterations
 
 M32 = 0xFFFFFFFF
 _FV_CPU = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
@@ -1204,6 +1204,9 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 
 
 _REFIT_CHUNK_ELEMENTS = 1 << 24      # elements per column chunk of the refit's FP64 work matrices
+_HELD_OUT_CHUNK_ELEMENTS = 1 << 27   # elements per chunk of the held-out output matrices
+REFIT_FACTOR = (0.8, 1.25)           # the refit moves no row scale by a factor outside this range
+REFIT_MIN_ROWS = 2048                # a matrix calibrated on fewer rows keeps the scales of its encode
 
 
 @torch.no_grad()
@@ -1219,6 +1222,9 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     the FP16 rounding of its minimizer only when that rounded scale is finite, positive and strictly lowers the
     column's error to a value not below zero (G can be slightly indefinite after its FP32 storage), evaluated in
     FP64 as a difference from the current scale. suh (input signs times input scales) and svh are left untouched.
+
+    The factor minimizer / s is limited to REFIT_FACTOR before the rounding; the error is a convex quadratic in the
+    scale, so a limited step still lowers it.
 
     The columns are independent only while every output is delivered. A padded or dead output (a zero in sv) drops
     its error after the output rotation, which couples the columns, so there the new scales are kept only when
@@ -1247,7 +1253,7 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
         a[c] = (Wc * (G @ Wc)).sum(dim=0)
     s = half.to(f64)
     live = (a > 0) & torch.isfinite(a) & torch.isfinite(g)
-    target = s * (1.0 + g / torch.where(live, a, torch.ones_like(a)))
+    target = s * (1.0 + g / torch.where(live, a, torch.ones_like(a))).clamp(*REFIT_FACTOR)
     s_cand = target.to(torch.float16).to(f64)
     ok = live & torch.isfinite(s_cand) & (s_cand > 0)
     delta = s_cand / s - 1.0
@@ -1289,96 +1295,41 @@ def hessian_error(E, weight, H, reg: float):
     return "undamped_cancellation", num, den, None
 
 
-def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *, decode, plain8=False):
-    """The optional refit (``refit_scales``) of one encoded matrix, shared by the finish phases of every FITQ code.
-
-    Returns (srow, weight_q, metrics, plain): the inputs when nothing was kept, metrics None when the option is off.
-    When a refit was kept, ``metrics["plain"]`` holds the error fields an encode with the option off reports
-    differently; otherwise they equal the finish step's own and it fills them in (``plain_error_fields``). ``plain`` is
-    the tensors of that package (``plain.fitq_srow``) when ``plain_scales`` is set, else empty."""
-    keep_plain = plain_scales_requested(quant_args)          # validated whether or not the refit runs
-    iterations = scale_refit_iterations(quant_args)
-    if not iterations:
-        return srow, weight_q, None, {}
-    plain = ({PLAIN_PREFIX + "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True)}
-             if keep_plain else {})
-    plain_q = weight_q
-    metrics = {"iterations": iterations}
+def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, rows: int, decode, plain8=False):
+    """The row-scale refit of one encoded matrix, the last step of every FITQ code: (srow, weight_q, metrics).
+    ``rows`` is the matrix's calibration row count."""
+    if plain8:
+        return srow, weight_q, {"status": "plain8_refits_in_ldlq"}
     if H is None:
-        metrics["status"] = "skipped_fallback"
-    elif plain8:
-        metrics["status"] = "skipped_plain8_refits_in_ldlq"
-    else:
-        reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
-        try:
-            srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode)
-            metrics.update(status="ok" if accepted else "no_improvement", accepted_columns=accepted)
-            weight_q = weight_q if refit_q is None else refit_q
-        except torch.OutOfMemoryError:
-            metrics["status"] = "out_of_memory"
-    if weight_q is not plain_q:
-        metrics["plain"] = finished_error_fields(weight - plain_q, weight, H, quant_args)
-    return srow, weight_q, metrics, plain
-
-
-def finished_error_fields(E, weight, H, quant_args: dict) -> dict:
-    """The error fields of a FITQ finish step that depend on the stored row scales."""
-    from . import quantize as Q
-
-    reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
-    reconstruction = Q.reconstruction_error_metrics(E, weight)
-    status, num, _, ratio = hessian_error(E, weight, H, reg)
-    return plain_error_fields(reconstruction, status, num, ratio, H is None)
-
-
-def plain_error_fields(reconstruction: dict, status: str, num, ratio, fallback: bool) -> dict:
-    """``finished_error_fields`` from values a finish step already computed."""
-    return {"hessian_weighted_error_numerator": num, "hessian_weighted_relative_error": ratio,
-            "reported_metric_value": reconstruction["mse"] if fallback else ratio,
-            "hessian_metric_status": status, "reconstruction": reconstruction}
+        return srow, weight_q, {"status": "skipped_fallback"}
+    if rows < REFIT_MIN_ROWS:
+        return srow, weight_q, {"status": "skipped_few_rows"}
+    srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode)
+    return srow, weight_q if refit_q is None else refit_q, {"status": "ok" if accepted else "no_improvement",
+                                                           "accepted_columns": accepted}
 
 
 # --------------------------------------------------------------------------------------------- quantizer entry
-def input_channel_energy(weight: torch.Tensor) -> torch.Tensor:
-    """The sum of squares of each input channel of one [in, out] matrix, fp64 [in] on its device. Several matrices'
-    energies add up (in a fixed order) to the energy `input_scales_from_energy` takes."""
+def input_scales(weight: torch.Tensor) -> torch.Tensor:
+    """The input-channel scales of one [in, out] matrix before normalization: each channel's RMS, fp32 [in]."""
     if weight.ndim != 2:
-        raise ValueError("FITQ input energy takes an [in, out] matrix")
+        raise ValueError("FITQ input scales take an [in, out] matrix")
     energy = torch.zeros(weight.shape[0], dtype=torch.float64, device=weight.device)
     for chunk in weight.split(4096, dim=1):
         energy += chunk.to(torch.float64).square().sum(dim=1)
-    return energy
-
-
-def input_scales_from_energy(energy: torch.Tensor, columns: int) -> torch.Tensor:
-    """FITQp input-channel scales before normalization, fp32 [in]: the RMS of each input channel over `columns`
-    output columns whose energies were summed into `energy` (finite and non-negative)."""
-    if (not isinstance(energy, torch.Tensor) or energy.ndim != 1 or energy.dtype == torch.bool
-            or not energy.dtype.is_floating_point or isinstance(columns, bool) or not isinstance(columns, int)
-            or columns <= 0):
-        raise ValueError("FITQ input scales take a floating [in] energy and a positive column count")
-    energy = energy.to(torch.float64)
-    if not bool((torch.isfinite(energy) & (energy >= 0)).all()):
-        raise ValueError("FITQ input-channel energy must be finite and non-negative")
-    scales = (energy / columns).sqrt().to(torch.float32)
+    scales = (energy / weight.shape[1]).sqrt().to(torch.float32)
     if not bool(torch.isfinite(scales).all()):
-        raise ValueError("FITQ input scales overflow fp32")
+        raise ValueError("FITQ input scales must be finite")
     return scales
 
 
-def input_scales(weights) -> torch.Tensor:
-    """FITQp input-channel scales before normalization: the RMS of each input channel over one or several
-    [in, out_i] matrices, fp32 [in]. A layer's routed experts pass every expert's gate and up matrix so that all
-    experts share one FC1 `suh` (shared FC1 rotation, CuteAFD #750); any other matrix, each routed down matrix
-    included, gets its own (`_fitq_prepare` computes it when no vector is given). A caller that cannot hold every
-    matrix at once sums `input_channel_energy` itself."""
-    weights = list(weights)
-    if not weights or any(w.ndim != 2 or w.shape[0] != weights[0].shape[0] for w in weights):
-        raise ValueError("FITQ input scales take [in, out] matrices with one input width")
-    energy = input_channel_energy(weights[0])
-    for w in weights[1:]:
-        energy = energy + input_channel_energy(w).to(energy.device)
-    return input_scales_from_energy(energy, sum(int(w.shape[1]) for w in weights))
+def input_scales_requested(quant_args: dict) -> bool:
+    """``quant_args["fitq_input_scales"]``: store the matrix's own input-channel scales in ``suh``. False (the
+    default) stores the signs alone."""
+    value = quant_args.get("fitq_input_scales", False)
+    if not isinstance(value, bool):
+        raise ValueError("fitq_input_scales must be a bool")
+    return value
 
 
 def _normalized_input_scales(scales: torch.Tensor) -> torch.Tensor:
@@ -1402,9 +1353,9 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
                   swap_to_device: torch.device | None = None, save_reg: str | None = None) -> dict:
     """Phase 1 of quantize_fitq: sign streams, input scales, rotation and the finalized Hessian of one matrix.
 
-    `suh` is the input sign stream times the input-channel scales (`input_scales`): the matrix's own, or the
-    vector `quant_args["fitq_input_scales"]` ([in], e.g. one per layer over all routed experts). The scales are
-    rounded to fp16 before the encode, so the codes and the Hessian congruence see exactly the stored `suh`.
+    `suh` is the input sign stream; with `quant_args["fitq_input_scales"]` it is multiplied by the matrix's own
+    input-channel scales (`input_scales`), rounded to fp16 before the encode, so the codes and the Hessian
+    congruence see exactly the stored `suh`.
     ``swap_to_device`` and ``save_reg`` mean what they mean for the shared EXL3 body: the device the
     matrix is quantized on when it differs from ``quant_args["devices"][0]``, and a path for an image of
     the rotated (regularized) weight."""
@@ -1419,16 +1370,9 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
     # A Hessian finalized before this call and holding no H_mean is fixed to the suh it was finalized with; only an
     # unfinalized one, or one that keeps H_mean, can take this matrix's own suh (see `_finish_fitq_prepare`).
     fresh = not H_data["finalized"] or "H_mean" in H_data
-    given = quant_args.get("fitq_input_scales")
-    if given is None:
-        scales = input_scales([weight])
-    else:
-        # Checked after the fp32 narrowing: a finite fp64 1e40 is +inf in fp32.
-        scales = (given.to(device=device, dtype=torch.float32)
-                  if isinstance(given, torch.Tensor) and given.dtype.is_floating_point else None)
-        if (scales is None or tuple(scales.shape) != (k,) or not bool(torch.isfinite(scales).all())
-                or bool((scales < 0).any())):
-            raise ValueError(f"fitq_input_scales must be a finite, non-negative floating [{k}] tensor (fp32)")
+    if quant_args.get("refit_scales") or quant_args.get("plain_scales"):
+        raise ValueError("refit_scales and plain_scales are for the other codebooks: FITQ always refits its row scales")
+    scales = _normalized_input_scales(input_scales(weight)) if input_scales_requested(quant_args) else None
     generator = None
     if "seed" in quant_args:
         generator = torch.Generator(device=device)
@@ -1436,7 +1380,7 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
 
     # Same sign streams, in the same order, as the MCG / MUL1 path.
     q_fallback, su, _diag_skew, _diag_reg = Q.prepare_capture_H(H_data, quant_args, verbose, generator=generator)
-    su = (su.to(device) * _normalized_input_scales(scales).reshape(su.shape)).contiguous()
+    su = (su.to(device) if scales is None else su.to(device) * scales.reshape(su.shape)).contiguous()
     sv = (torch.randn(n, device=device, generator=generator).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
 
     zero_out = (weight.abs().amax(dim=0, keepdim=True) <= 1e-30)
@@ -1451,7 +1395,7 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
         Q.save_tensor_image(weight, save_reg)
 
     state = dict(weight=weight, su=su, sv=sv, code=code, k=k, n=n, fresh=fresh,
-                 scales="given" if given is not None else "matrix",
+                 input_scales=scales is not None,
                  keep=int(quant_args.get("fitq_keep", code.default_keep)), count=int(H_data["count"]))
     if defer_factor:
         return state
@@ -1463,7 +1407,7 @@ def _finish_fitq_prepare(state, H_data, quant_args, verbose):
     from . import quantize as Q
 
     device = state["weight"].device
-    # FITQp's suh carries this matrix's input scales, so its Hessian must be conjugated with exactly that suh: built
+    # suh can carry this matrix's input scales, so its Hessian must be conjugated with exactly that suh: built
     # here (fresh), or finalized for it (the batched private factors). A finalized H_t without H_mean conjugated
     # with another matrix's suh would encode and score this matrix against the wrong Hessian: refused, as the
     # trellis path refuses to refit against one.
@@ -1504,24 +1448,22 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     """Phase 3 of quantize_fitq: error metrics and the packed tensors of one matrix."""
     from . import quantize as Q
 
-    weight, su, sv, H, q_fallback, code, scales, keep, k, n, count = (state[key] for key in (
-        "weight", "su", "sv", "H", "q_fallback", "code", "scales", "keep", "k", "n", "count"))
+    weight, su, sv, H, q_fallback, code, scaled, keep, k, n, count = (state[key] for key in (
+        "weight", "su", "sv", "H", "q_fallback", "code", "input_scales", "keep", "k", "n", "count"))
     state.clear()
 
     trellis = trellis.reshape(k // 16, n // 16, code.tile_width)
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     # One refit for every FITQ code (Q codes included), decoded by the code itself; it changes only fitq_srow, never
-    # the input scales in suh. plain8 refits its scales inside ldlq_plain8.
-    srow, weight_q, refit_metrics, plain = _refit_finished(
-        quant_args, weight, weight_q, trellis, srow, H, sv, plain8=code is PLAIN8,
+    # suh. plain8 refits its scales inside ldlq_plain8.
+    srow, weight_q, refit_metrics = _refit_finished(
+        weight, weight_q, trellis, srow, H, sv, reg=reg, rows=count, plain8=code is PLAIN8,
         decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
     status, num, den, ratio = hessian_error(E, weight, H, reg)
     proxy_err = error_metrics["mse"] if H is None else ratio if status == "ok" else -1.0
-    if refit_metrics is not None and "plain" not in refit_metrics:       # nothing kept: the same numbers
-        refit_metrics["plain"] = plain_error_fields(error_metrics, status, num, ratio, H is None)
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,
@@ -1549,11 +1491,10 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "scale_search_mse": None,
         "apply_out_scales": False,
         "fitq_keep": None if code is PLAIN8 else keep,
-        "fitq_input_scales": scales,
+        "fitq_input_scales": scaled,
+        "scale_refit": refit_metrics,
         "reconstruction": error_metrics,
     }
-    if refit_metrics is not None:
-        quant_args["error_metrics"]["scale_refit"] = refit_metrics
     del E, H, weight
 
     out = {
@@ -1562,7 +1503,6 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "trellis": trellis.contiguous(),
         "fitq": torch.tensor(code.code_id, dtype=torch.int32),
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
-        **plain,
     }
     if return_weight_q:
         weight_q = Q.preapply_had_l(weight_q, Q.had_k)
@@ -1584,7 +1524,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
     H_data: the usual raw Hessian mapping (H / count / finalized).
     quant_args: K, seed, sigma_reg, devices; optional fitq_keep (default: the code's default beam) and
-                fitq_input_scales (an [in] vector shared with other matrices; default: this matrix's own).
+                fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
     codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
            6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3) or SYAV_CODES (2 -> t2, 2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
@@ -1595,6 +1535,45 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     del weight
     weight_q, trellis, srow = _fitq_ldlq(state, pb)
     return _fitq_finish(state, weight_q, trellis, srow, quant_args, return_weight_q)
+
+
+@torch.no_grad()
+def held_out_errors(weight: torch.Tensor, tensors: dict, rows: torch.Tensor) -> tuple[float, float]:
+    """The relative squared output error of one packed matrix on held-out input rows, (exact, int8).
+
+    weight: the native [out, in] matrix; tensors: its packed set; rows: [T, in] inputs it was not calibrated on.
+    ``exact`` multiplies the rows as they are. ``int8`` takes the engine's A8 prefill step (SparkInfer
+    ``_fitq_a8.h128_quantize_a8_k128``): H128(x * suh), then per row and 128-block INT8 at scale absmax / 127."""
+    from . import quantize as Q
+
+    code = validate_fitq_tensors(tensors)
+    device = rows.device
+    outputs, inputs = weight.shape
+    if rows.ndim != 2 or rows.shape[1] != inputs or not len(rows):
+        raise ValueError(f"held-out rows must be [T, {inputs}] with T > 0")
+    su, sv = (tensors[key].to(device=device, dtype=torch.float32) for key in ("suh", "svh"))
+    wr = reconstruct_rotated(tensors["trellis"].to(device), tensors["fitq_srow"].to(device), code)
+    reference = weight.to(device=device, dtype=torch.float32)
+    # The weight error once, instead of the difference of two products, which would drown it in round-off.
+    dense = wr.clone()
+    Q.blockwise_preapply_had_l_(dense, Q.had_k)
+    Q.blockwise_preapply_had_r_(dense, Q.had_n)
+    delta = reference.T - dense.mul_(su[:, None]).mul_(sv)[:, :outputs]
+    del dense
+    total = exact = int8 = torch.zeros((), dtype=torch.float64, device=device)
+    for part in rows.split(max(1, _HELD_OUT_CHUNK_ELEMENTS // max(inputs, sv.numel()))):
+        x = part.to(torch.float32)
+        y = x @ reference.T
+        total = total + y.square().sum(dtype=torch.float64)
+        exact = exact + (x @ delta).square_().sum(dtype=torch.float64)
+        rotated = Q.preapply_had_r(x * su, Q.had_k).view(len(x), -1, 128)
+        peak = rotated.abs().amax(dim=-1, keepdim=True)
+        steps = torch.round(rotated * torch.where(peak > 0, 127.0 / peak, 0.0))
+        out = Q.preapply_had_r((steps * (peak / 127.0)).view(len(x), -1) @ wr, Q.had_n) * sv
+        int8 = int8 + (out[:, :outputs] - y).square_().sum(dtype=torch.float64)
+    if not float(total) > 0:
+        raise ValueError("the held-out rows give no output to compare with")
+    return float(exact / total), float(int8 / total)
 
 
 MANY_MAX_BATCH = 16                  # matrices per lockstep LDLQ batch
@@ -1712,7 +1691,7 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, seed
               4 -> fitq_t4, 6 -> fitq_t6, 8 -> fitq_plain8).
     keep:     the beam width; None = each code's default.
     codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `SYAV_CODES`).
-    Every matrix takes its own input scales. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
+    suh holds signs alone. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
     suffixes are trellis, suh, svh, fitq, fitq_srow, exactly as an MCG / MUL1 tensor set plus the row scale."""
     target = torch.device(device)
     packed, metrics = {}, {}

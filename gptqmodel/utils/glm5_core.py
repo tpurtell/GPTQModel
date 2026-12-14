@@ -31,7 +31,7 @@ def _quantizer():
 
 
 def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebook, apply_out_scales, fitq_keep,
-                       refit_scales=0, plain_scales=False, fitq_input_scales=None):
+                       refit_scales=0, plain_scales=False, fitq_input_scales=False):
     """Validate one projection and stage its working copy, owned raw Hessian and quantizer arguments."""
     marked = marked_codebook(codebook)
     if marked is None:
@@ -85,39 +85,19 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         args["fitq_keep"] = fitq_keep
     if isinstance(refit_scales, bool) or not isinstance(refit_scales, int) or refit_scales < 0:
         raise ValueError("refit_scales is a non-negative integer")
+    if refit_scales and marked.marker_suffix == "fitq":
+        raise ValueError("refit_scales is for the other codebooks: FITQ always refits its row scales")
     if refit_scales:
         args["refit_scales"] = refit_scales
     if not isinstance(plain_scales, bool) or plain_scales and not refit_scales:
         raise ValueError("plain_scales is a bool and needs refit_scales")
     if plain_scales:
         args["plain_scales"] = True
-    if fitq_input_scales is not None:
-        # The dtype before the float32 cast: a bool or int vector would otherwise pass as floats.
-        if (marked.marker_suffix != "fitq" or not isinstance(fitq_input_scales, torch.Tensor)
-                or not fitq_input_scales.dtype.is_floating_point or tuple(fitq_input_scales.shape) != (inputs,)):
-            raise ValueError(f"fitq_input_scales is a floating FITQ [{inputs}] input-scale vector "
-                             "(fitq_input_scales())")
-        args["fitq_input_scales"] = fitq_input_scales.to(device=target, dtype=torch.float32)
+    if not isinstance(fitq_input_scales, bool) or fitq_input_scales and marked.marker_suffix != "fitq":
+        raise ValueError("fitq_input_scales is a bool, for the FITQ codebook only")
+    if fitq_input_scales:
+        args["fitq_input_scales"] = True
     return working, raw, args, shape, raw_hessian["count"], identity_rows
-
-
-def fitq_input_scales(weights):
-    """One FITQp input-scale vector [in] shared by several native [output, input] projections: pass all routed
-    experts' gate and up projections of a layer so that every expert of the layer stores the same FC1 ``suh`` (the
-    shared FC1 rotation). Every other projection, each routed down projection included (Ask #264), is quantized
-    without a vector and takes its own scales. Streams one projection at a time."""
-    from ..exllamav3.modules.quant.exl3_lib.fitq import input_channel_energy, input_scales_from_energy
-
-    energy, columns = None, 0
-    for w in weights:
-        if w.ndim != 2 or (energy is not None and w.shape[1] != energy.shape[0]):
-            raise ValueError("FITQ input scales take [output, input] projections with one input width")
-        part = input_channel_energy(w.T)
-        energy = part if energy is None else energy + part.to(energy.device)
-        columns += int(w.shape[0])
-    if energy is None:
-        raise ValueError("FITQ input scales take at least one projection")
-    return input_scales_from_energy(energy, columns)
 
 
 def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, codebook):
@@ -148,9 +128,8 @@ def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, code
     if plain:
         # The package without the refit: the same codes with the plain scales swapped in.
         names = {key[len(PLAIN_PREFIX):] for key in plain}
-        expected = {"fitq_srow"} if "fitq_srow" in stored else {"suh", "svh"}
-        if names != expected:
-            raise ValueError(f"plain scales must be exactly {sorted(expected)}, not {sorted(names)}")
+        if names != {"suh", "svh"}:
+            raise ValueError(f"plain scales must be exactly suh and svh, not {sorted(names)}")
         swapped = validate_core_tensors(stored | {key[len(PLAIN_PREFIX):]: value for key, value in plain.items()},
                                         shape, codebook=codebook)
         if swapped["bits"] != bits:
@@ -169,7 +148,7 @@ def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, code
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=None):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=False):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
@@ -180,6 +159,8 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     With ``plain_scales`` the packed result also holds ``plain.<name>`` for each scale tensor the refit may change:
     the package without the refit is the packed tensors with those swapped in, and the metrics updated with
     ``metrics["scale_refit"]["plain"]`` (without ``scale_refit``) are what an encode with the option off reports.
+    FITQ takes neither: it always refits its row scales. ``fitq_input_scales`` (FITQ only) stores this projection's own
+    input-channel scales in ``suh`` instead of signs alone.
     """
     working, raw, args, shape, count, identity_rows = _projection_inputs(
         weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
@@ -193,7 +174,7 @@ PROJECTIONS_MAX_BATCH = 16           # projections staged on the device per batc
 
 
 @torch.no_grad()
-def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=None, max_batch=PROJECTIONS_MAX_BATCH):
+def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=False, max_batch=PROJECTIONS_MAX_BATCH):
     """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
 
     Bit-identical to calling ``quantize_projection`` on each pair in order. ``items`` is
@@ -201,8 +182,7 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
     freed as their chunk finishes. A codebook with a batched quantizer (FITQ) gets each
     chunk of two or more pairs in one call, each staged copy released once validated; any
     other codebook, and a lone pair, is quantized one projection at a time. Returns a list
-    of ``(packed, metrics, evidence)`` in input order. ``fitq_input_scales`` (FITQ only) is one
-    input-scale vector every pair shares (``fitq_input_scales()``).
+    of ``(packed, metrics, evidence)`` in input order.
     """
     if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
         raise ValueError("max_batch must be a positive integer")

@@ -11,6 +11,7 @@ whole quantizer on a random 256 x 256 matrix with a synthetic Hessian.
 """
 import base64
 import json
+import math
 import struct
 import threading
 from pathlib import Path
@@ -235,12 +236,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
     assert int(tensors["fitq"]) == F.FITQP_CODES[bits].code_id and tensors["fitq"].dtype == torch.int32
     assert tensors["fitq_srow"].dtype == torch.float16 and tensors["fitq_srow"].shape == (256,)
-    # suh holds the signs times the input-channel scales (unit RMS); svh stays signs
-    assert bool((tensors["svh"].abs() == 1).all())
-    scales = tensors["suh"].float().abs()
-    assert bool((scales >= F.SCALE_FLOOR).all()) and not bool((scales == 1).all())
-    assert float(scales.square().mean()) == pytest.approx(1.0, rel=1e-2)
-    assert metrics["proj"]["fitq_input_scales"] == "matrix"
+    assert bool((tensors["suh"].abs() == 1).all()) and bool((tensors["svh"].abs() == 1).all())
     m = metrics["proj"]
     assert m["codebook"] == F.FITQP_CODES[bits].name and m["hessian_metric_status"] == "ok"
 
@@ -474,38 +470,31 @@ def test_torch_linear_revalidates_when_the_declared_code_changes():
         layer._validate_fitq()
 
 
-def test_input_scale_helpers_refuse_values_that_would_reach_the_encode_as_nan():
-    W = torch.randn(128, 128, generator=torch.Generator().manual_seed(1))
-    raw = {"H": torch.eye(128) * 64, "count": 64}
-
-    def encode(scales):
-        args = {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8,
-                "fitq_input_scales": scales}
-        H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-        return F.quantize_fitq(W.clone(), H, args, False)
-    # Finite in fp64, +inf once narrowed to fp32; a bool vector; an int vector.
-    for scales in (torch.full((128,), 1e40, dtype=torch.float64), torch.ones(128, dtype=torch.bool),
-                   torch.ones(128, dtype=torch.int32)):
+def test_input_scales_are_a_bool_option_and_never_reach_the_encode_as_nan():
+    for bad in (1, None, torch.ones(128)):
         with pytest.raises(ValueError, match="fitq_input_scales"):
-            encode(scales)
-    encode(torch.ones(128, dtype=torch.float64))                            # a valid fp64 vector still encodes
-    for energy in (-torch.ones(128, dtype=torch.float64), torch.full((128,), float("nan"), dtype=torch.float64),
-                   torch.ones(128, dtype=torch.bool)):
-        with pytest.raises(ValueError, match="energy"):
-            F.input_scales_from_energy(energy, 4)
-    with pytest.raises(ValueError, match="energy"):
-        F.input_scales_from_energy([1.0] * 128, 4)
+            F.input_scales_requested({"fitq_input_scales": bad})
+    assert not F.input_scales_requested({}) and F.input_scales_requested({"fitq_input_scales": True})
     with pytest.raises(ValueError, match="after fp16 rounding"):
         F._normalized_input_scales(torch.full((128,), float("inf")))
 
 
+@pytest.mark.parametrize("option", ["refit_scales", "plain_scales"])
+def test_fitq_refuses_the_refit_options_of_the_other_codebooks(option):
+    args = {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8, option: 1}
+    H = {"H": torch.eye(128), "count": 64, "finalized": False, "single_use": True}
+    with pytest.raises(ValueError, match="FITQ always refits"):
+        F.quantize_fitq(torch.randn(128, 128), H, args, False)
+
+
 def test_fitq_refuses_a_hessian_finalized_with_another_matrix_suh():
-    """FITQp's suh differs per matrix: a Hessian finalized for one matrix (single use, no H_mean) cannot encode
+    """With input scales suh differs per matrix: a Hessian finalized for one matrix (single use, no H_mean) cannot encode
     another; the batched private factors (finalized for this very suh) and a fresh capture still can."""
     g = torch.Generator().manual_seed(4)
     A, B = (torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[:, None] for _ in range(2))
     X = torch.randn(512, 128, generator=g)
-    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8}
+    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8,
+                    "fitq_input_scales": True}
     H = {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}
     F.quantize_fitq(A.clone(), H, args(), False)
     assert H["finalized"] and "H_mean" not in H
@@ -813,20 +802,12 @@ def test_cuda_concurrent_same_stream_thread_safety():
     assert not errors, f"concurrent same-stream errors: {errors!r}"
 
 
-def test_input_scales_are_weighted_channel_rms():
-    """FITQp input scales: per input channel, the RMS over every given [in, out_i] matrix weighted by out_i."""
+def test_input_scales_are_the_channel_rms():
     g = torch.Generator().manual_seed(31)
-    a = torch.randn(256, 128, generator=g) * torch.linspace(0.1, 2.0, 256).reshape(-1, 1)
-    b = torch.randn(256, 384, generator=g) * 0.5
-    got = F.input_scales([a, b])
-    want = ((a.double().square().sum(1) + b.double().square().sum(1)) / (128 + 384)).sqrt()
+    a = torch.randn(256, 384, generator=g) * torch.linspace(0.1, 2.0, 256).reshape(-1, 1)
+    got = F.input_scales(a)
     assert got.shape == (256,) and got.dtype == torch.float32
-    torch.testing.assert_close(got.double(), want, rtol=1e-5, atol=0)
-    with pytest.raises(ValueError, match="one input width"):
-        F.input_scales([a, b[:128]])
-    # summed energies give the same scales without holding every matrix
-    energy = F.input_channel_energy(a) + F.input_channel_energy(b)
-    assert torch.equal(F.input_scales_from_energy(energy, 128 + 384), got)
+    torch.testing.assert_close(got.double(), a.double().square().mean(1).sqrt(), rtol=1e-5, atol=0)
 
 
 def test_normalized_input_scales_are_unit_rms_fp16_with_live_floor():
@@ -849,30 +830,67 @@ def _quantize_with(W, raw, bits, **extra):
 
 
 @pytest.mark.parametrize("bits", [2, 4, 8])
-def test_given_input_scales_store_one_suh_and_decode(bits):
-    """A shared vector gives every matrix the same suh; the stored set reproduces the quantizer's own error."""
+def test_suh_holds_signs_alone_unless_input_scales_are_asked_for(bits):
+    """Same sign stream either way; with the option the magnitudes are the matrix's own. Both stored sets reproduce
+    the quantizer's own error."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
 
-    W1, raw1 = _synthetic(seed=40, n=128, rows=1024)
-    W2, raw2 = _synthetic(seed=41, n=128, rows=1024)
-    vector = F.input_scales([W1.T, W2.T])
-    p1, m1 = _quantize_with(W1, raw1, bits, fitq_input_scales=vector)
-    p2, m2 = _quantize_with(W2, raw2, bits, fitq_input_scales=vector)
-    assert torch.equal(p1["suh"].view(torch.int16), p2["suh"].view(torch.int16))
-    signs = p1["suh"].float().sign()
-    assert torch.equal(p1["suh"].float().abs(), F._normalized_input_scales(vector))
-    assert m1["fitq_input_scales"] == m2["fitq_input_scales"] == "given"
-    own, own_metrics = _quantize_with(W1, raw1, bits)
-    assert own_metrics["fitq_input_scales"] == "matrix"
-    assert torch.equal(own["suh"].float().sign(), signs)                       # same sign stream, own magnitudes
-    assert not torch.equal(own["suh"], p1["suh"])
-    H = (raw1["H"] / raw1["count"]).double()
-    dW = reconstruct_exl3_tensors(p1, device="cpu").T.double() - W1.double()
-    rel = float(((dW @ H) * dW).sum() / ((W1.double() @ H) * W1.double()).sum())
-    assert rel == pytest.approx(m1["hessian_weighted_relative_error"], rel=2e-2)
-    for bad in (vector[:64], vector.clone().fill_(float("nan")), -vector):
-        with pytest.raises(ValueError, match="fitq_input_scales"):
-            _quantize_with(W1, raw1, bits, fitq_input_scales=bad)
+    W, raw = _synthetic(seed=40, n=128, rows=1024)
+    signs, sign_metrics = _quantize_with(W, raw, bits)
+    own, own_metrics = _quantize_with(W, raw, bits, fitq_input_scales=True)
+    assert bool((signs["suh"].abs() == 1).all())
+    assert (sign_metrics["fitq_input_scales"], own_metrics["fitq_input_scales"]) == (False, True)
+    assert torch.equal(own["suh"].float().sign(), signs["suh"].float())
+    assert torch.equal(own["suh"].float().abs(), F._normalized_input_scales(F.input_scales(W.T)))
+    H = (raw["H"] / raw["count"]).double()
+    for packed, metrics in ((signs, sign_metrics), (own, own_metrics)):
+        dW = reconstruct_exl3_tensors(packed, device="cpu").T.double() - W.double()
+        rel = float(((dW @ H) * dW).sum() / ((W.double() @ H) * W.double()).sum())
+        assert rel == pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("scales", [False, True])
+def test_held_out_errors_match_a_row_by_row_oracle(bits, scales):
+    """Exact and int8 error of an encode on held-out rows, against an oracle in FP64 that rotates one row and one
+    128-block at a time as the engine's A8 prefill kernel does. Padded outputs are cropped."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+
+    W, raw = _synthetic(seed=50, rows=1024)
+    W, inputs = W[:200], W.shape[1]                                            # stored with 256 outputs
+    working = torch.zeros(inputs, 256)
+    working[:, :200] = W.T
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 16,
+            "fitq_input_scales": scales}
+    H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
+    _, _, packed = F.quantize_fitq(working, H, args, False)
+    rows = (torch.randn(9, inputs, generator=torch.Generator().manual_seed(3)) * torch.logspace(-1, 1, inputs)).bfloat16()
+    exact, int8 = F.held_out_errors(W, packed, rows)
+
+    hadamard = torch.ones(1, 1, dtype=torch.float64)
+    while len(hadamard) < 128:
+        hadamard = torch.cat((torch.cat((hadamard, hadamard), 1), torch.cat((hadamard, -hadamard), 1)))
+    hadamard /= math.sqrt(128)
+    wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], F.code_for_width(bits)).double()
+    dense = reconstruct_exl3_tensors(packed, device="cpu").double()
+    num, num8, den = 0.0, 0.0, 0.0
+    for row in rows.double():
+        want = W.double() @ row
+        got = torch.zeros(256, dtype=torch.float64)
+        for block in range(inputs // 128):
+            part = slice(128 * block, 128 * block + 128)
+            v = hadamard @ (row[part] * packed["suh"][part].double())
+            scale = v.abs().max() / 127
+            got += (torch.round(v / scale) * scale) @ wr[part]
+        got = torch.cat([hadamard @ got[:128], hadamard @ got[128:]]) * packed["svh"].double()
+        num += float(((row @ dense)[:200] - want).square().sum())
+        num8 += float((got[:200] - want).square().sum())
+        den += float(want.square().sum())
+    assert exact == pytest.approx(num / den, rel=1e-2)
+    assert int8 == pytest.approx(num8 / den, rel=1e-2)
+    assert int8 > exact
+    with pytest.raises(ValueError, match="held-out rows"):
+        F.held_out_errors(W, packed, rows[:0])
 
 
 def test_suh_magnitudes_scale_input_rows_in_every_reader():
@@ -895,17 +913,20 @@ def test_suh_magnitudes_scale_input_rows_in_every_reader():
     torch.testing.assert_close(layer.get_weight_tensor(torch.float32), got, rtol=0, atol=1e-6)
 
 
-def test_projection_entry_refuses_input_scales_that_are_not_floating():
-    """glm5_core checks the dtype before its float32 cast: a bool or int vector is refused, not read as floats."""
+def test_the_projection_entry_checks_the_fitq_options():
     from gptqmodel.utils import glm5_core
 
     weight = torch.randn(128, 128)
     raw = {"H": torch.eye(128), "count": 8, "finalized": False}
 
-    def stage(scales):
-        return glm5_core._projection_inputs(weight, raw, bits=4, seed=1, sigma=.025, device="cpu", codebook="fitq",
-                                            apply_out_scales=None, fitq_keep=None, fitq_input_scales=scales)
-    for scales in (torch.ones(128, dtype=torch.bool), torch.ones(128, dtype=torch.int32)):
-        with pytest.raises(ValueError, match="floating FITQ"):
-            stage(scales)
-    assert stage(torch.ones(128, dtype=torch.float64))[2]["fitq_input_scales"].dtype == torch.float32
+    def stage(codebook="fitq", **options):
+        return glm5_core._projection_inputs(weight, raw, bits=4, seed=1, sigma=.025, device="cpu", codebook=codebook,
+                                            apply_out_scales=None, fitq_keep=None, **options)[2]
+    for bad in (dict(fitq_input_scales=torch.ones(128)), dict(fitq_input_scales=1),
+                dict(codebook="mul1", fitq_input_scales=True)):
+        with pytest.raises(ValueError, match="fitq_input_scales is a bool"):
+            stage(**bad)
+    with pytest.raises(ValueError, match="FITQ always refits"):
+        stage(refit_scales=1)
+    assert stage(fitq_input_scales=True)["fitq_input_scales"] is True and "fitq_input_scales" not in stage()
+

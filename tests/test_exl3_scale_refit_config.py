@@ -37,3 +37,9 @@ def test_a_dynamic_rule_turns_the_refit_on_for_its_modules_only():
                     for name in ("mlp.experts.0.down_proj", "self_attn.q_proj"))
     assert (expert.bits, expert.refit_scales, core.bits, core.refit_scales) == (2, 2, 4, 0)
     assert "refit_scales" not in _args(core) and _args(expert)["refit_scales"] == 2
+
+
+def test_fitq_takes_no_refit_rounds():
+    with pytest.raises(ValueError, match="FITQ always refits"):
+        EXL3Config(bits=4, codebook="fitq", refit_scales=1)
+    assert EXL3Config(bits=4, codebook="fitq").refit_scales == 0

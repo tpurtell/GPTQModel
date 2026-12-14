@@ -3,16 +3,15 @@
 # EXL3 scale refit after LDLQ
 
 Block LDLQ chooses the trellis codes for channel scales that were fixed before it ran. With the codes fixed, the
-serialized scales can still be fitted to them. `EXL3Config(refit_scales=N)` (or `quant_args["refit_scales"]`) runs that
-fit. The default, 0, leaves every packed byte and metric unchanged. The packed format and inference are the same either
-way.
+serialized scales can still be fitted to them. FITQ always does this. For the other codebooks it is an option:
+`EXL3Config(refit_scales=N)` (or `quant_args["refit_scales"]`) runs N rounds, and the default, 0, leaves every packed
+byte and metric unchanged. The packed format and inference are the same either way.
 
 ```mermaid
 flowchart TD
-    A["_exl3_finish / _fitq_finish<br/>codes fixed"] --> B{"refit_scales &gt; 0?"}
-    B -- no --> P["pack suh, svh, fitq_srow as before"]
-    B -- yes --> C{"codebook"}
-    C -- "mcg, mul1, 3inst" --> D{"calibrated Hessian built<br/>with this matrix's su?"}
+    A["_exl3_finish<br/>codes fixed"] --> B{"refit_scales &gt; 0?"}
+    B -- no --> P["pack suh, svh as before"]
+    B -- yes --> D{"calibrated Hessian built<br/>with this matrix's su?"}
     D -- no --> S["keep scales; record skipped_fallback or<br/>skipped_foreign_hessian_scale"]
     D -- yes --> E["plain FP16 cast = baseline"]
     E --> F["_Problem.sv_step: closed form per column"]
@@ -22,23 +21,21 @@ flowchart TD
     I -- "either kept, rounds left" --> F
     I -- "neither kept, or N rounds done" --> P2["pack the best FP16 scales"]
     E -- OutOfMemoryError --> O["keep scales; record out_of_memory"]
-    C -- "every FITQ trellis code:<br/>q3k2, q3k3, q2k2, q2k3, t2, t2p5, t3, t4, t6" --> J["fitq.refit_row_scales: closed form,<br/>FP16 cast, per-column accept"]
-    J --> P2
-    J -- OutOfMemoryError --> O
-    C -- "fitq plain8" --> K["unchanged: ldlq_plain8 already refits"]
+    F0["_fitq_finish<br/>codes fixed"] --> R{"2,048 calibration rows or more,<br/>Hessian built?"}
+    R -- no --> K["keep scales; record skipped_few_rows<br/>or skipped_fallback"]
+    R -- "yes, every trellis code" --> J["fitq.refit_row_scales: closed form, factor 0.8 to 1.25,<br/>FP16 cast, per-column accept"]
+    J --> P3["pack fitq_srow"]
+    R -- "plain8" --> K8["unchanged: ldlq_plain8 already refits"]
     classDef kept fill:#eeeeee,stroke:#888888,color:#333333
-    class S,O,K kept
+    class S,O,K,K8 kept
 ```
 
-| | Before | With `refit_scales > 0` |
+| | Chosen before the LDLQ | After the refit |
 | --- | --- | --- |
-| `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales chosen before LDLQ | fitted to the codes, kept only if the error drops |
-| `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | RMS of each rotated output, chosen before LDLQ | fitted to the codes, per output |
-| `fitq_srow` of FITQ plain8 | fitted inside `ldlq_plain8` | the same |
+| `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales the LDLQ used | fitted to the codes, kept only if the error drops |
+| `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | RMS of each rotated output | fitted to the codes, per output |
+| `fitq_srow` of FITQ plain8 | absmax / 127 of each rotated output | fitted inside `ldlq_plain8` |
 | codes, markers, FITQ suh / svh | | unchanged, byte for byte |
-
-Before this change `_exl3_finish` cast the pre-LDLQ `su` and `sv` to FP16, and only FITQ's plain8 code refitted its row
-scale (inside `ldlq_plain8`).
 
 ## Trellis codebooks
 
@@ -57,13 +54,13 @@ LDLQ Hessian with its diagonal regularizer removed.
 
 ## FITQ
 
-The refit changes only `fitq_srow`: `suh` (input signs times the FITQp input scales) and `svh` (output signs) are left
-as the encode stored them. Each entry of `fitq_srow` takes the FP16 rounding of its closed-form minimum if that
-strictly lowers its column's error, again to a value not below zero. The columns are independent, so one pass is enough
-and any positive `refit_scales` gives the same result. Padded or dead outputs couple the columns, so for such a matrix
-the new scales are kept only if they also strictly lower the error of the delivered outputs. The fit runs in the finish
-phase, after every LDLQ variant, so batched and single-matrix calls agree. Every FITQ code goes through the one finish
-step, `fitq._fitq_finish`, which hands the refit that code's reference decoder; plain8 refits inside its own LDLQ.
+The refit changes only `fitq_srow`: `suh` and `svh` are left as the encode stored them. Each entry takes its closed-form
+minimum, limited to 0.8 to 1.25 times the old scale and rounded to FP16, if that strictly lowers its column's error to a
+value not below zero. The columns are independent, so one pass is enough. Padded or dead outputs couple the columns, so
+for such a matrix the new scales are kept only if they also strictly lower the error of the delivered outputs. A matrix
+with fewer than 2,048 calibration rows keeps its scales. Every FITQ code goes through the one finish step,
+`fitq._fitq_finish`, after every LDLQ variant, so batched and single-matrix calls agree; plain8 refits inside its own
+LDLQ. FITQ refuses `refit_scales` and `plain_scales`.
 
 ## Metrics and identity
 
@@ -79,8 +76,7 @@ checkpoint request and the remote worker request, so a resumed run never mixes r
 
 The refit never changes a code, so the package without it is the same codes with the plain FP16 scales.
 `glm5_core.quantize_projection(s)(..., refit_scales=N, plain_scales=True)` returns them beside the packed result:
-`plain.suh` and `plain.svh` for the trellis codebooks, and `plain.fitq_srow` for FITQ. Swap them in, and update the
-metrics with `scale_refit["plain"]`, and both match what an encode with `refit_scales=0` returns. So a caller can write a
+`plain.suh` and `plain.svh`. Swap them in, and update the metrics with `scale_refit["plain"]`, and both match what an encode with `refit_scales=0` returns. So a caller can write a
 package with the refit and one without it from a single encode, sharing the code bytes. The entry point validates both
 tensor sets. `plain_scales` needs `refit_scales`; the option is off by default.
 

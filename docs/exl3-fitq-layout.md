@@ -11,7 +11,7 @@ One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`
 
 - It reads every code above by its marker (section 2.1), whichever code table wrote it.
 - It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_t6` at 6
-  and `fitq_plain8` at 8, with input-channel scales in `suh` (section 5).
+  and `fitq_plain8` at 8; `suh` can carry input-channel scales (section 5).
 - The Q2 codes (`fitq_q2k2`, `fitq_q2k3`) and the SyAv `fitq_t2` / `fitq_t3` are written only through
   `fitq.quantize_fitq(..., codes=Q2_CODES / SYAV_CODES)`, for experiments; earlier versions wrote SyAv at 2 and 3
   bits.
@@ -29,7 +29,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
 | `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes) |
-| `<name>.suh` | fp16 | `[in]` | input signs times input-channel scales: finite and nonzero (FITQp writes unit-RMS magnitudes of at least `2^-14`) |
+| `<name>.suh` | fp16 | `[in]` | input signs, optionally times input-channel scales: finite and nonzero (the scales have unit RMS and are at least `2^-14`) |
 | `<name>.svh` | fp16 | `[out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel |
 
 - Tile `trellis[ti, tj]` covers input features `16*ti .. 16*ti+15` and output features `16*tj .. 16*tj+15`.
@@ -270,17 +270,18 @@ not part of this format.
 
 - Rotation: `Wr = H128 * diag(suh)^-1 * W * diag(svh) * H128` with random signs (same seeds and sign streams as the
   MCG / MUL1 path). No GSS global scale.
-- Input-channel scales (every code table): `suh = sign * s`, with `s` the RMS of each input channel of `W`
-  normalized to unit RMS over the channels (an all-zero channel takes the smallest live scale; floor `2^-14`),
-  rounded to fp16 before the encode so that the codes and the Hessian congruence see exactly the stored `suh`.
-  Each core matrix takes its own scales. A layer's routed experts share one gate / up vector, the RMS over every
-  expert's gate and up matrix, so all experts store the same FC1 `suh` (the shared FC1 rotation of A8 prefill,
-  CuteAFD #750). Each routed down matrix takes its own scales, from its own weights, so experts store different
-  down `suh` and readers apply each expert's down `suh` as stored. Callers pass the shared gate / up vector as
-  `quant_args["fitq_input_scales"]` (`input_channel_energy` and `input_scales_from_energy` build it from streamed
-  matrices); without one a matrix takes its own.
+- `suh` holds the input signs alone by default. Every matrix of one input width then stores the same `suh` (one seed),
+  so a layer's routed experts share their rotation.
+- Input-channel scales are an option per matrix (`quant_args["fitq_input_scales"] = True`): `suh = sign * s`, with `s`
+  the RMS of each input channel of `W` normalized to unit RMS over the channels (an all-zero channel takes the smallest
+  live scale; floor `2^-14`), rounded to fp16 before the encode so that the codes and the Hessian congruence see exactly
+  the stored `suh`. `fitq.held_out_errors` scores an encode on held-out rows, with exact inputs and with the engine's
+  int8 prefill step, so that a caller can keep the scales only where they help (CuteAFD's MCQ does, for the core).
 - `fitq_srow` for `t2` / `t2p5` / `t3` / `t4` / `t6`: `fp16(RMS over the input features of each output column of Wr)`, taken before any
-  LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`.
+  LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`. After the LDLQ
+  every trellis code gets a closed-form refit on the fixed codes (`refit_row_scales`): the factor is limited to 0.8 to
+  1.25, a column takes it only where it lowers the weighted error, and a matrix with fewer than 2,048 calibration rows
+  keeps the scales it was encoded with.
 - `fitq_srow` for `plain8`: `fp16(absmax / 127)` per output column of `Wr` (same floor), then FITQ's closed-form
   Hessian-weighted refit `s = fp16((q H w) / (q H q))` on the fixed codes, kept only where it does not raise the
   weighted error.
