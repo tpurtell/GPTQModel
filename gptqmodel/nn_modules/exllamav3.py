@@ -39,9 +39,9 @@ def stored_codebook(module: nn.Module) -> Codebook:
     """The codebook of a module's stored buffers: the one whose marker or extra
     tensors it holds (3INST when it holds none). Buffers of two codebooks are
     refused with ``ValueError``."""
-    return codebook_for_tensors(
-        name for name in module._exl3_buffer_names if getattr(module, name, None) is not None
-    )
+    return codebook_for_tensors({
+        name: getattr(module, name) for name in module._exl3_buffer_names if getattr(module, name, None) is not None
+    })
 
 
 def _torch_dtype(value: Any) -> torch.dtype:
@@ -236,18 +236,19 @@ class ExllamaV3Linear(nn.Module):
             if tensor is not None and tensor.is_floating_point() and tensor.dtype != torch.half:
                 setattr(self, buffer_name, tensor.half())
 
-    def _validate_fitq(self, *, allow_meta: bool = False) -> Optional[int]:
-        """K of a valid MC-FITQ buffer set, None when the buffers belong to another codebook.
+    def _validate_fitq(self, *, allow_meta: bool = False):
+        """The code of a valid MC-FITQ buffer set, None when the buffers belong to another codebook.
 
         Either `fitq` or `fitq_srow` selects FITQ (``stored_codebook``), so a set that lost its marker is
         refused by the central validator instead of being decoded with another codebook.
         Metadata export may explicitly allow meta buffers; runtime validation may not."""
-        if stored_codebook(self).name != "fitq":
+        if stored_codebook(self).marker_suffix != "fitq":
             return None
         from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
-        return validate_fitq_tensors(tensors, name=self.name, allow_meta=allow_meta)
+        return validate_fitq_tensors(tensors, name=self.name, allow_meta=allow_meta,
+                                     declared=self.tensor_storage.get("codebook"))
 
     def _ensure_inner(self) -> "LinearEXL3":
         trellis = getattr(self, "trellis", None)
@@ -385,11 +386,11 @@ class ExllamaV3Linear(nn.Module):
             "quant_format": "exl3",
         }
         trellis = getattr(self, "trellis", None)
-        fitq_bits = self._validate_fitq(allow_meta=True)
+        fitq_code = self._validate_fitq(allow_meta=True)
         if trellis is not None:
             # FITQ and half-rate MUL1 tiles use 16 * rate int16 (24/40/56 for 1.5/2.5/3.5 bpw).
-            if fitq_bits is not None:
-                entry["bits_per_weight"] = fitq_bits
+            if fitq_code is not None:
+                entry["bits_per_weight"] = fitq_code.rate
             elif stored_codebook(self).name == "mul1" and int(trellis.shape[-1]) in (24, 40, 56):
                 entry["bits_per_weight"] = int(trellis.shape[-1]) / 16.0
             else:
@@ -403,7 +404,7 @@ class ExllamaV3Linear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        if fitq_bits is not None:
-            entry["codebook"] = get_codebook("fitq").code(fitq_bits)
+        if fitq_code is not None:
+            entry["codebook"] = fitq_code.name
 
         return entry

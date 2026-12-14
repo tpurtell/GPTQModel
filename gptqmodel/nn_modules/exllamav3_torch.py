@@ -356,28 +356,29 @@ class ExllamaV3TorchLinear(nn.Module):
 
     def _codebook_name(self) -> str:
         """The stored codebook; buffers of two codebooks, or a FITQ set that fails its validator, are refused."""
-        name = stored_codebook(self).name
-        if name == "fitq":
+        codebook = stored_codebook(self)
+        if codebook.marker_suffix == "fitq":
             self._validate_fitq()
-        return name
+        return codebook.name
 
-    def _validate_fitq(self, *, allow_meta: bool = False) -> int:
-        """Return K after validating the current buffers; cache only complete value checks."""
+    def _validate_fitq(self, *, allow_meta: bool = False):
+        """Return the stored code after validating the current buffers; cache only complete value checks."""
         from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
+        declared = self.tensor_storage.get("codebook")
         # Metadata-only validation is intentionally uncached: materialization
         # must run the full check, not reuse a successful shape check.
         if allow_meta and any(value is not None and value.device.type == "meta"
                               for value in tensors.values()):
-            return validate_fitq_tensors(tensors, name=self.name, allow_meta=True)
+            return validate_fitq_tensors(tensors, name=self.name, allow_meta=True, declared=declared)
         signature = tuple(
             (id(value), None if value is None or value.is_inference() else value._version)
             for value in tensors.values()
         )
         cached = getattr(self, "_fitq_validated", None)
         if cached is None or cached[0] != signature:
-            cached = (signature, validate_fitq_tensors(tensors, name=self.name))
+            cached = (signature, validate_fitq_tensors(tensors, name=self.name, declared=declared))
             self._fitq_validated = cached
         return cached[1]
 
@@ -385,9 +386,10 @@ class ExllamaV3TorchLinear(nn.Module):
         trellis = getattr(self, "trellis", None)
         if trellis is None:
             raise RuntimeError(f"EXL3 module `{self.name}` is missing `trellis`.")
-        codebook_name = stored_codebook(self).name
-        if codebook_name == "fitq":
-            return self._validate_fitq(allow_meta=True)  # FITQ t2p5: 2.5 (40 int16 per tile)
+        codebook = stored_codebook(self)
+        codebook_name = codebook.name
+        if codebook.marker_suffix == "fitq":
+            return self._validate_fitq(allow_meta=True).rate  # FITQ t2p5: 2.5 (40 int16 per tile)
         width = int(trellis.shape[-1])
         if codebook_name == "mul1" and width in (24, 40, 56):
             return width / 16.0
@@ -409,11 +411,12 @@ class ExllamaV3TorchLinear(nn.Module):
         # derives the same value from this dimension.
         # FITQ tiles are 16 * rate int16, which for t2p5 (2.5 bits) is 40: not a multiple of 16. The FITQ
         # validator (`_validate_fitq`) owns that width check.
-        codebook_name = stored_codebook(self).name if trellis is not None else None
-        fitq = codebook_name == "fitq"
+        codebook = stored_codebook(self) if trellis is not None else None
+        codebook_name = None if codebook is None else codebook.name
+        fitq = codebook is not None and codebook.marker_suffix == "fitq"
         if fitq:
             from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
-            width_ok = int(trellis.shape[-1]) in TILE_WIDTHS.values()
+            width_ok = int(trellis.shape[-1]) in TILE_WIDTHS
         elif codebook_name == "mul1":
             width = int(trellis.shape[-1])
             width_ok = (width % 16 == 0) or (width in (24, 40, 56))
@@ -545,7 +548,7 @@ class ExllamaV3TorchLinear(nn.Module):
             raise RuntimeError(f"EXL3 module `{self.name}` has not been materialized from checkpoint tensors yet.")
 
         codebook = self._codebook_name()
-        if codebook == "fitq":
+        if stored_codebook(self).marker_suffix == "fitq":
             # FITQ tiles decode straight to the rotated weight (docs/exl3-fitq-layout.md): no 16-bit state LUT.
             from ..exllamav3.modules.quant.exl3_lib.fitq import reconstruct_rotated
 
@@ -553,7 +556,7 @@ class ExllamaV3TorchLinear(nn.Module):
             srow = getattr(self, "fitq_srow")
             end = int(trellis.shape[1]) if tile_n_end is None else tile_n_end
             return reconstruct_rotated(
-                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16]
+                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16], self._validate_fitq()
             ).contiguous()
 
         encoded = self._unpack_indices(tile_n_start, tile_n_end)
@@ -730,8 +733,8 @@ class ExllamaV3TorchLinear(nn.Module):
         if mul1_multiplier is not None:
             entry["mul1_multiplier"] = mul1_multiplier
 
-        if stored_codebook(self).name == "fitq":
-            entry["codebook"] = get_codebook("fitq").code(self._validate_fitq(allow_meta=True))
+        if stored_codebook(self).marker_suffix == "fitq":
+            entry["codebook"] = self._validate_fitq(allow_meta=True).name
 
         return entry
 

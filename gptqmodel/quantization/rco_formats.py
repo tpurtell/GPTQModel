@@ -317,7 +317,9 @@ class EXL3FormatAdapter(RCOFormatAdapter):
 
     def __init__(self, qcfg, widths=None):
         super().__init__(qcfg)
-        if qcfg.codebook == "fitq":
+        from ..exllamav3.modules.quant.exl3_lib.codebooks import get_codebook
+
+        if get_codebook(qcfg.codebook).marker_suffix == "fitq":
             raise RCOFormatError(
                 "EXL3 RCO does not support FITQ: its staged widths and "
                 "marker/row-scale storage costs are not implemented"

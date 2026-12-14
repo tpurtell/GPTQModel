@@ -22,6 +22,9 @@ import torch
 from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
 
 
+# SyAv codes by rate. FITQp writes t2p5 only; t2 / t3 are the codes earlier versions wrote at 2 / 3 bits, still
+# decoded by their marker, and encoded here through the code-table argument.
+SYAV = {2: F.SYAV_CODES["t2"], 2.5: F.SYAV_CODES["t2p5"], 3: F.SYAV_CODES["t3"]}
 GOLD = json.loads((Path(__file__).parent / "data" / "fitq" / "mc_fitq_syav_golden.json").read_text())
 M32 = 0xFFFFFFFF
 K_SPEC = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
@@ -164,20 +167,20 @@ def test_all_zero_stream_and_random_streams(name):
 
 @pytest.mark.parametrize("bits", [2, 2.5, 3])
 def test_mc_tile_is_the_stream(bits):
-    code = F.CODES[bits]
+    code = SYAV[bits]
     gold = GOLD["decode"][code.name]
     tile = _arr(gold["tile_int16_b64"], np.int16)
-    assert tile.numel() == F.tile_width(bits) == 16 * bits and 32 * bits == 4 * code.words  # K bits/weight, W words
+    assert tile.numel() == SYAV[bits].tile_width == 16 * bits and 32 * bits == 4 * code.words  # K bits/weight, W words
     words = [int(w, 16) for w in gold["fitq_words_hex"]]
     assert words == _xorshift(code.words)
     T = [w & M32 for w in tile.view(torch.int32).to(torch.int64).tolist()]
     assert T == words  # docs/exl3-fitq-layout.md 3.3: T[w] = stream word w
     expected = _arr(gold["q_u8_b64"], np.uint8).tolist()
     assert _spec_decode_ring(T, code.kS, 256) == expected == _doc_decode_tile(T, code.kS)
-    assert F.decode_tiles(tile).tolist() == expected
+    assert F.decode_tiles(tile, code).tolist() == expected
     g = torch.Generator().manual_seed(code.kS)
-    rnd = torch.randint(-32768, 32768, (3, 5, F.tile_width(bits)), generator=g).to(torch.int16)
-    dec = F.decode_tiles(rnd)
+    rnd = torch.randint(-32768, 32768, (3, 5, SYAV[bits].tile_width), generator=g).to(torch.int16)
+    dec = F.decode_tiles(rnd, code)
     for a in range(3):
         for b in range(5):
             Tr = [w & M32 for w in rnd[a, b].view(torch.int32).to(torch.int64).tolist()]
@@ -186,12 +189,12 @@ def test_mc_tile_is_the_stream(bits):
 
 @pytest.mark.parametrize("bits", [2.5, 3])
 def test_reconstruct_rotated_value_arithmetic(bits):
-    code = F.CODES[bits]
+    code = SYAV[bits]
     words = torch.tensor(_xorshift(code.words), dtype=torch.int64)
-    tile = F._words_to_trellis(words).reshape(1, 1, F.tile_width(bits))
+    tile = F._words_to_trellis(words).reshape(1, 1, SYAV[bits].tile_width)
     srow = torch.tensor([0x3555] * 16, dtype=torch.int16).view(torch.float16)
-    w = F.reconstruct_rotated(tile, srow)
-    q = F.decode_tiles(tile).reshape(-1).tolist()
+    w = F.reconstruct_rotated(tile, srow, code)
+    q = F.decode_tiles(tile, code).reshape(-1).tolist()
     s, c, u = np.float32(float(srow[0])), np.float32(code.centre), np.float32(code.unit)
     expect = torch.tensor([((np.float32(v) - c) * u) * s for v in q], dtype=torch.float32)
     perm = F._untile(torch.arange(256).reshape(1, 1, 256))
@@ -212,9 +215,9 @@ def test_cpu_encoder_matches_fitq_reference_encoder(name, keep):
     assert torch.equal(F.decode_fitq_words(words, code).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
     for i in range(words.shape[0]):
         assert F.decode_fitq_words(words[i], code).tolist() == _spec_decode_ring(words[i].tolist(), code.kS, 256)
-    tile = F._words_to_trellis(F.interleave_words(words, code.bits))
-    assert tile.shape[-1] == F.tile_width(code.bits)
-    assert torch.equal(F.decode_tiles(tile).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
+    tile = F._words_to_trellis(F.interleave_words(words, code))
+    assert tile.shape[-1] == code.tile_width
+    assert torch.equal(F.decode_tiles(tile, code).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
 
 
 @pytest.mark.parametrize("name", ["t2", "t3"])
@@ -253,7 +256,7 @@ def test_encoder_rejects_non_finite_targets():
     X = torch.zeros(2, 64, 4)
     X[1, 5, 2] = float("nan")
     with pytest.raises(RuntimeError, match="non-finite"):
-        F.encode_tiles(X, F.CODES[3], 8)
+        F.encode_tiles(X, SYAV[3], 8)
 
 
 def _synthetic(seed=0, n=256, rows=4096):
@@ -273,14 +276,14 @@ ROUND_TRIP_BARS = {2: (5e-2, 3.5e-1), 2.5: (2.5e-2, 1.6e-1), 3: (1.2e-2, 9e-2)}
 @pytest.mark.parametrize("bits", [2, 2.5, 3])
 def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     W, raw = _synthetic(n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, device="cpu", keep=64)
+    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, device="cpu", keep=64, codes=SYAV)
     assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tensors["trellis"].shape == (8, 8, 16 * bits) and tensors["trellis"].dtype == torch.int16
-    assert int(tensors["fitq"]) == F.code_id(bits) and tensors["fitq"].dtype == torch.int32
-    assert F.validate_fitq_tensors(tensors) == bits
+    assert int(tensors["fitq"]) == SYAV[bits].code_id and tensors["fitq"].dtype == torch.int32
+    assert F.validate_fitq_tensors(tensors) is SYAV[bits]
     m = metrics["proj"]
-    assert m["codebook"] == F.CODEBOOK_NAMES[bits] and m["hessian_metric_status"] == "ok" and m["fitq_keep"] == 64
+    assert m["codebook"] == SYAV[bits].name and m["hessian_metric_status"] == "ok" and m["fitq_keep"] == 64
 
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
 
@@ -293,18 +296,19 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     assert rel < ROUND_TRIP_BARS[bits][0] and nmse < ROUND_TRIP_BARS[bits][1]
     # every tile is a tail-biting stream: its decode reproduces the tile values the LDLQ used
     words = F._trellis_to_words(tensors["trellis"])
-    states = F.syav_stream_states(words, F.CODES[bits])
-    assert F.check_tailbiting(states.reshape(-1, 64), F.CODES[bits])
+    states = F.syav_stream_states(words, SYAV[bits])
+    assert F.check_tailbiting(states.reshape(-1, 64), SYAV[bits])
 
 
 def test_default_keep_is_fitqs_default_effort():
-    assert (F._default_keep(2), F._default_keep(3), F._default_keep(4), F._default_keep(6)) == (2048, 128, 1024, 1024)
-    assert F.SYAV_CODES["t2p5"].default_keep == F._default_keep(2.5) == 512
+    assert [SYAV[b].default_keep for b in (2, 2.5, 3)] == [2048, 512, 128]
+    assert (F.T4.default_keep, F.T6.default_keep) == (1024, 1024)
+    assert all(code.default_keep == 2048 for code in (F.Q2K2, F.Q2K3, F.Q3K2, F.Q3K3))
 
 
 def test_lockstep_ldlq_equals_one_matrix_at_a_time():
     g = torch.Generator().manual_seed(11)
-    code = F.CODES[3]
+    code = SYAV[3]
     Ws = [torch.randn(128, 128, generator=g) * 0.02 for _ in range(2)]
     Ls = [torch.randn(128, 128, generator=g).tril(-1) * 0.05 for _ in range(2)]
     many = F._ldlq_syav_many([w.clone() for w in Ws], Ls, code, 16)
@@ -317,20 +321,22 @@ def test_lockstep_ldlq_equals_one_matrix_at_a_time():
 
 
 def test_code_ids_and_tile_widths():
-    """docs/exl3-fitq-layout.md 2.1: the marker is the code id (K, or 10 * K for a non-integer rate), each code has
-    its own 16 * K int16 tile, and no width is ever truncated (2.5 is t2p5, not t2)."""
-    assert F.CODE_IDS == {2: 2, 2.5: 25, 3: 3, 4: 4, 6: 6, 8: 8}
-    assert F.TILE_WIDTHS == {2: 32, 2.5: 40, 3: 48, 4: 64, 6: 96, 8: 128}
-    assert len(set(F.CODE_IDS.values())) == len(set(F.TILE_WIDTHS.values())) == 6
-    assert F.fitq_bits(2.0) == 2 and isinstance(F.fitq_bits(2.0), int) and F.fitq_bits(2.5) == 2.5
-    assert F.codebook_name(2.5) == "fitq_t2p5" and F.bits_of_code_id(25) == 2.5 and F.bits_of_tile_width(40) == 2.5
+    """docs/exl3-fitq-layout.md 2.1: the marker is the code id, each code has its own 16 * rate int16 tile, and no
+    width is ever truncated (2.5 is t2p5, not t2). 32- and 48-int16 tiles are shared by SyAv and Q codes, so only
+    the marker names their code."""
+    assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033]
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 4: 4, 6: 6, 8: 8}
+    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 4: 64, 6: 96, 8: 128}
+    assert {b: c.code_id for b, c in F.Q2_CODES.items()} == {2: 1022, 3: 1023}
+    assert F.TILE_WIDTHS == {32, 40, 48, 64, 96, 128}
+    assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
+    assert F.code_for_width(2.5).name == "fitq_t2p5" and F.code_of_id(25) is SYAV[2.5]
+    assert F.code_for_width(2, F.Q2_CODES) is F.Q2K2
     for bad in (2.4, 5, 25, True, "2.5", None):
         with pytest.raises(ValueError):
-            F.fitq_bits(bad)
+            F.code_for_width(bad)
     with pytest.raises(ValueError):
-        F.bits_of_code_id(5)
-    with pytest.raises(ValueError):
-        F.bits_of_tile_width(16)
+        F.code_of_id(5)
 
 
 def test_registry_widths_and_validation():
@@ -339,29 +345,32 @@ def test_registry_widths_and_validation():
     fitq = cb.get_codebook("fitq")
     assert fitq.supports(2) and fitq.supports(2.5) and fitq.supports(3)
     assert not fitq.supports(5) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
-    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_t2", "fitq_t2p5", "fitq_t3")
-    assert int(fitq.marker_tensors(3)["fitq"]) == 3 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
+    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_t2p5", "fitq_q3k3")
+    assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
     assert fitq.marker(2.5) == ("fitq", 25) and fitq.tile_width(2.5) == 40
     W, raw = _synthetic(seed=3, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, device="cpu", keep=16)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, device="cpu", keep=16, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
-    assert F.validate_fitq_tensors(tensors) == 2
-    bad = dict(tensors, fitq=torch.tensor(3, dtype=torch.int32))
-    with pytest.raises(ValueError, match="does not match the packed width"):
-        F.validate_fitq_tensors(bad)
+    assert F.validate_fitq_tensors(tensors) is SYAV[2]
+    # the same 32-int16 tiles under a Q marker are a Q code: the marker, not the width, names the code
+    assert F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(1032, dtype=torch.int32))) is F.Q3K2
+    with pytest.raises(ValueError, match="has 48-int16 tiles, not 32"):
+        F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(3, dtype=torch.int32)))
     # a 40-int16 (t2p5) tile needs marker 25, and marker 25 needs a 40-int16 tile
     bad = dict(tensors, trellis=torch.zeros(8, 8, 40, dtype=torch.int16))
-    with pytest.raises(ValueError, match="does not match the packed width K=2.5"):
+    with pytest.raises(ValueError, match="has 32-int16 tiles, not 40"):
         F.validate_fitq_tensors(bad)
-    assert F.validate_fitq_tensors(dict(bad, fitq=torch.tensor(25, dtype=torch.int32))) == 2.5
-    with pytest.raises(ValueError, match="does not match the packed width K=2 "):
+    assert F.validate_fitq_tensors(dict(bad, fitq=torch.tensor(25, dtype=torch.int32))).rate == 2.5
+    with pytest.raises(ValueError, match="has 40-int16 tiles, not 32"):
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(25, dtype=torch.int32)))
+    with pytest.raises(ValueError, match="not a FITQ code id"):
+        F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(5, dtype=torch.int32)))
     for width in (16, 36, 44, 80):
         with pytest.raises(ValueError, match="trellis"):
             F.validate_fitq_tensors(dict(tensors, trellis=torch.zeros(8, 8, width, dtype=torch.int16)))
         with pytest.raises(ValueError):
-            F.decode_tiles(torch.zeros(1, 1, width, dtype=torch.int16))
-    assert F.decode_tiles(torch.zeros(1, 1, 40, dtype=torch.int16)).tolist() == [[[0] * 256]]
+            F.decode_tiles(torch.zeros(1, 1, width, dtype=torch.int16), SYAV[2.5])
+    assert F.decode_tiles(torch.zeros(1, 1, 40, dtype=torch.int16), SYAV[2.5]).tolist() == [[[0] * 256]]
 
 
 def test_t2p5_end_to_end_through_the_core_and_module_readers():
@@ -573,7 +582,7 @@ def test_cuda_kernel_equals_reference_and_golden(name):
 def test_cuda_ldlq_kernel_equals_torch_rule_and_lockstep(bits):
     """On CUDA the block LDLQ with the vendored kernel equals the same LDLQ with the torch rule, and the lockstep
     run equals one matrix at a time. (CPU and CUDA runs differ legitimately: the feedback GEMMs round per device.)"""
-    code = F.CODES[bits]
+    code = SYAV[bits]
     g = torch.Generator().manual_seed(5)
     Ws = [torch.randn(256, 256, generator=g) * 0.02 for _ in range(2)]
     Ls = [torch.randn(256, 256, generator=g).tril(-1).cuda() * 0.05 for _ in range(2)]
@@ -584,7 +593,7 @@ def test_cuda_ldlq_kernel_equals_torch_rule_and_lockstep(bits):
         assert torch.equal(q, q1) and torch.equal(trellis, t1) and torch.equal(srow, s1)
         assert torch.equal(q, q2) and torch.equal(trellis, t2) and torch.equal(srow, s2)
     W, raw = _synthetic(n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, device="cuda:0", keep=64)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, device="cuda:0", keep=64, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
-    assert F.validate_fitq_tensors(tensors) == bits
+    assert F.validate_fitq_tensors(tensors) is SYAV[bits]
     assert metrics["p"]["hessian_weighted_relative_error"] < ROUND_TRIP_BARS[bits][0]

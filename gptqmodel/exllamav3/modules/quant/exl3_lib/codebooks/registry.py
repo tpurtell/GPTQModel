@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Iterable
 
+import torch
+
 from .base import Codebook
 
 
@@ -106,20 +108,25 @@ def codebook_for_quant_args(quant_args: dict) -> Codebook:
 
 
 def _select_shared_marker_owner(owners: list[Codebook], tensors: Mapping) -> Codebook:
-    marker_suffix = owners[0].marker_suffix
-    marker = tensors.get(marker_suffix) if marker_suffix is not None else None
+    """The owner of a stored marker value among codebooks that share its suffix. A marker that is not stored as
+    one materialized int32 (metadata only) cannot name its writer: the family's first codebook stands for it, and
+    the family's own validator decides what the tensors are."""
+    marker = tensors.get(owners[0].marker_suffix)
     if (
-        marker is not None
-        and hasattr(marker, "device")
-        and getattr(marker.device, "type", None) != "meta"
-        and getattr(marker, "numel", lambda: 0)() == 1
-        and str(getattr(marker, "dtype", "")).endswith("int32")
+        not isinstance(marker, torch.Tensor)
+        or marker.device.type == "meta"
+        or marker.numel() != 1
+        or marker.dtype != torch.int32
     ):
-        cid = int(marker.reshape(()).item())
-        for owner in owners:
-            if cid in _marker_values(owner):
-                return owner
-    return owners[0]
+        return owners[0]
+    value = int(marker.reshape(()).item())
+    for owner in owners:
+        if value in _marker_values(owner):
+            return owner
+    raise ValueError(
+        f"no EXL3 codebook claims `{owners[0].marker_suffix}` marker value {value} "
+        f"({', '.join(f'{o.name}: {sorted(_marker_values(o))}' for o in owners)})"
+    )
 
 
 def codebook_for_tensors(names: Iterable[str]) -> Codebook:
@@ -128,10 +135,10 @@ def codebook_for_tensors(names: Iterable[str]) -> Codebook:
     set that lost its marker but kept an extra tensor reaches that codebook's
     own (fail-closed) checks instead of decoding as the unmarked codebook.
 
-    When multiple codebooks share a ``marker_suffix`` (disambiguated by marker
-    code id) and ``names`` is a tensor mapping, the scalar marker value selects
-    the specific codebook; name-only lookups and missing/unrecognized marker
-    values resolve to the family's first registered codebook."""
+    When several codebooks share a ``marker_suffix`` (disjoint marker values),
+    pass the tensors as a mapping: the stored marker value selects the writer.
+    A name-only lookup (or a metadata-only marker) resolves to the family's
+    first codebook."""
     tensor_map = names if isinstance(names, Mapping) else None
     key_set = set(names.keys()) if tensor_map is not None else set(names)
     owners = [c for c in _CODEBOOKS.values() if key_set.intersection(_suffixes(c))]

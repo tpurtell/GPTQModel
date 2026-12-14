@@ -41,11 +41,11 @@ def main():
 
     for bits in (4, 6):
         words = torch.tensor(xorshift(8 * bits), dtype=torch.int64)
-        tile = F._words_to_trellis(F.interleave_words(words, bits))
-        gold["decode"][F.CODEBOOK_NAMES[bits]] = {
+        tile = F._words_to_trellis(F.interleave_words(words, F.FITQP_CODES[bits]))
+        gold["decode"][F.FITQP_CODES[bits].name] = {
             "fitq_words_hex": [f"{w:08X}" for w in words.tolist()],
             "tile_int16_b64": b64(tile),
-            "q_u8_b64": b64(F.decode_fitq_words(words, F.CODES[bits])),
+            "q_u8_b64": b64(F.decode_fitq_words(words, F.FITQP_CODES[bits])),
         }
     u = torch.tensor([w & 0xFF for w in xorshift(256)], dtype=torch.uint8)
     gold["decode"]["fitq_plain8"] = {"tile_int16_b64": b64(u.view(torch.int16)),
@@ -57,10 +57,10 @@ def main():
     gold["encode"]["x_f32_b64"] = b64(X)
     for bits in (4, 6):
         for keep in (64, 1024):
-            ref = F.encode_tiles(X.cuda(), F.CODES[bits], keep, reference=True)
-            fast = F.encode_tiles(X.cuda(), F.CODES[bits], keep)
+            ref = F.encode_tiles(X.cuda(), F.FITQP_CODES[bits], keep, reference=True)
+            fast = F.encode_tiles(X.cuda(), F.FITQP_CODES[bits], keep)
             assert torch.equal(ref, fast) and F.check_tailbiting(ref)
-            gold["encode"][f"{F.CODEBOOK_NAMES[bits]}_keep{keep}"] = b64(ref)
+            gold["encode"][f"{F.FITQP_CODES[bits].name}_keep{keep}"] = b64(ref)
 
     sys.path.insert(0, a.fitq_src)
     from fitq.convert.quantizers import Plain8Quantizer

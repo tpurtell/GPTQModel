@@ -113,7 +113,7 @@ def _codebooks():
 
 def test_builtin_codebooks_and_markers():
     cb = _codebooks()
-    assert cb.codebook_names() == ("3inst", "mcg", "mul1", "fitq")
+    assert cb.codebook_names() == ("3inst", "mcg", "mul1", "fitq", "fitqq2")
     assert cb.codebook_tensor_suffixes() == ("mcg", "mul1", "fitq", "fitq_srow")
     assert cb.get_codebook("3inst").marker(4) is None
     assert cb.get_codebook("mcg").marker(4) == ("mcg", 0xCBAC1FED)

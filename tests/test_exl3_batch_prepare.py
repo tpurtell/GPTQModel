@@ -167,7 +167,8 @@ def test_fitq_uses_batched_private_factors():
     inputs = torch.randn(2, 128, 128, generator=torch.Generator().manual_seed(42))
     captures = [_capture(torch.eye(128)) for _ in inputs]
     arguments = [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True) for _ in captures]
-    states = [fitq._fitq_prepare(w, d, a, defer_factor=True) for w, d, a in zip(inputs, captures, arguments)]
+    code = fitq.code_for_width(3)
+    states = [fitq._fitq_prepare(w, d, a, code, defer_factor=True) for w, d, a in zip(inputs, captures, arguments)]
     Q._prefactor_private(captures, [s["su"] for s in states], arguments)
     for state, data, args in zip(states, captures, arguments):
         assert data["finalized"]
@@ -251,7 +252,7 @@ def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
 
     # Admit the Torch CPU encoder to the same chunk path as the native CUDA encoder.
     if device == "cpu":
-        monkeypatch.setattr(fitq, "_batch_key", lambda w, a: (4, 2, 128, 128, "cpu"))
+        monkeypatch.setattr(fitq, "_batch_key", lambda w, a, codes: (4, 2, 128, 128, "cpu"))
     gen = torch.Generator().manual_seed(53)
     weights = torch.randn(2, 128, 128, generator=gen).to(device)
     captures = [_capture(torch.eye(128, device=device)) for _ in weights]
@@ -260,6 +261,6 @@ def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
     results = fitq.quantize_fitq_many(list(zip(weights, captures, args)), max_batch_bytes=1 << 22)
     for index, (_, _, packed) in enumerate(results):
         assert args[index]["q_fallback"] == bool(index)
-        for key in ("suh", "svh"):
-            assert (packed[key].abs() == 1).all()
-            assert torch.equal(packed[key], results[0][2][key])
+        assert (packed["svh"].abs() == 1).all() and torch.equal(packed["svh"], results[0][2]["svh"])
+        # suh: the shared sign stream times each matrix's own input scales
+        assert torch.equal(packed["suh"].sign(), results[0][2]["suh"].sign())

@@ -65,7 +65,7 @@ def main():
     for name in ("t2", "t2p5", "t3"):
         code = F.SYAV_CODES[name]
         words = torch.tensor(xorshift(code.words), dtype=torch.int64)
-        tile = F._words_to_trellis(F.interleave_words(words, code.bits))
+        tile = F._words_to_trellis(F.interleave_words(words, code))
         gold["decode"][code.name] = {
             "fitq_words_hex": [f"{w:08X}" for w in words.tolist()],
             "tile_int16_b64": b64(tile),

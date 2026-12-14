@@ -49,11 +49,11 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
     if marked is None or inputs % 128 or set(packed) != names:
         raise ValueError(f"expected 128-aligned input and standard EXL3 {codebook.upper()} tensors")
     trellis, suh, svh, marker = (packed[k] for k in ("trellis", "suh", "svh", marked.marker_suffix))
-    fitq = marked.name == "fitq"
+    fitq = marked.marker_suffix == "fitq"
     widths = tuple(range(16, 129, 16))
     if fitq:
         from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
-        widths = tuple(TILE_WIDTHS.values())  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
+        widths = tuple(sorted(TILE_WIDTHS))  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
     elif marked.name == "mul1":
         widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
@@ -64,19 +64,19 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
     if fitq:
-        from ..exllamav3.modules.quant.exl3_lib.fitq import bits_of_tile_width
-        bits = bits_of_tile_width(int(trellis.shape[-1]))
-    elif int(trellis.shape[-1]) % 16 != 0:
-        bits = int(trellis.shape[-1]) / 16.0
+        # The marker names the FITQ code; the declared codebook must own it (FITQp also owns the SyAv t2 / t3 ids
+        # that earlier versions wrote).
+        code = validate_fitq_tensors(packed)
+        if code.code_id not in marked.marker_values:
+            raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
+        bits = code.rate
     else:
-        bits = int(trellis.shape[-1] // 16)
-    if not marked.supports(bits) or int(marker.reshape(()).view(torch.uint32).item()) != marked.marker(bits)[1]:
-        raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
-    if fitq:
-        validate_fitq_tensors(packed)
-    elif marked.name in ("fitqq2", "fitqq3"):
-        from ..exllamav3.modules.quant.exl3_lib.fitq_split_exp import CODEBOOK_NAME_TO_VALUE, validate_split_exp_tensors
-        validate_split_exp_tensors(packed, expected_value=CODEBOOK_NAME_TO_VALUE[marked.name])
+        if int(trellis.shape[-1]) % 16 != 0:
+            bits = int(trellis.shape[-1]) / 16.0
+        else:
+            bits = int(trellis.shape[-1] // 16)
+        if not marked.supports(bits) or int(marker.reshape(()).view(torch.uint32).item()) != marked.marker(bits)[1]:
+            raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")
     if outputs != stored_outputs and bool(torch.count_nonzero(svh[outputs:])):

@@ -79,7 +79,7 @@ def _spec_decode_tile(T, bits):
 
 @pytest.mark.parametrize("bits", [4, 6])
 def test_decode_matches_fitq_spec_vectors(bits):
-    vec, code = SPEC_VECTORS[bits], F.CODES[bits]
+    vec, code = SPEC_VECTORS[bits], F.FITQP_CODES[bits]
     words = torch.tensor(_xorshift(8 * bits), dtype=torch.int64)
     q = F.decode_fitq_words(words, code).tolist()
     assert q[:64] == vec["q64"]
@@ -95,7 +95,8 @@ def test_decode_matches_fitq_spec_vectors(bits):
 
 @pytest.mark.parametrize("bits", [4, 6])
 def test_mc_tile_layout_matches_spec_decoder(bits):
-    gold = GOLD["decode"][F.CODEBOOK_NAMES[bits]]
+    code = F.FITQP_CODES[bits]
+    gold = GOLD["decode"][code.name]
     tile = _arr(gold["tile_int16_b64"], np.int16)
     assert tile.numel() == 16 * bits
     words = [int(w, 16) for w in gold["fitq_words_hex"]]
@@ -109,10 +110,10 @@ def test_mc_tile_layout_matches_spec_decoder(bits):
             assert (T[3 * j], T[3 * j + 1], T[3 * j + 2]) == (words[j], words[16 + 2 * j], words[17 + 2 * j])
     expected = _arr(gold["q_u8_b64"], np.uint8).tolist()
     assert _spec_decode_tile(T, bits) == expected
-    assert F.decode_tiles(tile).tolist() == expected
+    assert F.decode_tiles(tile, code).tolist() == expected
     g = torch.Generator().manual_seed(bits)
     rnd = torch.randint(-32768, 32768, (3, 5, 16 * bits), generator=g).to(torch.int16)
-    dec = F.decode_tiles(rnd)
+    dec = F.decode_tiles(rnd, code)
     for a in range(3):
         for b in range(5):
             Tr = [w & M32 for w in rnd[a, b].view(torch.int32).to(torch.int64).tolist()]
@@ -122,11 +123,11 @@ def test_mc_tile_layout_matches_spec_decoder(bits):
 def test_plain8_tile_and_value_arithmetic():
     gold = GOLD["decode"]["fitq_plain8"]
     tile = _arr(gold["tile_int16_b64"], np.int16)
-    q = F.decode_tiles(tile)
+    q = F.decode_tiles(tile, F.PLAIN8)
     assert q.tolist() == _arr(gold["q_i16_b64"], np.int16).tolist()
     assert q.tolist() == [b - 128 for b in tile.numpy().tobytes()]   # byte p of the tile is value p
     srow = torch.tensor([0x3555] * 16, dtype=torch.int16).view(torch.float16)
-    w = F.reconstruct_rotated(tile.reshape(1, 1, 128), srow)
+    w = F.reconstruct_rotated(tile.reshape(1, 1, 128), srow, F.PLAIN8)
     s = float(srow[0])
     perm = F._untile(torch.arange(256).reshape(1, 1, 256))
     expect = torch.tensor([np.float32(s) * np.float32(v) for v in q.tolist()], dtype=torch.float32)[perm]
@@ -149,7 +150,7 @@ def test_tile_order_is_tensor_core_perm():
 @pytest.mark.parametrize("bits", [4, 6])
 @pytest.mark.parametrize("keep", [64, 1024])
 def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
-    code = F.CODES[bits]
+    code = F.FITQP_CODES[bits]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
     gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
     states = F.encode_tiles(X, code, keep)
@@ -158,14 +159,14 @@ def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
     # states -> FITQ stream -> FITQ reference decode == the encoder's own values
     words = F.states_to_fitq_words(states, code)
     assert torch.equal(F.decode_fitq_words(words, code).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
-    tile = F._words_to_trellis(F.interleave_words(words, bits))
-    assert torch.equal(F.decode_tiles(tile).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
+    tile = F._words_to_trellis(F.interleave_words(words, code))
+    assert torch.equal(F.decode_tiles(tile, code).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_encoder_fast_equals_reference_and_golden(bits):
-    code = F.CODES[bits]
+    code = F.FITQP_CODES[bits]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
     for keep in (64, 1024):
         gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
@@ -232,11 +233,16 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
-    assert int(tensors["fitq"]) == bits and tensors["fitq"].dtype == torch.int32
+    assert int(tensors["fitq"]) == F.FITQP_CODES[bits].code_id and tensors["fitq"].dtype == torch.int32
     assert tensors["fitq_srow"].dtype == torch.float16 and tensors["fitq_srow"].shape == (256,)
-    assert bool((tensors["suh"].abs() == 1).all()) and bool((tensors["svh"].abs() == 1).all())
+    # suh holds the signs times the input-channel scales (unit RMS); svh stays signs
+    assert bool((tensors["svh"].abs() == 1).all())
+    scales = tensors["suh"].float().abs()
+    assert bool((scales >= F.SCALE_FLOOR).all()) and not bool((scales == 1).all())
+    assert float(scales.square().mean()) == pytest.approx(1.0, rel=1e-2)
+    assert metrics["proj"]["fitq_input_scales"] == "matrix"
     m = metrics["proj"]
-    assert m["codebook"] == F.CODEBOOK_NAMES[bits] and m["hessian_metric_status"] == "ok"
+    assert m["codebook"] == F.FITQP_CODES[bits].name and m["hessian_metric_status"] == "ok"
 
     # the packed tensors alone reproduce the quantizer's reported error
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
@@ -262,9 +268,9 @@ def test_torch_linear_decodes_fitq(bits):
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
 
     tensors = _packed(bits)
-    assert F.validate_fitq_tensors(tensors) == bits
+    assert F.validate_fitq_tensors(tensors).rate == bits
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
-    assert layer.tensor_storage_entry()["codebook"] == F.CODEBOOK_NAMES[bits]
+    assert layer.tensor_storage_entry()["codebook"] == F.FITQP_CODES[bits].name
     ref = reconstruct_exl3_tensors(tensors, device="cpu")
     assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
     x = torch.randn(3, 128)
@@ -279,7 +285,7 @@ def test_fitq_storage_entry_meta_shell(bits):
     # Metadata-only shells have no storage values; use the documented layout,
     # not fabricated materialized quantized values.
     stored_tensors = {
-        "p.trellis": {"shape": [8, 8, F.tile_width(bits)], "torch_dtype": "int16"},
+        "p.trellis": {"shape": [8, 8, F.FITQP_CODES[bits].tile_width], "torch_dtype": "int16"},
         "p.suh": {"shape": [128], "torch_dtype": "float16"},
         "p.svh": {"shape": [128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
@@ -291,7 +297,7 @@ def test_fitq_storage_entry_meta_shell(bits):
         entry = layer.tensor_storage_entry()
         assert entry["stored_tensors"] == stored_tensors
         assert entry["bits_per_weight"] == bits
-        assert entry["codebook"] == F.CODEBOOK_NAMES[bits]
+        assert entry["codebook"] == F.FITQP_CODES[bits].name
         with pytest.raises(ValueError, match="not materialized"):
             F.validate_fitq_tensors(dict(layer.named_buffers()))
         # Every metadata part is still subject to dtype and shape checks.
@@ -338,7 +344,7 @@ def test_fitq_meta_storage_validation_is_not_materialized_validation():
         assert shell.tensor_storage_entry() == entry
         # A metadata lookup must not cache a successful check of values.
         shell.fitq = packed["fitq"] + 2
-        with pytest.raises(ValueError, match="does not match the packed width"):
+        with pytest.raises(ValueError, match="-int16 tiles, not"):
             shell.tensor_storage_entry()
 
 
@@ -390,8 +396,9 @@ def _malformed():
         "srow dtype": edit("fitq_srow", lambda x: x.float()),
         "srow shape": edit("fitq_srow", lambda x: x[:-1]),
         "srow missing": lambda t: t.pop("fitq_srow"),
-        "suh scale": edit("suh", poke(0, 0.5)),
-        "suh zero": edit("suh", poke(0, 0.0)),
+        "suh nan": edit("suh", poke(0, float("nan"))),
+        "suh inf": edit("suh", poke(0, float("inf"))),
+        "suh dtype": edit("suh", lambda x: x.float()),
         "suh shape": edit("suh", lambda x: x[:-16]),
         "svh scale": edit("svh", poke(0, 2.0)),
         "svh dtype": edit("svh", lambda x: x.float()),
@@ -452,7 +459,7 @@ def test_fitq_is_a_registry_codebook():
     assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq"}) is fitq
     assert (fitq.marker_suffix, fitq.extra_suffixes) == ("fitq", ("fitq_srow",))
     assert [bits for bits in range(10) if fitq.supports(bits)] == [2, 3, 4, 6, 8] and not fitq.supports(True)
-    assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_t2", "fitq_t3", "fitq_t4", "fitq_t6", "fitq_plain8"]
+    assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_q3k2", "fitq_q3k3", "fitq_t4", "fitq_t6", "fitq_plain8"]
     assert EXL3Config(bits=6, codebook="fitq").codebook == "fitq"
     for bits in (4, 6, 8):
         marker = fitq.marker_tensors(bits)["fitq"]
@@ -479,7 +486,7 @@ def test_fitq_is_a_registry_codebook():
 def test_cuda_operands_are_checked_before_launch():
     from gptqmodel.exllamav3.ext import exllamav3_ext as ext
 
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     X = torch.randn(4, 64, 4, device="cuda")
     z = torch.zeros(4, dtype=torch.int32, device="cuda")
     e = torch.empty(0, dtype=torch.int32, device="cuda")
@@ -503,7 +510,7 @@ def test_cuda_operands_are_checked_before_launch():
 
 
 def test_encode_tiles_batch_contract_cpu():
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     empty = torch.empty(0, 64, 4, dtype=torch.float32)
     out_empty = F.encode_tiles_batch(empty, code, 64, segments=[])
     assert out_empty.shape == (0, 64) and out_empty.dtype == torch.int64
@@ -525,7 +532,7 @@ def test_encode_tiles_batch_contract_cpu():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
-    code = F.CODES[bits]
+    code = F.FITQP_CODES[bits]
     g = torch.Generator().manual_seed(20261208 + bits)
     # Cover small (B <= sm_count), medium, and persistent-CTA (B > nres) batches plus tie-heavy tiles.
     X = torch.cat([
@@ -559,7 +566,7 @@ def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_persistent_ldlq_exact(bits):
     """Exercise persistent-CTA dynamic tile work-stealing in fused LDLQ (B > nres on both SM121 and SM120)."""
-    code = F.CODES[bits]
+    code = F.FITQP_CODES[bits]
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
     # On 48-SM SM121 nres=96 and on 188-SM SM120 nres=376; B >= max(512, 2*sm_count + 64) forces persistent=1.
     B = max(512, sm_count * 2 + 64)
@@ -585,7 +592,7 @@ def test_cuda_persistent_ldlq_exact(bits):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
 def test_cuda_nonfinite_targets_raise(bad_val):
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     g = torch.Generator().manual_seed(20261210)
     X = torch.randn(8, 64, 4, generator=g).cuda()
     X[5, 19, 2] = bad_val
@@ -605,7 +612,7 @@ def test_cuda_nonfinite_targets_raise(bad_val):
 def test_cuda_large_magnitude_retry_path():
     from gptqmodel.exllamav3.ext import exllamav3_ext as ext
 
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     g = torch.Generator().manual_seed(20261211)
     X = torch.randn(8, 64, 4, generator=g).cuda()
     # Recoverable >1e15 target: triggers fitq_beam.cu X_LIMIT retry while squared error (~4e30) stays finite in fp32.
@@ -661,7 +668,7 @@ def test_cuda_large_magnitude_retry_path():
 def test_cuda_noncontiguous_inputs_exact():
     from gptqmodel.exllamav3.ext import exllamav3_ext as ext
 
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     g = torch.Generator().manual_seed(20261212)
     X_big = torch.randn(16, 64, 4, generator=g).cuda()
     X_slice = X_big[::2]
@@ -692,7 +699,7 @@ def test_cuda_noncontiguous_inputs_exact():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_concurrent_same_stream_thread_safety():
     """Verify BeamWorkspace per-workspace mutex serializes concurrent host threads sharing (dev, stream)."""
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     n_threads = 4
     inputs = []
     expected = []
@@ -731,3 +738,83 @@ def test_cuda_concurrent_same_stream_thread_safety():
     for th in threads:
         th.join()
     assert not errors, f"concurrent same-stream errors: {errors!r}"
+
+
+def test_input_scales_are_weighted_channel_rms():
+    """FITQp input scales: per input channel, the RMS over every given [in, out_i] matrix weighted by out_i."""
+    g = torch.Generator().manual_seed(31)
+    a = torch.randn(256, 128, generator=g) * torch.linspace(0.1, 2.0, 256).reshape(-1, 1)
+    b = torch.randn(256, 384, generator=g) * 0.5
+    got = F.input_scales([a, b])
+    want = ((a.double().square().sum(1) + b.double().square().sum(1)) / (128 + 384)).sqrt()
+    assert got.shape == (256,) and got.dtype == torch.float32
+    torch.testing.assert_close(got.double(), want, rtol=1e-5, atol=0)
+    with pytest.raises(ValueError, match="one input width"):
+        F.input_scales([a, b[:128]])
+
+
+def test_normalized_input_scales_are_unit_rms_fp16_with_live_floor():
+    s = torch.tensor([0.0, 1.0, 4.0, 1e-9, 2.0] + [1.0] * 123)
+    n = F._normalized_input_scales(s)
+    assert torch.equal(n, n.half().float())                                    # exactly what suh stores
+    assert float(n.double().square().mean()) == pytest.approx(1.0, rel=2e-3)
+    assert float(n[0]) == float(n[3])                                          # a dead channel takes the smallest live
+    assert bool((n >= F.SCALE_FLOOR).all())
+    assert float(n[2] / n[1]) == pytest.approx(4.0, rel=1e-3)
+
+
+def _quantize_with(W, raw, bits, **extra):
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
+
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32,
+            **extra}
+    H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
+    _, _, packed = quantize_exl3(W.T.contiguous(), H, args)
+    return packed, args["error_metrics"]
+
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+def test_given_input_scales_store_one_suh_and_decode(bits):
+    """A shared vector gives every matrix the same suh; the stored set reproduces the quantizer's own error."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+
+    W1, raw1 = _synthetic(seed=40, n=128, rows=1024)
+    W2, raw2 = _synthetic(seed=41, n=128, rows=1024)
+    vector = F.input_scales([W1.T, W2.T])
+    p1, m1 = _quantize_with(W1, raw1, bits, fitq_input_scales=vector)
+    p2, m2 = _quantize_with(W2, raw2, bits, fitq_input_scales=vector)
+    assert torch.equal(p1["suh"].view(torch.int16), p2["suh"].view(torch.int16))
+    signs = p1["suh"].float().sign()
+    assert torch.equal(p1["suh"].float().abs(), F._normalized_input_scales(vector))
+    assert m1["fitq_input_scales"] == m2["fitq_input_scales"] == "given"
+    own, own_metrics = _quantize_with(W1, raw1, bits)
+    assert own_metrics["fitq_input_scales"] == "matrix"
+    assert torch.equal(own["suh"].float().sign(), signs)                       # same sign stream, own magnitudes
+    assert not torch.equal(own["suh"], p1["suh"])
+    H = (raw1["H"] / raw1["count"]).double()
+    dW = reconstruct_exl3_tensors(p1, device="cpu").T.double() - W1.double()
+    rel = float(((dW @ H) * dW).sum() / ((W1.double() @ H) * W1.double()).sum())
+    assert rel == pytest.approx(m1["hessian_weighted_relative_error"], rel=2e-2)
+    for bad in (vector[:64], vector.clone().fill_(float("nan")), -vector):
+        with pytest.raises(ValueError, match="fitq_input_scales"):
+            _quantize_with(W1, raw1, bits, fitq_input_scales=bad)
+
+
+def test_suh_magnitudes_scale_input_rows_in_every_reader():
+    """suh holds real input-channel scales, not only +-1: input row i of the decoded weight scales by |suh_i|."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+    from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
+
+    tensors = _packed(4)
+    base = reconstruct_exl3_tensors(tensors, device="cpu")
+    g = torch.Generator().manual_seed(9)
+    mags = (torch.rand(128, generator=g) * 3 + 0.05).half().float()
+    scaled = dict(tensors, suh=(tensors["suh"].float().sign() * mags).half())
+    assert F.validate_fitq_tensors(scaled) is F.T4
+    validate_core_tensors(scaled, [128, 128], codebook="fitq")
+    got = reconstruct_exl3_tensors(scaled, device="cpu")
+    torch.testing.assert_close(got, base / tensors["suh"].float().abs().reshape(-1, 1) * mags.reshape(-1, 1),
+                               rtol=1e-5, atol=1e-7)
+    layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=scaled)
+    torch.testing.assert_close(layer.get_weight_tensor(torch.float32), got, rtol=0, atol=1e-6)

@@ -1,11 +1,20 @@
 # MC-FITQ: FITQ codes in the EXL3 / MC tensor layout
 
-This is the exact storage and decode contract for the `fitq` codebook of the EXL3 quantizer
-(`fitq_t2`, `fitq_t2p5`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`). It is normative for the quantizer in this repository and for any engine
-that reads its output. The reference implementation is `gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py`
-(`decode_tiles`, `reconstruct_rotated`); golden tiles are in `tests/data/fitq/mc_fitq_golden.json` (t4, t6, plain8)
-and `tests/data/fitq/mc_fitq_syav_golden.json` (t2, t2p5, t3). The codebook
-is the `fitq` plugin of the EXL3 codebook registry (`exl3_lib/codebooks/fitq.py`).
+This is the exact storage and decode contract for the FITQ codes of the EXL3 quantizer (`fitq_q2k2`, `fitq_q2k3`,
+`fitq_q3k2`, `fitq_q3k3`, `fitq_t2`, `fitq_t2p5`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`). It is normative for
+the quantizer in this repository and for any engine that reads its output. The reference implementation is
+`gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py` (`decode_tiles`, `reconstruct_rotated`; the Q codes in
+`fitq_q.py`); golden tiles are in `tests/data/fitq/mc_fitq_golden.json` (t4, t6, plain8) and
+`tests/data/fitq/mc_fitq_syav_golden.json` (t2, t2p5, t3).
+
+Two codebooks of the EXL3 codebook registry (`exl3_lib/codebooks/fitq.py`) write these tensors:
+
+- `fitq` is **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_t6` at 6
+  and `fitq_plain8` at 8, with input-channel scales in `suh` (section 5). It also owns the ids of `fitq_t2` and
+  `fitq_t3`, which earlier versions wrote at 2 and 3 bits; they are decoded, not written.
+- `fitqq2` writes the Q2 codes `fitq_q2k2` (2 bits) and `fitq_q2k3` (3 bits).
+
+Every stored code is read by its marker (section 2.1), whichever codebook wrote it.
 
 FITQ is the code family of <https://github.com/Morrowmake/fitq> (Apache-2.0; spec `FORMAT.md`, CC BY 4.0). Only its
 code math is used here: the value functions (`FORMAT.md` §6.2, §6.3), the value arithmetic (§6.7) and `plain8`
@@ -19,35 +28,35 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
-| `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` = 2 (`fitq_t2`), 2.5 (`fitq_t2p5`), 3 (`fitq_t3`), 4 (`fitq_t4`), 6 (`fitq_t6`), 8 (`fitq_plain8`); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes) |
-| `<name>.suh` | fp16 | `[in]` | input signs, every value exactly `+1.0` or `-1.0` |
+| `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes) |
+| `<name>.suh` | fp16 | `[in]` | input signs times input-channel scales: any finite value (FITQp writes unit-RMS magnitudes of at least `2^-14`) |
 | `<name>.svh` | fp16 | `[out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel |
 
 - Tile `trellis[ti, tj]` covers input features `16*ti .. 16*ti+15` and output features `16*tj .. 16*tj+15`.
 - File layout, shard layout, tensor names and the tile/shard reorder rules are unchanged: a reader that only
   moves tiles around needs no change.
-- Rotation is unchanged: 128-block Sylvester Hadamard on both sides, signs in `suh` / `svh`. With `Wr` the decoded
+- Rotation is unchanged: 128-block Sylvester Hadamard on both sides, input signs and scales in `suh`, output signs
+  in `svh`. With `Wr` the decoded
   rotated matrix `[in, out]` (section 4):
 
       W[in, out] = diag(suh) * H128_blocks * Wr * H128_blocks * diag(svh)
 
   which is exactly `reconstruct_exl3_tensors` for MCG / MUL1, and is FITQ's `W = diag(s_out) had_out W~ had_in
   diag(s_in)` (`FORMAT.md` §7.2) with `rot_in = rot_out = 128`, transposed to our `[in, out]` orientation.
-  There are no input-channel scales and no global scale folded into `suh`; there are no output-channel scales in
-  `svh`. All magnitude lives in `fitq_srow` (section 2).
+  An engine must multiply by the stored `suh` values, not only their signs. There is no global scale folded into
+  `suh` and there are no output-channel scales in `svh`; the per-output magnitude lives in `fitq_srow` (section 2).
 
 ## 2. What is added
 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
-| `<name>.fitq` | int32 | `[]` (scalar) | codebook marker, the analogue of `.mcg` / `.mul1`. Value = the **code id**: `2` -> `fitq_t2`, `25` -> `fitq_t2p5`, `3` -> `fitq_t3`, `4` -> `fitq_t4`, `6` -> `fitq_t6`, `8` -> `fitq_plain8` (section 2.1). `trellis.shape[-1]` must equal `16*K` of that code. |
+| `<name>.fitq` | int32 | `[]` (scalar) | codebook marker, the analogue of `.mcg` / `.mul1`. Value = the **code id** (section 2.1). `trellis.shape[-1]` must equal `16*K` of that code. |
 | `<name>.fitq_srow` | fp16 | `[out]` | FITQ `s_row`: one scale per output feature, **in the rotated basis** (it multiplies `Wr`, before the output Hadamard and `svh`). Finite and `> 0` for every entry. |
 
 - A tensor carries exactly one of `.mcg`, `.mul1`, `.fitq` (none = 3INST).
-- Config marker: the per-module `tensor_storage` entry carries
-  `"codebook": "fitq_t2" | "fitq_t2p5" | "fitq_t3" | "fitq_t4" | "fitq_t6" | "fitq_plain8"`,
-  and the quantize config uses `codebook: "fitq"` (the code follows from the module's bit width, `bits` 2.5 for
-  `fitq_t2p5`; the width is never truncated to an integer).
+- Config marker: the per-module `tensor_storage` entry carries `"codebook":` the code name (`"fitq_q3k2"`,
+  `"fitq_t4"`, ...), and the quantize config uses `codebook: "fitq"` or `"fitqq2"` (the code follows from the
+  module's bit width, `bits` 2.5 for `fitq_t2p5`; the width is never truncated to an integer).
 - `fitq_srow` cannot be folded into `svh`: `svh` applies after the output Hadamard, `fitq_srow` before it.
 
 ### 2.1 Code ids and non-integer widths
@@ -55,20 +64,25 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 `K` is the code's rate in bits per weight. Every code has its own tile width `16*K` int16, and the `fitq` marker is
 its **code id**:
 
-| code | `K` | `kS` | tile int16 (`16*K`) | u32 words | code id (`fitq` value) |
-|---|---|---|---|---|---|
-| `fitq_t2` | 2 | 8 | 32 | 16 | 2 |
-| `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 |
-| `fitq_t3` | 3 | 12 | 48 | 24 | 3 |
-| `fitq_t4` | 4 | - | 64 | 32 | 4 |
-| `fitq_t6` | 6 | - | 96 | 48 | 6 |
-| `fitq_plain8` | 8 | - | 128 | 64 | 8 |
+| code | `K` | `kS` | tile int16 (`16*K`) | u32 words | code id (`fitq` value) | written by |
+|---|---|---|---|---|---|---|
+| `fitq_q2k2` | 2 | - | 32 | 16 | 1022 | `fitqq2` |
+| `fitq_q2k3` | 3 | - | 48 | 24 | 1023 | `fitqq2` |
+| `fitq_q3k2` | 2 | - | 32 | 16 | 1032 | `fitq` |
+| `fitq_q3k3` | 3 | - | 48 | 24 | 1033 | `fitq` |
+| `fitq_t2` | 2 | 8 | 32 | 16 | 2 | decode only |
+| `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 | `fitq` |
+| `fitq_t3` | 3 | 12 | 48 | 24 | 3 | decode only |
+| `fitq_t4` | 4 | - | 64 | 32 | 4 | `fitq` |
+| `fitq_t6` | 6 | - | 96 | 48 | 6 | `fitq` |
+| `fitq_plain8` | 8 | - | 128 | 64 | 8 | `fitq` |
 
-- The code id is `K` for an integer rate and `10*K` otherwise (`fitq_t2p5`: 25). No two codes share an id
-  (integer `K <= 8 < 10`), and none share a tile width.
-- A reader maps the marker to the code with this table and checks `trellis.shape[-1] == 16*K`; it must not derive
-  the code by dividing the width by 16 (`40 / 16` is not a width). A width of 40 is legal only with marker 25,
-  and marker 25 only with width 40.
+- The SyAv and split code ids are `K` for an integer rate and `10*K` otherwise (`fitq_t2p5`: 25). The Q code ids
+  are `1000 + 10*v + K` for value function Qv (section 3.5). No two codes share an id.
+- **Tile widths are shared**: 32 int16 is `fitq_t2`, `fitq_q2k2` or `fitq_q3k2`; 48 is `fitq_t3`, `fitq_q2k3` or
+  `fitq_q3k3`. A reader maps the marker to the code with this table and checks `trellis.shape[-1] == 16*K`; it
+  must never derive the code from the width. Metadata without a materialized marker names the code by its
+  `tensor_storage` code name. A width of 40 is legal only with marker 25, and marker 25 only with width 40.
 - Metadata carries the rate as a number: a `fitq_t2p5` module's `tensor_storage` entry has `"codebook":
   "fitq_t2p5"` and `bits` 2.5, and a checkpoint whose routed experts are `fitq_t2p5` declares `bits` 2.5.
 - An engine that keys widths by an integer (decoder tiers, kernel tables, package names) uses the code id; tile
@@ -194,12 +208,34 @@ Byte `p` of the tile (little-endian: bits `8*(p%4) .. 8*(p%4)+7` of `T[p/4]`) is
 `p` (section 3.1 order). `q = u - 128`, so `q` is in `-128 .. 127`; the quantizer only writes `u` in `1 .. 255`.
 Lane `l` holds bytes `8l .. 8l+7` = words `T[2l], T[2l+1]`. There is no trellis and no state.
 
+### 3.5 Q codes: `fitq_q2k2`, `fitq_q3k2` (K = 2, 16 words) and `fitq_q2k3`, `fitq_q3k3` (K = 3, 24 words)
+
+The Q codes are the split trellis of section 3.2 (L = 32, 8 coarse bits per 4-value step) with the coarse value
+function Q2 or Q3 and 0 (K = 2) or 1 (K = 3) uncoded fine bits per value. With `x` the step's 32-bit window
+(section 3.2) and `K0`, `K1` the multipliers of `FORMAT.md` §6.1 at phase `i`:
+
+    A = x * K0[i],  B = x * K1[i]                     (mod 2^32)
+    Q2:  c = (A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)                       (bytes 0 .. 30)
+    Q3:  c = Q2's c + (B & 0x0F0F0F0F)                                        (bytes 0 .. 45)
+    q = c + delta * f                                 (f the value's fine bit; K = 2: f = 0)
+
+Tile words: K = 2 is the 16 coarse words, `T[j] = C[j]`. K = 3 interleaves the 8 fine words: `T[3g] = C[2g]`,
+`T[3g + 1] = F[g]`, `T[3g + 2] = C[2g + 1]` for `g` in `0 .. 7`; the fine bit of value `v` (byte `v` of the step's
+4 values) at step `t = 8g + i` is bit `8v + i` of `F[g]`. Coarse words and windows are those of section 3.2.
+
+| code | value | `delta` | `centre` | `unit` (fp32 bits) |
+|---|---|---|---|---|
+| `fitq_q2k2` | Q2 | 0 | 15 | `0x3E2D0722` (0.16897252) |
+| `fitq_q2k3` | Q2 | 6 | 18 | `0x3E2073F8` (0.15669239) |
+| `fitq_q3k2` | Q3 | 0 | 22.5 | `0x3E080380` (0.13282585) |
+| `fitq_q3k3` | Q3 | 8 | 26.5 | `0x3DF515B1` (0.11967028) |
+
 ## 4. Value arithmetic (rotated weight)
 
 With `s = fp32(fitq_srow[16*tj + c])` (the fp16 value converted exactly), evaluated left to right in fp32, as in
 `FORMAT.md` §6.7 / §5.2:
 
-    fitq_t2 / t2p5 / t3 / t4 / t6:  Wr[16*ti + r, 16*tj + c] = fl32( fl32( fl32( fl32(q) - centre ) * unit ) * s )
+    every code but plain8:  Wr[16*ti + r, 16*tj + c] = fl32( fl32( fl32( fl32(q) - centre ) * unit ) * s )
     fitq_plain8:             Wr[16*ti + r, 16*tj + c] = fl32( s * fl32(u - 128) )
 
 `fl32(q) - centre` is exact (a multiple of 1/256 of magnitude below 256; for t4 / t6 a half-integer, also exact
@@ -210,8 +246,14 @@ not part of this format.
 
 ## 5. How the quantizer produces these (information)
 
-- Rotation: `Wr = H128 * diag(suh) * W * diag(svh) * H128` with random signs (same seeds and sign streams as the
-  MCG / MUL1 path). No GSS global scale and no channel-RMS scales.
+- Rotation: `Wr = H128 * diag(suh)^-1 * W * diag(svh) * H128` with random signs (same seeds and sign streams as the
+  MCG / MUL1 path). No GSS global scale.
+- Input-channel scales (FITQp, both codebooks): `suh = sign * s`, with `s` the RMS of each input channel of `W`
+  normalized to unit RMS over the channels (an all-zero channel takes the smallest live scale; floor `2^-14`),
+  rounded to fp16 before the encode so that the codes and the Hessian congruence see exactly the stored `suh`.
+  Each core matrix takes its own scales. A layer's routed experts share one vector: the RMS over every expert's
+  gate and up matrix (and a second vector over every expert's down matrix), so all experts store the same `suh`
+  (shared FC1 rotation, CuteAFD #750). Callers pass it as `quant_args["fitq_input_scales"]`.
 - `fitq_srow` for `t2` / `t2p5` / `t3` / `t4` / `t6`: `fp16(RMS over the input features of each output column of Wr)`, taken before any
   LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`.
 - `fitq_srow` for `plain8`: `fp16(absmax / 127)` per output column of `Wr` (same floor), then FITQ's closed-form
@@ -221,6 +263,8 @@ not part of this format.
   Hadamard-conjugated calibration Hessian with our `sigma_reg`), unchanged from MCG / MUL1. The tile encoder is
   FITQ's split-trellis beam Viterbi (vendored `pmsplit.cu`, Apache-2.0; `keep` = 1024 by default, tail-biting in
   two passes).
+- Rounding for the Q codes: the same block LDLQ; the tile encoder is the split-trellis beam Viterbi with the Q
+  value function (`fitq_split_beam.cu`; `keep` = 2048 by default, tail-biting in two passes).
 - Rounding for `t2` / `t2p5` / `t3`: the same block LDLQ; the tile encoder is FITQ's SyAv beam Viterbi (the rule of FITQ's
   `pm_viterbi.cu`, run by the vendored `syav_fused.cu` on CUDA and by a torch implementation otherwise; `keep` =
   FITQ's default effort, 2048 for `t2`, 512 for `t2p5` and 128 for `t3`), tail-biting in two passes: pass 1 on the tile rolled by

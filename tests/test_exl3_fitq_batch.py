@@ -51,7 +51,7 @@ def test_quantize_projections_matches_one_by_one(bits):
 def test_mixed_widths_and_plain8_in_one_call_match_quantize_fitq():
     def entries():
         out = []
-        for index, bits in enumerate((4, 4, 6, 8, 4, 6)):
+        for index, bits in enumerate((4, 4, 6, 8, 4, 6, 2, 3, 2, 2.5)):
             weight = torch.zeros((256, 384), dtype=torch.float32, device="cuda")
             weight[:, :320].copy_(_weight(320, 256, 200 + index).float().T)
             raw = _raw(256, 300 + index)
@@ -73,7 +73,7 @@ def test_mixed_widths_and_plain8_in_one_call_match_quantize_fitq():
 
 
 def test_batch_ldlq_matches_per_matrix_and_hands_unsettled_tiles_back():
-    code = F.CODES[4]
+    code = F.FITQP_CODES[4]
     g = torch.Generator().manual_seed(20261208)
     weights = [torch.randn(256, 128, generator=g).cuda() for _ in range(3)]
     Ls = []
@@ -220,3 +220,23 @@ def test_placement_or_image_options_take_the_single_entry_path(monkeypatch):
     assert saved == ["reg.png", "reg.png"]
     for packed, (_, _, b) in zip(expected, got):
         assert all(torch.equal(packed[k], b[k]) for k in packed)
+
+
+def test_shared_input_scales_batch_and_store_one_suh():
+    """Routed experts: one input-scale vector per layer over every expert's gate and up projection. Each expert then
+    stores the same suh (the shared FC1 rotation needs it bit for bit), batched or one at a time."""
+    raws = [_raw(256, 400 + e) for e in range(3)]
+    items = [(_weight(384, 256, 500 + 2 * e + j), raws[e]) for e in range(3) for j in range(2)]
+    vector = glm5_core.fitq_input_scales([w for w, _ in items])
+    assert vector.shape == (256,) and vector.dtype == torch.float32
+    for bits in (2, 4):
+        alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
+                                               fitq_input_scales=vector) for w, r in items]
+        batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
+                                                 fitq_input_scales=vector)
+        for a, b in zip(alone, batched):
+            _same(a, b)
+        suh = [packed["suh"] for packed, _, _ in alone]
+        assert all(torch.equal(s.view(torch.int16), suh[0].view(torch.int16)) for s in suh)
+        assert not bool((suh[0].abs() == 1).all())
+        assert all(metrics["fitq_input_scales"] == "given" for _, metrics, _ in alone)
