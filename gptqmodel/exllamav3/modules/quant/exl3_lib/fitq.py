@@ -1210,6 +1210,9 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     if k % had_in:
         raise ValueError(f"research_fitq_rot_in {had_in} does not divide the input width {k}")
     in_scales = bool(quant_args.get("research_fitq_in_scales", False))
+    shared_scales = quant_args.get("research_fitq_in_scales_vector")
+    if shared_scales is not None and (in_scales or tuple(shared_scales.shape) != (k,)):
+        raise ValueError("research_fitq_in_scales_vector is one [in] vector and excludes research_fitq_in_scales")
     generator = None
     if "seed" in quant_args:
         generator = torch.Generator(device=device)
@@ -1223,11 +1226,16 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, verbose:
     zero_out = (weight.abs().amax(dim=0, keepdim=True) <= 1e-30)
     weight *= sv                                   # signs, then Hadamard (FITQ 7.1)
     Q.blockwise_preapply_had_r_(weight, Q.had_n)
-    if in_scales:
+    if in_scales or shared_scales is not None:
         # Research only (#791): input-channel RMS scales in su, as the MCG / MUL1 path takes them after the output
         # Hadamard (quantize.regularize), normalized to unit RMS (row magnitude stays in fitq_srow). The Hessian
-        # congruence below receives the same su, so the error stays the dequantized-weight-space error.
-        scales = Q.block_rms(weight, dim=1, keepdim=True)
+        # congruence below receives the same su, so the error stays the dequantized-weight-space error. A given
+        # vector (research_fitq_in_scales_vector, e.g. one per layer over all routed experts) replaces this
+        # matrix's own scales, so matrices that share it and the seed share suh.
+        if shared_scales is None:
+            scales = Q.block_rms(weight, dim=1, keepdim=True)
+        else:
+            scales = shared_scales.to(device=device, dtype=torch.float32).reshape(k, 1).clone()
         scales[scales.abs() < 1e-30] = 0.1
         scales = scales / scales.to(torch.float64).square().mean().sqrt().to(torch.float32)
         su = (su * scales).float()
