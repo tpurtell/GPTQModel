@@ -2817,13 +2817,17 @@ def _exl3_finish(
             # An overflowing cast has no error: strict JSON (checkpoints, ledger, remote replies) takes None.
             before, after = (value * su_rms_sq if math.isfinite(value) else None
                              for value in (refit.error_before, refit.error_after))
+            before, after = (None if value is None or not math.isfinite(value) else value for value in (before, after))
             refit_metrics.update(
                 accepted_steps=refit.accepted,
                 exponent_shift=refit.exponent_shift,
                 hessian_weighted_error_fp16_before=before,
                 hessian_weighted_error_fp16_after=after,
             )
-            if refit.accepted:
+            if refit.accepted and (after is None or after < 0.0):
+                # refit.py never keeps such a step; should one arrive, the plain scales stay.
+                refit_metrics["status"] = "rejected_invalid_error"
+            elif refit.accepted:
                 su, sv = refit.su, refit.sv
                 if hessian_status == "ok" and hessian_den:
                     hessian_num = after

@@ -1102,6 +1102,8 @@ def _split_exp_finish(
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     status, num, den, ratio = _fitq.hessian_error(E, weight, H, reg)
     proxy_err = error_metrics["mse"] if H is None else ratio if status == "ok" else -1.0
+    if refit_metrics is not None and "plain" not in refit_metrics:       # nothing kept: the same numbers
+        refit_metrics["plain"] = _fitq.plain_error_fields(error_metrics, status, num, ratio, H is None)
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,

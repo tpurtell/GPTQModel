@@ -1279,13 +1279,15 @@ def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *,
     """The optional refit (``refit_scales``) of one encoded matrix, shared by the finish phases of every FITQ code.
 
     Returns (srow, weight_q, metrics, plain): the inputs when nothing was kept, metrics None when the option is off.
-    ``metrics["plain"]`` holds the error fields an encode with the option off reports differently, and ``plain`` the
-    tensors of that package (``plain.fitq_srow``) when ``plain_scales`` is set, else empty."""
+    When a refit was kept, ``metrics["plain"]`` holds the error fields an encode with the option off reports
+    differently; otherwise they equal the finish step's own and it fills them in (``plain_error_fields``). ``plain`` is
+    the tensors of that package (``plain.fitq_srow``) when ``plain_scales`` is set, else empty."""
+    keep_plain = plain_scales_requested(quant_args)          # validated whether or not the refit runs
     iterations = scale_refit_iterations(quant_args)
     if not iterations:
         return srow, weight_q, None, {}
     plain = ({PLAIN_PREFIX + "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True)}
-             if plain_scales_requested(quant_args) else {})
+             if keep_plain else {})
     plain_q = weight_q
     metrics = {"iterations": iterations}
     if H is None:
@@ -1300,7 +1302,8 @@ def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *,
             weight_q = weight_q if refit_q is None else refit_q
         except torch.OutOfMemoryError:
             metrics["status"] = "out_of_memory"
-    metrics["plain"] = finished_error_fields(weight - plain_q, weight, H, quant_args)
+    if weight_q is not plain_q:
+        metrics["plain"] = finished_error_fields(weight - plain_q, weight, H, quant_args)
     return srow, weight_q, metrics, plain
 
 
@@ -1311,8 +1314,13 @@ def finished_error_fields(E, weight, H, quant_args: dict) -> dict:
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     reconstruction = Q.reconstruction_error_metrics(E, weight)
     status, num, _, ratio = hessian_error(E, weight, H, reg)
+    return plain_error_fields(reconstruction, status, num, ratio, H is None)
+
+
+def plain_error_fields(reconstruction: dict, status: str, num, ratio, fallback: bool) -> dict:
+    """``finished_error_fields`` from values a finish step already computed."""
     return {"hessian_weighted_error_numerator": num, "hessian_weighted_relative_error": ratio,
-            "reported_metric_value": reconstruction["mse"] if H is None else ratio,
+            "reported_metric_value": reconstruction["mse"] if fallback else ratio,
             "hessian_metric_status": status, "reconstruction": reconstruction}
 
 
@@ -1411,6 +1419,8 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     error_metrics = Q.reconstruction_error_metrics(E, weight)
     status, num, den, ratio = hessian_error(E, weight, H, reg)
     proxy_err = error_metrics["mse"] if H is None else ratio if status == "ok" else -1.0
+    if refit_metrics is not None and "plain" not in refit_metrics:       # nothing kept: the same numbers
+        refit_metrics["plain"] = plain_error_fields(error_metrics, status, num, ratio, H is None)
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,

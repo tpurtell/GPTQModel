@@ -121,14 +121,22 @@ def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, code
         raise ValueError("quantizer returned a different bitrate")
     if plain:
         # The package without the refit: the same codes with the plain scales swapped in.
-        unknown = {key[len(PLAIN_PREFIX):] for key in plain} - set(stored)
-        if unknown:
-            raise ValueError(f"plain scales name tensors the package lacks: {sorted(unknown)}")
-        validate_core_tensors(stored | {key[len(PLAIN_PREFIX):]: value for key, value in plain.items()}, shape,
-                              codebook=codebook)
-        value = metrics.get("scale_refit", {}).get("plain", {}).get("hessian_weighted_relative_error")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise ValueError("invalid relative error of the package without the refit")
+        names = {key[len(PLAIN_PREFIX):] for key in plain}
+        expected = {"fitq_srow"} if "fitq_srow" in stored else {"suh", "svh"}
+        if names != expected:
+            raise ValueError(f"plain scales must be exactly {sorted(expected)}, not {sorted(names)}")
+        swapped = validate_core_tensors(stored | {key[len(PLAIN_PREFIX):]: value for key, value in plain.items()},
+                                        shape, codebook=codebook)
+        if swapped["bits"] != bits:
+            raise ValueError("the package without the refit has a different bitrate")
+        refit = metrics.get("scale_refit")
+        fields = refit.get("plain") if isinstance(refit, dict) else None
+        if not isinstance(fields, dict) or fields.get("hessian_metric_status", "ok") != "ok":
+            raise ValueError("the package without the refit has no calibrated metrics")
+        for key in ("reported_metric_value", "hessian_weighted_error_numerator", "hessian_weighted_relative_error"):
+            value = fields.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"invalid {key} of the package without the refit")
     evidence.update(hessian_rows=count, identity_rows=identity_rows,
                     replay="serialized-exl3-fp16-scales-reconstructed-then-native-output-crop")
     return packed, metrics, evidence

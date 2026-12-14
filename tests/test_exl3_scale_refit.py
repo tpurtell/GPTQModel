@@ -6,6 +6,7 @@ Sylvester Hadamard, the raw covariance, and the reconstruction written out as di
 tests cover the refit math; the CUDA tests run the shipped quantizers for every codebook.
 """
 
+import dataclasses
 import math
 
 import pytest
@@ -316,6 +317,10 @@ def test_plain_scales_is_validated(args, message):
                                      plain_scales=args["plain_scales"])
     assert not R.plain_scales_requested({"refit_scales": 2}) and R.plain_scales_requested(
         {"refit_scales": 2, "plain_scales": True})
+    # The FITQ finish steps validate it too, also when the refit itself is off.
+    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
+    with pytest.raises(ValueError, match=message):
+        F._refit_finished(args, weight, weight, trellis, srow, H, sv)
 
 
 def test_the_trellis_finish_returns_the_plain_scales_and_their_error(monkeypatch):
@@ -352,18 +357,32 @@ def test_the_projection_api_checks_the_plain_scales(monkeypatch):
     stored = {"suh": torch.ones(128).half(), "svh": torch.ones(128).half(), "trellis": torch.zeros(8, 8, 64,
                                                                                                  dtype=torch.int16)}
     plain = {"plain.suh": torch.full((128,), 2.0).half(), "plain.svh": torch.ones(128).half()}
-    refit = {"scale_refit": {"plain": {"hessian_weighted_relative_error": .2}}}
+    refit = {"scale_refit": {"plain": {"reported_metric_value": .2, "hessian_weighted_error_numerator": .2,
+                                       "hessian_weighted_relative_error": .2}}}
     seen = _checked_outputs(monkeypatch, stored | plain, refit, plain_scales=True)
     assert seen[0].keys() == stored.keys()                       # the refit package, then the plain one
     assert torch.equal(seen[1]["suh"], plain["plain.suh"]) and torch.equal(seen[1]["trellis"], stored["trellis"])
+    good = {"reported_metric_value": .2, "hessian_weighted_error_numerator": .2,
+            "hessian_weighted_relative_error": .2}
+    refit = {"scale_refit": {"plain": good}}
+    _checked_outputs(monkeypatch, stored | plain, refit, plain_scales=True)
+    fitq = stored | {"fitq_srow": torch.ones(128).half()}
+    _checked_outputs(monkeypatch, fitq | {"plain.fitq_srow": torch.ones(128).half()}, refit, plain_scales=True)
+    on = {"plain_scales": True}
     for packed, metrics, args, message in (
             (stored | plain, refit, {}, "not asked for"),
-            (stored, refit, {"plain_scales": True}, "none that were"),
-            (stored | {"plain.fitq_srow": torch.ones(128).half()}, refit, {"plain_scales": True}, "lacks"),
-            (stored | plain, {}, {"plain_scales": True}, "without the refit"),
-            (stored | plain, {"scale_refit": {"plain": {"hessian_weighted_relative_error": float("nan")}}},
-             {"plain_scales": True},
-             "without the refit")):
+            (stored, refit, on, "none that were"),
+            (stored | {"plain.suh": plain["plain.suh"]}, refit, on, "exactly"),                  # half a pair
+            (stored | plain | {"plain.trellis": stored["trellis"]}, refit, on, "exactly"),      # no code swaps
+            (fitq | plain, refit, on, "exactly"),                                               # FITQ: the row scales
+            (stored | {"plain.fitq_srow": torch.ones(128).half()}, refit, on, "exactly"),
+            (stored | plain, {}, on, "no calibrated metrics"),
+            (stored | plain, {"scale_refit": None}, on, "no calibrated metrics"),
+            (stored | plain, {"scale_refit": {"plain": None}}, on, "no calibrated metrics"),
+            (stored | plain, {"scale_refit": {"plain": dict(good, hessian_metric_status="undamped_cancellation")}},
+             on, "no calibrated metrics"),
+            *((stored | plain, {"scale_refit": {"plain": dict(good, **{key: bad})}}, on, f"invalid {key}")
+              for key in good for bad in (float("nan"), -1e-9, None, True))):
         with pytest.raises(ValueError, match=message):
             _checked_outputs(monkeypatch, packed, metrics, **args)
 
@@ -479,7 +498,7 @@ def test_fitq_refit_out_of_memory_keeps_the_plain_scales(monkeypatch):
     args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
     kept, weight_q, metrics, plain = F._refit_finished(args, weight, weight, trellis, srow, H, sv)
     assert kept is srow and weight_q is weight and plain == {}
-    assert metrics["status"] == "out_of_memory" and metrics["plain"]["hessian_weighted_relative_error"] == 0.0
+    assert metrics == {"iterations": 1, "status": "out_of_memory"}      # the finish step adds its own fields
 
 
 def test_fitq_finish_returns_the_plain_row_scales_and_their_error():
@@ -496,6 +515,64 @@ def test_fitq_finish_returns_the_plain_row_scales_and_their_error():
     assert metrics["plain"] == F.finished_error_fields(weight - weight_q, weight, H, args)
     assert metrics["plain"]["hessian_weighted_relative_error"] == F.hessian_error(weight - weight_q, weight, H, reg)[3]
     assert metrics["plain"]["hessian_weighted_relative_error"] > F.hessian_error(weight - refit_q, weight, H, reg)[3]
+
+
+def _fitq_state(weight, srow_trellis, H, sv, bits=2):
+    k, n = weight.shape
+    return {"weight": weight.clone(), "su": torch.ones(k, 1), "sv": sv, "H": H, "q_fallback": False, "bits": bits,
+            "name": F.codebook_name(bits), "keep": 64, "k": k, "n": n, "count": 1024}
+
+
+def test_a_fitq_finish_that_keeps_no_refit_reuses_its_own_error_fields(monkeypatch):
+    """Nothing kept: the fields of the package without the refit are the finish step's, computed once."""
+    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
+    weight_q = F.reconstruct_rotated(trellis, srow.half())
+    monkeypatch.setattr(F, "refit_row_scales", lambda *args: (srow, None, 0))
+    calls, error = [], F.hessian_error
+    monkeypatch.setattr(F, "hessian_error", lambda *args: calls.append(1) or error(*args))
+    args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
+    F._fitq_finish(_fitq_state(weight, trellis, H, sv), weight_q.clone(), trellis, srow, args, False)
+    off_args = {"hessian_regularization_diagonal_addend": reg}
+    F._fitq_finish(_fitq_state(weight, trellis, H, sv), weight_q.clone(), trellis, srow, off_args, False)
+    assert len(calls) == 2                                    # one per finish step, none twice
+    assert args["error_metrics"]["scale_refit"]["status"] == "no_improvement"
+    assert _as_off(args["error_metrics"]) == off_args["error_metrics"]
+
+
+@pytest.mark.parametrize("after,su_scale", [(-1e-3, 1.0), (1.7e308, 2.0 ** 8)])
+def test_the_trellis_finish_keeps_the_plain_scales_when_a_refit_reports_an_invalid_error(monkeypatch, after,
+                                                                                         su_scale):
+    """refit.py never keeps such a step; the finish step still does not take a negative or overflowing error."""
+    p = _problem(256, 256, seed=9, noise=0.3, su_scale=su_scale)
+    off, off_metrics, _ = _finish(p, monkeypatch)
+    real = Q.refit_exl3_scales
+    monkeypatch.setattr(Q, "refit_exl3_scales", lambda *a, **k: dataclasses.replace(real(*a, **k), error_after=after))
+    packed, metrics, _ = _finish(p, monkeypatch, refit_scales=2)
+    assert metrics["scale_refit"]["status"] == "rejected_invalid_error"
+    assert metrics["scale_refit"]["hessian_weighted_error_fp16_after"] is None or after < 0
+    assert all(torch.equal(packed[key], off[key]) for key in off)
+    assert _as_off(metrics) == off_metrics == {key: value for key, value in metrics.items() if key != "scale_refit"}
+
+
+@pytest.mark.parametrize("negative,accepted", [(True, 0), (False, 128)])
+def test_fitq_refit_never_takes_a_step_below_zero(negative, accepted):
+    """Every column: code c = e1, scale 1, weight 2 e1 + e2, so the step to scale 2 lowers the column error by 1.
+    With G = diag(1, -0.5, 1, ...) the error would go from 0.5 to -0.5, which is round-off of an indefinite G, not a
+    fit; with G = diag(1, 0.5, 1, ...) it goes from 1.5 to 0.5 and is taken."""
+    k = n = 128
+    codes = torch.zeros(k, n)
+    codes[0] = 1.0
+    weight = codes * 2.0
+    weight[1] = 1.0
+    G = torch.ones(k)
+    G[1] = -0.5 if negative else 0.5
+    reg = 0.25
+    H = torch.diag(G + reg)
+    new, decoded, kept = F.refit_row_scales(weight, None, torch.ones(n), H, reg, torch.ones(1, n),
+                                            decode=lambda trellis, srow: codes * srow.float())
+    assert kept == accepted and (decoded is None) == (not accepted)
+    if accepted:
+        assert bool((new == 2.0).all())
 
 
 # ------------------------------------------------------------------------------------------ shipped quantizers
