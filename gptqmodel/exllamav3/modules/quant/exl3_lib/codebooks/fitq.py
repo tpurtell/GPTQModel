@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """FITQ in the MC tensor layout: marker ``fitq`` (the code id) and one fp16 row scale per output feature in
-``fitq_srow``. Two codebooks write it:
+``fitq_srow``. One codebook, ``fitq``, reads and writes it:
 
-- ``fitq`` is FITQp: q3k2 and q3k3 at 2 and 3 bits, t2p5, t4, t6 and plain8, with input-channel scales in ``suh``.
-  It also owns the ids of the SyAv t2 and t3 codes that earlier versions wrote at 2 and 3 bits (decode only).
-- ``fitqq2`` writes the Q2 codes q2k2 and q2k3.
+- It decodes every stored FITQ code by its marker: SyAv t2 / t2p5 / t3, the Q codes q2k2 / q2k3 / q3k2 / q3k3,
+  split t4 / t6 and plain8 (``fitq.CODES_BY_ID``).
+- It encodes FITQp (``fitq.FITQP_CODES``): q3k2 and q3k3 at 2 and 3 bits, t2p5, t4, t6 and plain8, with
+  input-channel scales in ``suh``. The other code tables (SyAv, Q2) encode through ``fitq.quantize_fitq``'s
+  ``codes`` argument.
 
-Every stored code decodes by its marker, whichever codebook wrote it. The code math, encoders and the reference
-decode are in ``exl3_lib/fitq.py`` and ``exl3_lib/fitq_q.py``; the storage contract is docs/exl3-fitq-layout.md.
+The code math, encoders and the reference decode are in ``exl3_lib/fitq.py`` and ``exl3_lib/fitq_q.py``; the
+storage contract is docs/exl3-fitq-layout.md.
 FITQ runs its own quantizer body (its row scale and 64-step tile streams do not fit the shared 256-state tile
 encoder) on the shared Hessian helpers, sign streams, rotation and block LDLQ feedback.
 """
@@ -22,10 +24,11 @@ from .base import Codebook, TileWorkspace
 from .registry import register
 
 
-class _FitqFamily(Codebook):
+class FitqCodebook(Codebook):
+    name = "fitq"
     marker_suffix = "fitq"
     extra_suffixes = ("fitq_srow",)
-    codes: dict
+    codes = fitq.FITQP_CODES
 
     def supports(self, bits) -> bool:
         return not isinstance(bits, bool) and isinstance(bits, (int, float)) and bits in self.codes
@@ -81,18 +84,4 @@ class _FitqFamily(Codebook):
         return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose, codes = self.codes)
 
 
-class FitqCodebook(_FitqFamily):
-    name = "fitq"
-    codes = fitq.FITQP_CODES
-    marker_values = frozenset({code.code_id for code in fitq.FITQP_CODES.values()}
-                              | {fitq.SYAV_CODES["t2"].code_id, fitq.SYAV_CODES["t3"].code_id})
-
-
-class FitqQ2Codebook(_FitqFamily):
-    name = "fitqq2"
-    codes = fitq.Q2_CODES
-    marker_values = frozenset(code.code_id for code in fitq.Q2_CODES.values())
-
-
 FITQ = register(FitqCodebook())
-FITQQ2 = register(FitqQ2Codebook())

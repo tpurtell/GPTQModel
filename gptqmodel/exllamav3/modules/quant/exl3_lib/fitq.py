@@ -12,7 +12,7 @@
 # gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6), fitq_split_beam.cu (Q codes) and fitq_syav.cu (SyAv).
 #
 # FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, t6 and plain8, each with
-# input-channel scales in `suh` (`input_scales`). The `fitqq2` codebook encodes Q2 at 2 and 3 bits.
+# input-channel scales in `suh` (`input_scales`). The SyAv and Q2 tables encode through the `codes` argument.
 #
 # Layout contract: docs/exl3-fitq-layout.md.
 
@@ -115,7 +115,8 @@ Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
 CODES_BY_ID = {code.code_id: code for code in (SYAV_CODES["t2"], SYAV_CODES["t2p5"], SYAV_CODES["t3"],
                                                 Q2K2, Q2K3, Q3K2, Q3K3, T4, T6, PLAIN8)}
-# What each codebook encodes, by MC width key (bits per weight). `fitq` is FITQp.
+# The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES and Q2_CODES
+# encode through `codes=`.
 FITQP_CODES = {2: Q3K2, 2.5: SYAV_CODES["t2p5"], 3: Q3K3, 4: T4, 6: T6, 8: PLAIN8}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
 TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values())
@@ -129,7 +130,7 @@ def width_key(bits) -> int | float:
 
 
 def code_for_width(bits, codes: dict = FITQP_CODES):
-    """The code a codebook table (`FITQP_CODES`, `Q2_CODES`) encodes at width `bits`."""
+    """The code a table (`FITQP_CODES`, `Q2_CODES`, `SYAV_CODES`) encodes at width `bits`."""
     key = width_key(bits)
     if key not in codes:
         raise ValueError(f"this FITQ codebook encodes K in {sorted(codes)}, not K={bits}")
@@ -1360,10 +1361,10 @@ def input_scales_from_energy(energy: torch.Tensor, columns: int) -> torch.Tensor
 
 def input_scales(weights) -> torch.Tensor:
     """FITQp input-channel scales before normalization: the RMS of each input channel over one or several
-    [in, out_i] matrices, fp32 [in]. A layer's routed experts pass every expert's gate and up matrix (and, for their
-    own vector, every down matrix) so that all experts share one `suh` (shared FC1 rotation, CuteAFD #750); any other
-    matrix gets its own (`_fitq_prepare` computes it when no vector is given). A caller that cannot hold every matrix
-    at once sums `input_channel_energy` itself."""
+    [in, out_i] matrices, fp32 [in]. A layer's routed experts pass every expert's gate and up matrix so that all
+    experts share one FC1 `suh` (shared FC1 rotation, CuteAFD #750); any other matrix, each routed down matrix
+    included, gets its own (`_fitq_prepare` computes it when no vector is given). A caller that cannot hold every
+    matrix at once sums `input_channel_energy` itself."""
     weights = list(weights)
     if not weights or any(w.ndim != 2 or w.shape[0] != weights[0].shape[0] for w in weights):
         raise ValueError("FITQ input scales take [in, out] matrices with one input width")
@@ -1559,8 +1560,8 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     H_data: the usual raw Hessian mapping (H / count / finalized).
     quant_args: K, seed, sigma_reg, devices; optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (an [in] vector shared with other matrices; default: this matrix's own).
-    codes: the codebook's table: FITQP_CODES (`fitq`: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4, 6 -> t6,
-           8 -> plain8) or Q2_CODES (`fitqq2`: 2 -> q2k2, 3 -> q2k3).
+    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
+           6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3) or SYAV_CODES.
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
     Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
     code = code_for_width(quant_args["K"], codes)
@@ -1685,7 +1686,7 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, seed
     bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
               4 -> fitq_t4, 6 -> fitq_t6, 8 -> fitq_plain8).
     keep:     the beam width; None = each code's default.
-    codes:    the code table (`FITQP_CODES`, `Q2_CODES`).
+    codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `SYAV_CODES`).
     Every matrix takes its own input scales. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
     suffixes are trellis, suh, svh, fitq, fitq_srow, exactly as an MCG / MUL1 tensor set plus the row scale."""
     target = torch.device(device)

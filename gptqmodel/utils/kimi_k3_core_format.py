@@ -64,12 +64,8 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
     if fitq:
-        # The marker names the FITQ code; the declared codebook must own it (FITQp also owns the SyAv t2 / t3 ids
-        # that earlier versions wrote).
-        code = validate_fitq_tensors(packed)
-        if code.code_id not in marked.marker_values:
-            raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
-        bits = code.rate
+        # The marker names the FITQ code (every stored code decodes, whichever table wrote it).
+        bits = validate_fitq_tensors(packed).rate
     else:
         if int(trellis.shape[-1]) % 16 != 0:
             bits = int(trellis.shape[-1]) / 16.0

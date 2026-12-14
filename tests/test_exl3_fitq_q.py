@@ -10,8 +10,8 @@ Verifies:
   - tile packing, unpacking, decode and rotated reconstruction round trips;
   - boundary, heavy-tie, non-contiguous, short-ring, persistent-CTA, retry and non-finite cases;
   - fused and batched LDLQ bit-for-bit against reference LDLQ; concurrent thread safety;
-  - the codebooks: FITQp (`fitq`) writes q3k2 / q3k3 at 2 / 3 bits, `fitqq2` the Q2 codes, and the stored marker value
-    selects the writer.
+  - the one `fitq` codebook: it writes FITQp (q3k2 / q3k3 at 2 / 3 bits) and reads every stored code by its marker
+    value; Q2 is written through the `codes` argument.
 """
 
 import threading
@@ -303,51 +303,28 @@ def test_cuda_concurrent_thread_safety():
         assert not errors, f"concurrent errors (per_thread_stream={per_thread_stream}): {errors!r}"
 
 
-def test_fitq_family_codebooks_select_by_marker_value_cpu():
-    """FITQp (`fitq`) writes q3k2 / q3k3 at 2 / 3 bits and owns the SyAv t2 / t3 ids for decode; `fitqq2` writes the
-    Q2 codes. Both share the `fitq` marker: the stored value selects the codebook, and no codebook claims an unknown
-    value."""
+def test_one_fitq_codebook_writes_fitqp_and_reads_every_code_by_marker_cpu():
+    """`fitq` is the only codebook with the `fitq` marker: it writes q3k2 / q3k3 at 2 / 3 bits (FITQp) and selects
+    every stored FITQ code by marker value, Q2 and SyAv included. No second FITQ codebook is registered."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib import codebooks as cb
 
-    assert "fitqq2" in cb.codebook_names() and "fitqq3" not in cb.codebook_names()
+    assert [name for name in cb.codebook_names() if name.startswith("fitq")] == ["fitq"]
     assert cb.codebook_tensor_suffixes() == ("mcg", "mul1", "fitq", "fitq_srow")
-
-    fitq, q2 = cb.get_codebook("fitq"), cb.get_codebook("fitqq2")
-    assert q2.marker_suffix == "fitq" and q2.extra_suffixes == ("fitq_srow",)
-    assert [b for b in range(1, 9) if q2.supports(b)] == [2, 3] and not q2.supports(True)
-    assert q2.marker(2) == ("fitq", 1022) and q2.marker(3) == ("fitq", 1023)
-    assert q2.code(2) == "fitq_q2k2" and q2.code(3) == "fitq_q2k3"
-    assert q2.tile_width(2) == 32 and q2.tile_width(3) == 48
+    fitq = cb.get_codebook("fitq")
     assert fitq.marker(2) == ("fitq", 1032) and fitq.marker(3) == ("fitq", 1033) and fitq.marker(2.5) == ("fitq", 25)
+    assert fitq.code(2) == "fitq_q3k2" and fitq.code(3) == "fitq_q3k3"
     assert fitq.tile_width(2) == 32 and fitq.tile_width(3) == 48 and fitq.tile_width(2.5) == 40
-    assert fitq.marker_values == {1032, 25, 1033, 4, 6, 8, 2, 3}
-
-    base = {"trellis": torch.empty(0), "suh": torch.empty(0), "svh": torch.empty(0), "fitq_srow": torch.empty(0)}
-    for value, owner in ((4, "fitq"), (2, "fitq"), (3, "fitq"), (25, "fitq"), (1032, "fitq"), (1033, "fitq"),
-                         (1022, "fitqq2"), (1023, "fitqq2")):
-        assert cb.codebook_for_tensors({**base, "fitq": torch.tensor(value, dtype=torch.int32)}).name == owner
-    with pytest.raises(ValueError, match="no EXL3 codebook claims"):
-        cb.codebook_for_tensors({**base, "fitq": torch.tensor(1999, dtype=torch.int32)})
-    # Name-only and metadata-only markers stand for the family's first codebook, whose validator decides.
-    assert cb.codebook_for_tensors({"trellis", "suh", "svh", "fitq", "fitq_srow"}).name == "fitq"
-    meta = {**base, "fitq": torch.empty((), dtype=torch.int32, device="meta")}
-    assert cb.codebook_for_tensors(meta).name == "fitq"
-
+    assert not hasattr(fitq, "marker_values")
+    base = {"trellis", "suh", "svh", "fitq_srow"}
+    assert cb.codebook_for_tensors(base | {"fitq"}).name == "fitq"
     with pytest.raises(ValueError, match="more than one codebook"):
         cb.codebook_for_tensors({"trellis", "suh", "svh", "mcg", "fitq"})
 
-    class _DupProbe(cb.Codebook):
-        def __init__(self, name, marker_suffix, extra, vals):
-            self.name, self.marker_suffix, self.extra_suffixes, self.marker_values = name, marker_suffix, extra, frozenset(vals)
+    class _Second(cb.Codebook):
+        name, marker_suffix, extra_suffixes = "fitq_second", "fitq", ("fitq_srow",)
 
-    for probe in (
-        _DupProbe("dup_id", "fitq", ("fitq_srow",), (1022,)),
-        _DupProbe("dup_shipped", "fitq", ("fitq_srow",), (1032,)),
-        _DupProbe("bad_extra", "fitq", ("other_srow",), (1999,)),
-        _DupProbe("no_vals", "fitq", ("fitq_srow",), ()),
-    ):
-        with pytest.raises(ValueError):
-            cb.register(probe)
+    with pytest.raises(ValueError, match="share the marker"):
+        cb.register(_Second())
 
 
 def _synthetic(seed, n=256, rows=2048):
@@ -357,27 +334,28 @@ def _synthetic(seed, n=256, rows=2048):
     return W, {"H": acts.T @ acts, "count": rows}
 
 
-@pytest.mark.parametrize("codebook,bits,cid", [("fitqq2", 2, 1022), ("fitqq2", 3, 1023), ("fitq", 2, 1032),
-                                               ("fitq", 3, 1033)])
-def test_q_codes_quantize_store_and_decode_cpu(codebook, bits, cid):
-    """A registered Q codebook writes its code: marker id, tile width, storage entry name, and a decode that every
-    reader (reference, torch linear, core validator) agrees on."""
+@pytest.mark.parametrize("table,bits,cid", [("q2", 2, 1022), ("q2", 3, 1023), ("fitqp", 2, 1032),
+                                            ("fitqp", 3, 1033)])
+def test_q_codes_quantize_store_and_decode_cpu(table, bits, cid):
+    """The `fitq` codebook writes Q3 (FITQp) at 2 / 3 bits and `codes=Q2_CODES` writes Q2: marker id, tile width,
+    storage entry name, and a decode that every reader (reference, torch linear, core validator) takes from the
+    marker, so a Q2 matrix is never read as the Q3 code of its width."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3, reconstruct_exl3_tensors
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(7600 + cid, n=128, rows=1024)
-    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": codebook, "fitq_keep": 32}
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-    _, _, packed = quantize_exl3(W.T.contiguous(), H, args)
+    if table == "fitqp":
+        _, _, packed = quantize_exl3(W.T.contiguous(), H, args)
+    else:
+        _, _, packed = F.quantize_fitq(W.T.contiguous(), H, args, False, codes=F.Q2_CODES)
     code = F.CODES_BY_ID[cid]
     assert int(packed["fitq"]) == cid and packed["trellis"].shape == (8, 8, code.tile_width)
     assert args["error_metrics"]["codebook"] == code.name
     assert F.validate_fitq_tensors(packed) is code
-    assert validate_core_tensors(packed, [128, 128], codebook=codebook)["bits"] == bits
-    other = "fitq" if codebook == "fitqq2" else "fitqq2"
-    with pytest.raises(ValueError, match="marker value"):
-        validate_core_tensors(packed, [128, 128], codebook=other)
+    assert validate_core_tensors(packed, [128, 128], codebook="fitq")["bits"] == bits
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=packed)
     assert layer.tensor_storage_entry()["codebook"] == code.name
     ref = reconstruct_exl3_tensors(packed, device="cpu")
@@ -410,14 +388,10 @@ def test_meta_storage_names_shared_width_code_by_declared_name():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("cb_name,bits,cid", [
-    ("fitqq2", 2, 1022),
-    ("fitqq2", 3, 1023),
-    ("fitq", 2, 1032),
-    ("fitq", 3, 1033),
-])
-def test_cuda_q_codes_quantize_projection_and_many(cb_name: str, bits: int, cid: int):
-    """End-to-end registered codebook quantize_projection, batched quantize_projections, and reconstruct."""
+@pytest.mark.parametrize("bits,cid", [(2, 1032), (3, 1033)])
+def test_cuda_q_codes_quantize_projection_and_many(bits: int, cid: int):
+    """End-to-end FITQp (`fitq`) quantize_projection, batched quantize_projections, and reconstruct."""
+    cb_name = "fitq"
     from gptqmodel.utils import glm5_core, kimi_k3_core_format
 
     gen = torch.Generator().manual_seed(7600 + cid)

@@ -7,14 +7,14 @@ the quantizer in this repository and for any engine that reads its output. The r
 `fitq_q.py`); golden tiles are in `tests/data/fitq/mc_fitq_golden.json` (t4, t6, plain8) and
 `tests/data/fitq/mc_fitq_syav_golden.json` (t2, t2p5, t3).
 
-Two codebooks of the EXL3 codebook registry (`exl3_lib/codebooks/fitq.py`) write these tensors:
+One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`), reads and writes these tensors:
 
-- `fitq` is **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_t6` at 6
-  and `fitq_plain8` at 8, with input-channel scales in `suh` (section 5). It also owns the ids of `fitq_t2` and
-  `fitq_t3`, which earlier versions wrote at 2 and 3 bits; they are decoded, not written.
-- `fitqq2` writes the Q2 codes `fitq_q2k2` (2 bits) and `fitq_q2k3` (3 bits).
-
-Every stored code is read by its marker (section 2.1), whichever codebook wrote it.
+- It reads every code above by its marker (section 2.1), whichever code table wrote it.
+- It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_t6` at 6
+  and `fitq_plain8` at 8, with input-channel scales in `suh` (section 5).
+- The Q2 codes (`fitq_q2k2`, `fitq_q2k3`) and the SyAv `fitq_t2` / `fitq_t3` are written only through
+  `fitq.quantize_fitq(..., codes=Q2_CODES / SYAV_CODES)`, for experiments; earlier versions wrote SyAv at 2 and 3
+  bits.
 
 FITQ is the code family of <https://github.com/Morrowmake/fitq> (Apache-2.0; spec `FORMAT.md`, CC BY 4.0). Only its
 code math is used here: the value functions (`FORMAT.md` §6.2, §6.3), the value arithmetic (§6.7) and `plain8`
@@ -55,7 +55,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 
 - A tensor carries exactly one of `.mcg`, `.mul1`, `.fitq` (none = 3INST).
 - Config marker: the per-module `tensor_storage` entry carries `"codebook":` the code name (`"fitq_q3k2"`,
-  `"fitq_t4"`, ...), and the quantize config uses `codebook: "fitq"` or `"fitqq2"` (the code follows from the
+  `"fitq_t4"`, ...), and the quantize config uses `codebook: "fitq"` (the FITQp code follows from the
   module's bit width, `bits` 2.5 for `fitq_t2p5`; the width is never truncated to an integer).
 - `fitq_srow` cannot be folded into `svh`: `svh` applies after the output Hadamard, `fitq_srow` before it.
 
@@ -66,13 +66,13 @@ its **code id**:
 
 | code | `K` | `kS` | tile int16 (`16*K`) | u32 words | code id (`fitq` value) | written by |
 |---|---|---|---|---|---|---|
-| `fitq_q2k2` | 2 | - | 32 | 16 | 1022 | `fitqq2` |
-| `fitq_q2k3` | 3 | - | 48 | 24 | 1023 | `fitqq2` |
+| `fitq_q2k2` | 2 | - | 32 | 16 | 1022 | `codes=Q2_CODES` |
+| `fitq_q2k3` | 3 | - | 48 | 24 | 1023 | `codes=Q2_CODES` |
 | `fitq_q3k2` | 2 | - | 32 | 16 | 1032 | `fitq` |
 | `fitq_q3k3` | 3 | - | 48 | 24 | 1033 | `fitq` |
-| `fitq_t2` | 2 | 8 | 32 | 16 | 2 | decode only |
+| `fitq_t2` | 2 | 8 | 32 | 16 | 2 | `codes=SYAV_CODES` |
 | `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 | `fitq` |
-| `fitq_t3` | 3 | 12 | 48 | 24 | 3 | decode only |
+| `fitq_t3` | 3 | 12 | 48 | 24 | 3 | `codes=SYAV_CODES` |
 | `fitq_t4` | 4 | - | 64 | 32 | 4 | `fitq` |
 | `fitq_t6` | 6 | - | 96 | 48 | 6 | `fitq` |
 | `fitq_plain8` | 8 | - | 128 | 64 | 8 | `fitq` |
@@ -248,12 +248,15 @@ not part of this format.
 
 - Rotation: `Wr = H128 * diag(suh)^-1 * W * diag(svh) * H128` with random signs (same seeds and sign streams as the
   MCG / MUL1 path). No GSS global scale.
-- Input-channel scales (FITQp, both codebooks): `suh = sign * s`, with `s` the RMS of each input channel of `W`
+- Input-channel scales (every code table): `suh = sign * s`, with `s` the RMS of each input channel of `W`
   normalized to unit RMS over the channels (an all-zero channel takes the smallest live scale; floor `2^-14`),
   rounded to fp16 before the encode so that the codes and the Hessian congruence see exactly the stored `suh`.
-  Each core matrix takes its own scales. A layer's routed experts share one vector: the RMS over every expert's
-  gate and up matrix (and a second vector over every expert's down matrix), so all experts store the same `suh`
-  (shared FC1 rotation, CuteAFD #750). Callers pass it as `quant_args["fitq_input_scales"]`.
+  Each core matrix takes its own scales. A layer's routed experts share one gate / up vector, the RMS over every
+  expert's gate and up matrix, so all experts store the same FC1 `suh` (the shared FC1 rotation of A8 prefill,
+  CuteAFD #750). Each routed down matrix takes its own scales, from its own weights, so experts store different
+  down `suh` and readers apply each expert's down `suh` as stored. Callers pass the shared gate / up vector as
+  `quant_args["fitq_input_scales"]` (`input_channel_energy` and `input_scales_from_energy` build it from streamed
+  matrices); without one a matrix takes its own.
 - `fitq_srow` for `t2` / `t2p5` / `t3` / `t4` / `t6`: `fp16(RMS over the input features of each output column of Wr)`, taken before any
   LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`.
 - `fitq_srow` for `plain8`: `fp16(absmax / 127)` per output column of `Wr` (same floor), then FITQ's closed-form
