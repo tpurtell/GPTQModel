@@ -597,8 +597,24 @@ def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits):
 
 
 @cuda
-@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 2), ("mul1", 4), ("3inst", 3), ("fitq", 8)]
-                         + FITQ_CODES)
+@pytest.mark.parametrize("bits", [3, 4])
+def test_one_encode_yields_both_packages_for_the_markerless_3inst(bits):
+    """3INST has no marker, so it is reached through quantize_exl3 rather than the glm5_core entry points."""
+    weight, raw = _projection(int(5 * bits))
+    off, off_metrics = _quantize(weight, raw, "3inst", bits)
+    refit, refit_metrics = _quantize(weight, raw, "3inst", bits, refit_scales=3)
+    both, both_metrics = _quantize(weight, raw, "3inst", bits, refit_scales=3, plain_scales=True)
+    stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
+    assert both_metrics == refit_metrics and _as_off(refit_metrics) == off_metrics
+    assert stored.keys() == refit.keys() and all(torch.equal(stored[key], refit[key]) for key in refit)
+    swapped = stored | R.plain_tensors(both)
+    assert set(R.plain_tensors(both)) == {"suh", "svh"} and swapped.keys() == off.keys()
+    assert all(torch.equal(swapped[key], off[key]) for key in off)
+    assert any(not torch.equal(stored[key], off[key]) for key in ("suh", "svh"))
+
+
+@cuda
+@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 2), ("mul1", 4), ("fitq", 8)] + FITQ_CODES)
 def test_one_encode_yields_both_packages(codebook, bits):
     """plain_scales: the packed result is the refit package, and with the plain scales swapped in it is,
     byte for byte and with the same error, what an encode with the option off returns."""
