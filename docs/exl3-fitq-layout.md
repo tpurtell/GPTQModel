@@ -252,6 +252,18 @@ Tile words: K = 2 is the 16 coarse words, `T[j] = C[j]`. K = 3 interleaves the 8
 | `fitq_q3k2` | Q3 | 0 | 22.5 | `0x3E080380` (0.13282585) |
 | `fitq_q3k3` | Q3 | 8 | 26.5 | `0x3DF515B1` (0.11967028) |
 
+These are the units the encoder uses today. A Q code's `unit` is data of the package, not a constant of the format:
+a package that stores any Q code carries `codes.json` at its root, written from the codebook that encoded it, and a
+reader takes the unit from there. The table is never a fallback: a Q package without the file, without an entry for
+a stored code, or with a unit that is not a positive finite fp32 is refused.
+
+    {"codes": [{"name": "fitq_q3k2", "code_id": 1032, "value": "q3", "K": 2, "delta": 0, "centre": 22.5,
+                "unit": 0.1328258514404297}, ...]}
+
+`code_id` is the `fitq` marker (section 2.1); `value`, `K`, `delta` and `centre` repeat this section's definition of
+the code; `unit` is the fp32 value written exactly. A package lists both Q codes of its value function's K = 2 / K = 3
+pair, also when its experts store only one.
+
 ## 4. Value arithmetic (rotated weight)
 
 With `s = fp32(fitq_srow[16*tj + c])` (the fp16 value converted exactly), evaluated left to right in fp32, as in
@@ -297,7 +309,8 @@ not part of this format.
 - Rounding for `plain8`: FITQ's rule, `u = clamp(round(w / s) + 128, 1, 255)` with GPTQ feedback one input
   feature at a time through the Cholesky factor of the inverse of the same Hessian, run from the last input
   feature to the first (the direction of our block LDLQ).
-- Codes are fixed: no codebook parameter is fitted or stored. `unit` and `centre` are the constants above.
+- Codes are fixed per package: no codebook parameter is fitted per tensor. `centre` is the constant above, and so is
+  `unit` for every code but the Q codes, whose units are stored in the package's `codes.json` (section 3.5).
 
 ### SyAv CUDA beam dispatch
 
