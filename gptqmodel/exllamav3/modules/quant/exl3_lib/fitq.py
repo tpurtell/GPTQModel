@@ -18,7 +18,7 @@ import threading
 
 import torch
 
-from .refit import scale_refit_iterations
+from .refit import PLAIN_PREFIX, plain_scales_requested, scale_refit_iterations
 
 M32 = 0xFFFFFFFF
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
@@ -1261,13 +1261,32 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     return new_srow, new, accepted
 
 
+def hessian_error(E, weight, H, reg: float):
+    """(status, numerator, denominator, ratio) of the undamped Hessian-weighted error of ``E`` against ``weight``."""
+    from . import quantize as Q
+
+    if H is None:
+        return "not_applicable_fallback", None, None, None
+    num = float(Q.block_trace(E, H).item()) - reg * float(Q._chunked_frobenius_sq(E).item())
+    den = float(Q.block_trace(weight, H).item()) - reg * float(Q._chunked_frobenius_sq(weight).item())
+    if den > 0 and num >= 0 and math.isfinite(num) and math.isfinite(den):
+        return "ok", num, den, num / den
+    return "undamped_cancellation", num, den, None
+
+
 def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *, plain8=False,
                     decode=reconstruct_rotated):
     """The optional refit (``refit_scales``) of one encoded matrix, shared by the finish phases of every FITQ code.
-    Returns (srow, weight_q, metrics): the inputs when nothing was kept, metrics None when the option is off."""
+
+    Returns (srow, weight_q, metrics, plain): the inputs when nothing was kept, metrics None when the option is off.
+    ``metrics["plain"]`` holds the error fields an encode with the option off reports differently, and ``plain`` the
+    tensors of that package (``plain.fitq_srow``) when ``plain_scales`` is set, else empty."""
     iterations = scale_refit_iterations(quant_args)
     if not iterations:
-        return srow, weight_q, None
+        return srow, weight_q, None, {}
+    plain = ({PLAIN_PREFIX + "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True)}
+             if plain_scales_requested(quant_args) else {})
+    plain_q = weight_q
     metrics = {"iterations": iterations}
     if H is None:
         metrics["status"] = "skipped_fallback"
@@ -1281,7 +1300,20 @@ def _refit_finished(quant_args: dict, weight, weight_q, trellis, srow, H, sv, *,
             weight_q = weight_q if refit_q is None else refit_q
         except torch.OutOfMemoryError:
             metrics["status"] = "out_of_memory"
-    return srow, weight_q, metrics
+    metrics["plain"] = finished_error_fields(weight - plain_q, weight, H, quant_args)
+    return srow, weight_q, metrics, plain
+
+
+def finished_error_fields(E, weight, H, quant_args: dict) -> dict:
+    """The error fields of a FITQ finish step that depend on the stored row scales."""
+    from . import quantize as Q
+
+    reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
+    reconstruction = Q.reconstruction_error_metrics(E, weight)
+    status, num, _, ratio = hessian_error(E, weight, H, reg)
+    return {"hessian_weighted_error_numerator": num, "hessian_weighted_relative_error": ratio,
+            "reported_metric_value": reconstruction["mse"] if H is None else ratio,
+            "hessian_metric_status": status, "reconstruction": reconstruction}
 
 
 # --------------------------------------------------------------------------------------------- quantizer entry
@@ -1372,22 +1404,13 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     trellis = trellis.reshape(k // 16, n // 16, tile_width(bits))
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     # plain8 refits its scales inside ldlq_plain8.
-    srow, weight_q, refit_metrics = _refit_finished(quant_args, weight, weight_q, trellis, srow, H, sv,
-                                                    plain8=bits == PLAIN8_BITS)
+    srow, weight_q, refit_metrics, plain = _refit_finished(quant_args, weight, weight_q, trellis, srow, H, sv,
+                                                           plain8=bits == PLAIN8_BITS)
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
-    status, num, den, ratio = "not_applicable_fallback", None, None, None
-    proxy_err = error_metrics["mse"]
-    if H is not None:
-        num = float(Q.block_trace(E, H).item()) - reg * float(Q._chunked_frobenius_sq(E).item())
-        den = float(Q.block_trace(weight, H).item()) - reg * float(Q._chunked_frobenius_sq(weight).item())
-        if den > 0 and num >= 0 and math.isfinite(num) and math.isfinite(den):
-            status, ratio = "ok", num / den
-            proxy_err = ratio
-        else:
-            status = "undamped_cancellation"
-            proxy_err = -1.0
+    status, num, den, ratio = hessian_error(E, weight, H, reg)
+    proxy_err = error_metrics["mse"] if H is None else ratio if status == "ok" else -1.0
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,
@@ -1427,6 +1450,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "trellis": trellis.contiguous(),
         "fitq": torch.tensor(CODE_IDS[bits], dtype=torch.int32),
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
+        **plain,
     }
     if return_weight_q:
         weight_q = Q.preapply_had_l(weight_q, Q.had_k)

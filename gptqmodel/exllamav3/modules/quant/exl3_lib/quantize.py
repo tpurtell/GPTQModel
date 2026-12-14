@@ -25,7 +25,7 @@ from .codebooks.trellis import (
     trellis_tile_words,
 )
 from .host_memory import exl3_host_reservation
-from .refit import refit_exl3_scales, scale_refit_iterations
+from .refit import PLAIN_PREFIX, plain_scales_requested, refit_exl3_scales, scale_refit_iterations
 
 
 # Constant
@@ -2694,6 +2694,8 @@ def _exl3_finish(
     # needs the dequantized-weight-space Hessian, so it skips a fallback matrix
     # and a cached H_t conjugated with another projection's scales.
     refit_iterations = scale_refit_iterations(quant_args)
+    keep_plain = plain_scales_requested(quant_args)
+    plain_su, plain_sv = su, sv
     refit = None
     refit_status = None
     if refit_iterations:
@@ -2803,7 +2805,13 @@ def _exl3_finish(
     proxy_precision = None if q_fallback else "fp32_pre_fp16_cast"
     refit_metrics = None
     if refit_iterations:
-        refit_metrics = {"iterations": refit_iterations, "status": refit_status}
+        # The fields an encode with the option off reports differently: the record of the package without the refit.
+        refit_metrics = {"iterations": refit_iterations, "status": refit_status, "plain": {
+            "hessian_weighted_error_numerator": hessian_num,
+            "hessian_weighted_relative_error": hessian_ratio,
+            "reported_metric_value": error_metrics["mse"] if q_fallback else hessian_ratio,
+            "hessian_proxy_precision": proxy_precision,
+        }}
         if refit is not None:
             su_rms_sq = su_rms * su_rms
             # An overflowing cast has no error: strict JSON (checkpoints, ledger, remote replies) takes None.
@@ -2906,14 +2914,16 @@ def _exl3_finish(
 
     # The marker indicates which codebook to use during inference, per individual tensor.
     out_tensors.update(codebook.marker_tensors(quant_args["K"]))
-    out_tensors.update(codebook.extra_tensors({
-        "bits": quant_args["K"],
-        "su": su,
-        "sv": sv,
-        "apply_out_scales": apply_out_scales,
-        "g_scale": g_scale,
-        "q_fallback": q_fallback,
-    }))
+    extra = {"bits": quant_args["K"], "apply_out_scales": apply_out_scales, "g_scale": g_scale,
+             "q_fallback": q_fallback}
+    out_tensors.update(codebook.extra_tensors(dict(extra, su=su, sv=sv)))
+    if keep_plain:
+        plain = {
+            "suh": plain_su.flatten().contiguous().to(dtype=torch.half, copy=True),
+            "svh": plain_sv.flatten().contiguous().to(dtype=torch.half, copy=True),
+            **codebook.extra_tensors(dict(extra, su=plain_su, sv=plain_sv)),
+        }
+        out_tensors.update({PLAIN_PREFIX + key: value for key, value in plain.items()})
 
     quant_args.update({
         "apply_out_scales": apply_out_scales,

@@ -19,6 +19,7 @@ from gptqmodel.exllamav3.modules.quant.exl3_lib.codebooks import get_codebook
 from gptqmodel.utils import glm5_core
 from gptqmodel.utils.exl3_projection_checkpoint import canonical_json_bytes
 
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 REG = 0.025
 CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4, 6, 8)]
@@ -72,7 +73,7 @@ def _problem(k=128, n=256, seed=1, noise=0.15, su_scale=1.0, sv_scale=1.0, dead=
     H = (0.5 * (H + H.T)).float()
     # The covariance H_t really stands for, after its FP32 storage.
     G = rot @ H.double() @ rot - reg * torch.eye(k, dtype=torch.float64)
-    return dict(wr=wr, wq=wq, su=su, sv=sv, H=H, reg=reg, G=0.5 * (G + G.T), s=s)
+    return {"wr": wr, "wq": wq, "su": su, "sv": sv, "H": H, "reg": reg, "G": 0.5 * (G + G.T), "s": s}
 
 
 def _oracle(p, su, sv):
@@ -88,6 +89,11 @@ def _refit(p, iterations, device="cpu"):
     return R.refit_exl3_scales(p["wr"].clone().to(device), p["wq"].clone().to(device), p["su"].to(device),
                                p["sv"].to(device), p["H"].to(device), reg_addend=p["reg"], iterations=iterations,
                                device=torch.device(device), had_k=128, had_n=128)
+
+
+def _as_off(metrics):
+    """The metrics of the package without the refit, from those of an encode with it."""
+    return {key: value for key, value in metrics.items() if key != "scale_refit"} | metrics["scale_refit"]["plain"]
 
 
 def _is_fp16(x):
@@ -245,10 +251,11 @@ def _finish(p, monkeypatch, **refit):
     """Phase 3 of the shared quantizer body on a hand-made encoded matrix, on the CPU; only the CUDA packer is cut."""
     monkeypatch.setattr(Q, "pack_trellis", lambda encoded, args: encoded)
     su_rms = float(p["su"].double().square().mean().sqrt())
-    state = dict(codebook=get_codebook("mcg"), device=torch.device("cpu"), weight_r=p["wr"].clone(), weight_copy=None,
-                 su=p["su"], sv=p["sv"], H=p["H"], q_fallback=False, apply_out_scales=True, g_scale=1.0,
-                 scale_search_mse=0.0, su_rms=su_rms, hessian_uses_su_scale=True, count=1024,
-                 weight_q=p["wq"].clone(), encoded_q=torch.zeros(1, dtype=torch.int16))
+    state = {"codebook": get_codebook("mcg"), "device": torch.device("cpu"), "weight_r": p["wr"].clone(),
+             "weight_copy": None, "su": p["su"], "sv": p["sv"], "H": p["H"], "q_fallback": False,
+             "apply_out_scales": True, "g_scale": 1.0, "scale_search_mse": 0.0, "su_rms": su_rms,
+             "hessian_uses_su_scale": True, "count": 1024, "weight_q": p["wq"].clone(),
+             "encoded_q": torch.zeros(1, dtype=torch.int16)}
     args = {"K": 4, "hessian_regularization_diagonal_addend": p["reg"], **refit}
     _, _, packed = Q._exl3_finish(state, args, False)
     return packed, args["error_metrics"], su_rms
@@ -282,7 +289,8 @@ def test_refit_never_reports_a_negative_error_as_ok(monkeypatch):
     assert checked
 
 
-@pytest.mark.parametrize("su_scale,sv_scale,baseline_finite", [(2.0 ** -16, 64.0, True), (2.0 ** 18, 2.0 ** -8, False)])
+@pytest.mark.parametrize("su_scale,sv_scale,baseline_finite",
+                         [(2.0 ** -16, 64.0, True), (2.0 ** 18, 2.0 ** -8, False)])
 def test_balancing_repairs_subnormal_and_overflowing_casts(su_scale, sv_scale, baseline_finite):
     p = _problem(seed=6, su_scale=su_scale, sv_scale=sv_scale)
     r = _refit(p, 2)
@@ -292,6 +300,72 @@ def test_balancing_repairs_subnormal_and_overflowing_casts(su_scale, sv_scale, b
     assert r.error_after == pytest.approx(_oracle(p, r.su, r.sv), rel=1e-6)
     # The same matrix with scales in range finds the same error (quadratic in sv): the shift itself costs nothing.
     assert r.error_after == pytest.approx(_refit(_problem(seed=6), 2).error_after * sv_scale ** 2, rel=1e-2)
+
+
+@pytest.mark.parametrize("args,message", [({"plain_scales": 1, "refit_scales": 1}, "bool"),
+                                          ({"plain_scales": True}, "needs refit_scales"),
+                                          ({"plain_scales": True, "refit_scales": 0}, "needs refit_scales")])
+def test_plain_scales_is_validated(args, message):
+    with pytest.raises(ValueError, match=message):
+        R.plain_scales_requested(args)
+    weight = torch.randn(128, 128)
+    raw = {"H": torch.eye(128), "count": 8, "finalized": False}
+    with pytest.raises(ValueError, match="plain_scales"):
+        glm5_core._projection_inputs(weight, raw, bits=4, seed=1, sigma=.025, device="cpu", codebook="mcg",
+                                     apply_out_scales=None, fitq_keep=None, refit_scales=args.get("refit_scales", 0),
+                                     plain_scales=args["plain_scales"])
+    assert not R.plain_scales_requested({"refit_scales": 2}) and R.plain_scales_requested(
+        {"refit_scales": 2, "plain_scales": True})
+
+
+def test_the_trellis_finish_returns_the_plain_scales_and_their_error(monkeypatch):
+    p = _problem(256, 256, seed=9, noise=0.3)
+    off, off_metrics, _ = _finish(p, monkeypatch)
+    refit, refit_metrics, _ = _finish(p, monkeypatch, refit_scales=2)
+    both, both_metrics, _ = _finish(p, monkeypatch, refit_scales=2, plain_scales=True)
+    assert refit_metrics["scale_refit"]["status"] == "ok" and both_metrics == refit_metrics
+    assert {key: value for key, value in both.items() if not key.startswith("plain.")}.keys() == refit.keys()
+    assert all(torch.equal(both[key], refit[key]) for key in refit)
+    assert {key for key in both if key.startswith("plain.")} == {"plain.suh", "plain.svh"}
+    assert all(torch.equal(both["plain." + key], off[key]) for key in ("suh", "svh"))
+    assert not torch.equal(both["suh"], off["suh"])
+    assert _as_off(refit_metrics) == off_metrics and refit_metrics != off_metrics
+    assert "plain.suh" not in refit and "scale_refit" not in off_metrics
+
+
+def _checked_outputs(monkeypatch, packed, metrics, **args):
+    """glm5_core._projection_outputs with the tensor validator recorded instead of run."""
+    seen = []
+    monkeypatch.setattr(glm5_core, "validate_core_tensors",
+                        lambda tensors, shape, codebook: seen.append(dict(tensors)) or {"bits": 4})
+    base = {"quantizer_path": "hessian_ldlq", "hessian_metric_status": "ok", "hessian_sample_count": 8,
+            "hessian_numerical_contract": glm5_core._HESSIAN_CONTRACT, "hessian_storage_dtype": "torch.float32",
+            "hessian_transform_compute_dtype": "torch.float64", "reported_metric_value": .1,
+            "hessian_weighted_error_numerator": .1, "hessian_weighted_reference_denominator": 1.0,
+            "hessian_weighted_relative_error": .1}
+    glm5_core._projection_outputs(packed, dict(args, error_metrics=dict(base, **metrics)), [128, 128], 8, 0, bits=4,
+                                  codebook="mcg")
+    return seen
+
+
+def test_the_projection_api_checks_the_plain_scales(monkeypatch):
+    stored = {"suh": torch.ones(128).half(), "svh": torch.ones(128).half(), "trellis": torch.zeros(8, 8, 64,
+                                                                                                 dtype=torch.int16)}
+    plain = {"plain.suh": torch.full((128,), 2.0).half(), "plain.svh": torch.ones(128).half()}
+    refit = {"scale_refit": {"plain": {"hessian_weighted_relative_error": .2}}}
+    seen = _checked_outputs(monkeypatch, stored | plain, refit, plain_scales=True)
+    assert seen[0].keys() == stored.keys()                       # the refit package, then the plain one
+    assert torch.equal(seen[1]["suh"], plain["plain.suh"]) and torch.equal(seen[1]["trellis"], stored["trellis"])
+    for packed, metrics, args, message in (
+            (stored | plain, refit, {}, "not asked for"),
+            (stored, refit, {"plain_scales": True}, "none that were"),
+            (stored | {"plain.fitq_srow": torch.ones(128).half()}, refit, {"plain_scales": True}, "lacks"),
+            (stored | plain, {}, {"plain_scales": True}, "without the refit"),
+            (stored | plain, {"scale_refit": {"plain": {"hessian_weighted_relative_error": float("nan")}}},
+             {"plain_scales": True},
+             "without the refit")):
+        with pytest.raises(ValueError, match=message):
+            _checked_outputs(monkeypatch, packed, metrics, **args)
 
 
 @pytest.mark.parametrize("value", [-1, True, 1.5, "2", None])
@@ -317,7 +391,7 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     weight = (codes * true + 0.1 * codes.std() * true * torch.randn(k, n, generator=g)).float()
     srow = F.fp16_round(true * (1 + 0.1 * torch.randn(n, generator=g)))
     H = base["H"]
-    p = dict(weight=weight, G=H.double() - base["reg"] * torch.eye(k, dtype=torch.float64))
+    p = {"weight": weight, "G": H.double() - base["reg"] * torch.eye(k, dtype=torch.float64)}
     new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
                                                 base["reg"], torch.ones(1, n, device=device), decode)
     new, decoded = new.cpu(), decoded.cpu()
@@ -403,8 +477,25 @@ def test_fitq_refit_out_of_memory_keeps_the_plain_scales(monkeypatch):
         raise torch.OutOfMemoryError("test")
     monkeypatch.setattr(F, "refit_row_scales", fail)
     args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
-    kept, weight_q, metrics = F._refit_finished(args, weight, weight, trellis, srow, H, sv)
-    assert kept is srow and weight_q is weight and metrics == {"iterations": 1, "status": "out_of_memory"}
+    kept, weight_q, metrics, plain = F._refit_finished(args, weight, weight, trellis, srow, H, sv)
+    assert kept is srow and weight_q is weight and plain == {}
+    assert metrics["status"] == "out_of_memory" and metrics["plain"]["hessian_weighted_relative_error"] == 0.0
+
+
+def test_fitq_finish_returns_the_plain_row_scales_and_their_error():
+    weight, trellis, srow, H, reg, sv = _row_case(dead=0)
+    weight_q = F.reconstruct_rotated(trellis, srow.half())
+    args = {"refit_scales": 1, "hessian_regularization_diagonal_addend": reg}
+    kept, refit_q, metrics, plain = F._refit_finished(args, weight, weight_q, trellis, srow, H, sv)
+    assert plain == {} and metrics["status"] == "ok" and not torch.equal(kept, srow)
+    both_args = dict(args, plain_scales=True)
+    _, _, both_metrics, plain = F._refit_finished(both_args, weight, weight_q, trellis, srow, H, sv)
+    assert both_metrics == metrics and list(plain) == ["plain.fitq_srow"]
+    assert plain["plain.fitq_srow"].dtype == torch.float16 and torch.equal(plain["plain.fitq_srow"], srow.half())
+    # The error the same finish reports with the option off.
+    assert metrics["plain"] == F.finished_error_fields(weight - weight_q, weight, H, args)
+    assert metrics["plain"]["hessian_weighted_relative_error"] == F.hessian_error(weight - weight_q, weight, H, reg)[3]
+    assert metrics["plain"]["hessian_weighted_relative_error"] > F.hessian_error(weight - refit_q, weight, H, reg)[3]
 
 
 # ------------------------------------------------------------------------------------------ shipped quantizers
@@ -506,6 +597,34 @@ def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits):
 
 
 @cuda
+@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 2), ("mul1", 4), ("3inst", 3), ("fitq", 8)]
+                         + FITQ_CODES)
+def test_one_encode_yields_both_packages(codebook, bits):
+    """plain_scales: the packed result is the refit package, and with the plain scales swapped in it is,
+    byte for byte and with the same error, what an encode with the option off returns."""
+    weight, raw = _projection(int(7 * bits))
+    off, off_metrics, off_evidence = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook)
+    refit, refit_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook, refit_scales=3)
+    both, both_metrics, evidence = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook,
+                                                                 refit_scales=3, plain_scales=True)
+    plain = R.plain_tensors(both)
+    stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
+    assert both_metrics == refit_metrics and evidence == off_evidence
+    assert stored.keys() == refit.keys() and all(torch.equal(stored[key], refit[key]) for key in refit)
+    assert set(plain) == ({"fitq_srow"} if "fitq_srow" in off else {"suh", "svh"})
+    swapped = stored | plain
+    assert swapped.keys() == off.keys() and all(torch.equal(swapped[key], off[key]) for key in off)
+    assert _as_off(refit_metrics) == off_metrics
+    if not (codebook == "fitq" and bits == 8):
+        assert any(not torch.equal(stored[key], off[key]) for key in plain)
+    batched = glm5_core.quantize_projections([(weight, raw)] * 2, bits=bits, codebook=codebook, refit_scales=3,
+                                             plain_scales=True)
+    for packed, metrics, _ in batched:
+        assert packed.keys() == both.keys() and all(torch.equal(packed[key], both[key]) for key in both)
+        assert metrics == both_metrics
+
+
+@cuda
 def test_the_returned_weight_is_the_packed_reconstruction_after_a_refit():
     weight, raw = _projection(5)
     args = {"K": 3, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")], "codebook": "mcg",
@@ -518,11 +637,13 @@ def test_the_returned_weight_is_the_packed_reconstruction_after_a_refit():
 @cuda
 def test_refit_out_of_memory_keeps_the_plain_scales(monkeypatch):
     weight, raw = _projection(6)
-    plain, _, _ = glm5_core.quantize_projection(weight, raw, bits=4, codebook="mcg")
+    plain, plain_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=4, codebook="mcg")
 
     def fail(*args, **kwargs):
         raise torch.OutOfMemoryError("test")
     monkeypatch.setattr(Q, "refit_exl3_scales", fail)
     packed, metrics, _ = glm5_core.quantize_projection(weight, raw, bits=4, codebook="mcg", refit_scales=2)
-    assert metrics["scale_refit"] == {"iterations": 2, "status": "out_of_memory"}
+    assert {key: metrics["scale_refit"][key] for key in ("iterations", "status")} == {"iterations": 2,
+                                                                                      "status": "out_of_memory"}
+    assert _as_off(metrics) == plain_metrics == {key: value for key, value in metrics.items() if key != "scale_refit"}
     assert all(torch.equal(packed[key], plain[key]) for key in plain)

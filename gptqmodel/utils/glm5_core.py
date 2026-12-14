@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from ..exllamav3.modules.quant.exl3_lib.refit import PLAIN_PREFIX
 from .exl3_router_candidates import bind_sigmoid_grouped_router_recovery, learned_router_ranked_choices
 from .kimi_k3_core_format import marked_codebook, reconstruct_core_projection, validate_core_tensors
 from .kimi_k3_core_stream import DenseRawHessian, capture_linear_input
@@ -30,7 +31,7 @@ def _quantizer():
 
 
 def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebook, apply_out_scales, fitq_keep,
-                       refit_scales=0):
+                       refit_scales=0, plain_scales=False):
     """Validate one projection and stage its working copy, owned raw Hessian and quantizer arguments."""
     marked = marked_codebook(codebook)
     if marked is None:
@@ -86,6 +87,10 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         raise ValueError("refit_scales is a non-negative integer")
     if refit_scales:
         args["refit_scales"] = refit_scales
+    if not isinstance(plain_scales, bool) or plain_scales and not refit_scales:
+        raise ValueError("plain_scales is a bool and needs refit_scales")
+    if plain_scales:
+        args["plain_scales"] = True
     return working, raw, args, shape, raw_hessian["count"], identity_rows
 
 
@@ -107,25 +112,45 @@ def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, code
     if metrics["hessian_weighted_reference_denominator"] <= 0:
         raise ValueError("calibrated reference energy must be positive")
     packed = {key: value.detach().cpu() for key, value in packed.items()}
-    evidence = validate_core_tensors(packed, shape, codebook=codebook)
+    plain = {key: value for key, value in packed.items() if key.startswith(PLAIN_PREFIX)}
+    if bool(plain) != bool(args.get("plain_scales")):
+        raise ValueError("quantizer returned plain scales that were not asked for, or none that were")
+    stored = {key: value for key, value in packed.items() if key not in plain}
+    evidence = validate_core_tensors(stored, shape, codebook=codebook)
     if evidence["bits"] != bits:
         raise ValueError("quantizer returned a different bitrate")
+    if plain:
+        # The package without the refit: the same codes with the plain scales swapped in.
+        unknown = {key[len(PLAIN_PREFIX):] for key in plain} - set(stored)
+        if unknown:
+            raise ValueError(f"plain scales name tensors the package lacks: {sorted(unknown)}")
+        validate_core_tensors(stored | {key[len(PLAIN_PREFIX):]: value for key, value in plain.items()}, shape,
+                              codebook=codebook)
+        value = metrics.get("scale_refit", {}).get("plain", {}).get("hessian_weighted_relative_error")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError("invalid relative error of the package without the refit")
     evidence.update(hessian_rows=count, identity_rows=identity_rows,
                     replay="serialized-exl3-fp16-scales-reconstructed-then-native-output-crop")
     return packed, metrics, evidence
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
     its declared ``identity_rows`` count is retained in the returned evidence.
     Dense callers omit that key and therefore declare zero synthetic rows.
+
+    ``refit_scales`` refits the stored scales once the codes are fixed (rounds; 0, the default, changes nothing).
+    With ``plain_scales`` the packed result also holds ``plain.<name>`` for each scale tensor the refit may change:
+    the package without the refit is the packed tensors with those swapped in, and the metrics updated with
+    ``metrics["scale_refit"]["plain"]`` (without ``scale_refit``) are what an encode with the option off reports.
     """
     working, raw, args, shape, count, identity_rows = _projection_inputs(
         weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
-        apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales)
+        apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales,
+        plain_scales=plain_scales)
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     return _projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
 
@@ -134,7 +159,7 @@ PROJECTIONS_MAX_BATCH = 16           # projections staged on the device per batc
 
 
 @torch.no_grad()
-def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, max_batch=PROJECTIONS_MAX_BATCH):
+def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, max_batch=PROJECTIONS_MAX_BATCH):
     """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
 
     Bit-identical to calling ``quantize_projection`` on each pair in order. ``items`` is
@@ -147,7 +172,8 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
     if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
         raise ValueError("max_batch must be a positive integer")
     arguments = dict(bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
-                     apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales)
+                     apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales,
+                     plain_scales=plain_scales)
     marked = marked_codebook(codebook)
     size = max_batch if marked is not None and hasattr(marked, "quantize_many") else 1
     items, results = iter(items), []

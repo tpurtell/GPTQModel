@@ -72,6 +72,16 @@ reported relative error is that of the serialized `suh` / `svh`. Without one it 
 reports `fp32_fp16_row_scales`, because its row scales are FP16 values from the start. A `dynamic` rule can set
 `refit_scales` for some modules only. A non-zero value is also part of the checkpoint metadata, the projection
 checkpoint request and the remote worker request, so a resumed run never mixes refitted and plain projections.
+`scale_refit["plain"]` holds the error fields that the same encode reports differently with the option off.
+
+## Both packages from one encode
+
+The refit never changes a code, so the package without it is the same codes with the plain FP16 scales.
+`glm5_core.quantize_projection(s)(..., refit_scales=N, plain_scales=True)` returns them beside the packed result:
+`plain.suh` and `plain.svh` for the trellis codebooks, and `plain.fitq_srow` for FITQ. Swap them in, and update the
+metrics with `scale_refit["plain"]`, and both match what an encode with `refit_scales=0` returns. So a caller can write a
+package with the refit and one without it from a single encode, sharing the code bytes. The entry point validates both
+tensor sets. `plain_scales` needs `refit_scales`; the option is off by default.
 
 The proxy error measures fit to the calibration covariance. It does not by itself show better model quality.
 Tests: `tests/test_exl3_scale_refit.py` and `tests/test_exl3_scale_refit_config.py`.

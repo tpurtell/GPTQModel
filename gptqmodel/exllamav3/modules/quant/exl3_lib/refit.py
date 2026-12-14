@@ -73,6 +73,26 @@ def scale_refit_iterations(quant_args: dict) -> int:
     return value
 
 
+#: Prefix of the plain FP16 scales in a packed result when ``plain_scales`` is set.
+PLAIN_PREFIX = "plain."
+
+
+def plain_scales_requested(quant_args: dict) -> bool:
+    """``quant_args["plain_scales"]``: also return the scales without the refit, so that one encode yields both
+    packages (codes are shared; only the scale tensors differ). Needs ``refit_scales``."""
+    value = quant_args.get("plain_scales", False)
+    if not isinstance(value, bool):
+        raise ValueError("plain_scales must be a bool")
+    if value and not scale_refit_iterations(quant_args):
+        raise ValueError("plain_scales needs refit_scales")
+    return value
+
+
+def plain_tensors(tensors: dict) -> dict:
+    """The ``plain_scales`` entries of a packed result, keyed as packed (``plain.suh`` -> ``suh``)."""
+    return {key[len(PLAIN_PREFIX):]: value for key, value in tensors.items() if key.startswith(PLAIN_PREFIX)}
+
+
 @dataclass(frozen=True)
 class ScaleRefit:
     """Result of :func:`refit_exl3_scales`.

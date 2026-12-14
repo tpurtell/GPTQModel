@@ -1094,23 +1094,14 @@ def _split_exp_finish(
     state.clear()
 
     trellis = pack_states_to_trellis(states, code).reshape(k // 16, n // 16, 16 * bits).contiguous()
-    srow, weight_q, refit_metrics = _fitq._refit_finished(
+    srow, weight_q, refit_metrics, plain = _fitq._refit_finished(
         quant_args, weight, weight_q, trellis, srow, H, sv,
         decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
-    status, num, den, ratio = "not_applicable_fallback", None, None, None
-    proxy_err = error_metrics["mse"]
-    if H is not None:
-        reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
-        num = float(Q.block_trace(E, H).item()) - reg * float(Q._chunked_frobenius_sq(E).item())
-        den = float(Q.block_trace(weight, H).item()) - reg * float(Q._chunked_frobenius_sq(weight).item())
-        if den > 0 and num >= 0 and math.isfinite(num) and math.isfinite(den):
-            status, ratio = "ok", num / den
-            proxy_err = ratio
-        else:
-            status = "undamped_cancellation"
-            proxy_err = -1.0
+    reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
+    status, num, den, ratio = _fitq.hessian_error(E, weight, H, reg)
+    proxy_err = error_metrics["mse"] if H is None else ratio if status == "ok" else -1.0
     quant_args["error_metrics"] = {
         "schema": "gptqmodel.exl3-trellis-error",
         "schema_version": 1,
@@ -1154,6 +1145,7 @@ def _split_exp_finish(
         "trellis": trellis,
         "fitq": torch.tensor(int(code.code_id), dtype=torch.int32),
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
+        **plain,
     }
     if return_weight_q:
         weight_q = Q.preapply_had_l(weight_q, Q.had_k)
