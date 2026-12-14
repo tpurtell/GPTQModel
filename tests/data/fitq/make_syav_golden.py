@@ -63,7 +63,7 @@ def main():
     gold = {"fitq_commit": commit, "decode": {}, "encode": {}}
 
     for name in ("t2", "t2p5", "t3"):
-        code = F.SYAV_CODES[name]
+        code = {"t2": F.T2, "t2p5": F.T2P5, "t3": F.T3}[name]
         words = torch.tensor(xorshift(code.words), dtype=torch.int64)
         tile = F._words_to_trellis(F.interleave_words(words, code))
         gold["decode"][code.name] = {
@@ -78,7 +78,7 @@ def main():
     X = fixtures()
     gold["encode"]["x_f32_b64"] = b64(X)
     for name, keeps in KEEPS.items():
-        code = F.SYAV_CODES[name]
+        code = {"t2": F.T2, "t2p5": F.T2P5, "t3": F.T3}[name]
         spec_path = src / "fitq" / "format" / "specs" / name / "spec.py"
         spec_mod = importlib.util.spec_from_file_location(f"fitq_spec_{name}", spec_path)
         spec = importlib.util.module_from_spec(spec_mod)

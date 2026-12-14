@@ -372,10 +372,10 @@ class ExllamaV3TorchLinear(nn.Module):
         if allow_meta and any(value is not None and value.device.type == "meta"
                               for value in tensors.values()):
             return validate_fitq_tensors(tensors, name=self.name, allow_meta=True, declared=declared)
-        signature = tuple(
+        signature = (declared, *(
             (id(value), None if value is None or value.is_inference() else value._version)
             for value in tensors.values()
-        )
+        ))
         cached = getattr(self, "_fitq_validated", None)
         if cached is None or cached[0] != signature:
             cached = (signature, validate_fitq_tensors(tensors, name=self.name, declared=declared))

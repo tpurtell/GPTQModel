@@ -29,7 +29,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
 | `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes) |
-| `<name>.suh` | fp16 | `[in]` | input signs times input-channel scales: any finite value (FITQp writes unit-RMS magnitudes of at least `2^-14`) |
+| `<name>.suh` | fp16 | `[in]` | input signs times input-channel scales: finite and nonzero (FITQp writes unit-RMS magnitudes of at least `2^-14`) |
 | `<name>.svh` | fp16 | `[out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel |
 
 - Tile `trellis[ti, tj]` covers input features `16*ti .. 16*ti+15` and output features `16*tj .. 16*tj+15`.
@@ -87,6 +87,28 @@ its **code id**:
   "fitq_t2p5"` and `bits` 2.5, and a checkpoint whose routed experts are `fitq_t2p5` declares `bits` 2.5.
 - An engine that keys widths by an integer (decoder tiers, kernel tables, package names) uses the code id; tile
   bytes always come from the tile width (`32*K`: 80 bytes for `fitq_t2p5`), never from `32 * code id`.
+
+How `validate_fitq_tensors` resolves the code (every loader and reconstruction path calls it first):
+
+```mermaid
+flowchart TD
+    A["tensors: trellis, suh, svh, fitq, fitq_srow<br/>declared = tensor_storage code name or None"] --> B{"exactly the fitq marker?"}
+    B -- no --> X["refuse"]
+    B -- yes --> C{"fitq marker materialized?"}
+    C -- yes --> D{"marker value in CODES_BY_ID?"}
+    D -- no --> X
+    D -- yes --> E{"declared is None or equals the marker's code?"}
+    E -- no --> X
+    E -- yes --> F{"trellis width == code tile width?"}
+    F -- no --> X
+    C -- "no (meta, metadata only)" --> G{"exactly one code with this width<br/>and the declared name?"}
+    G -- no --> X
+    G -- yes --> H["code"]
+    F -- yes --> H
+    H --> I{"dims 128-aligned; suh fp16 [in] finite, nonzero;<br/>svh fp16 [out] of +-1 / 0; fitq_srow fp16 [out] finite > 0?"}
+    I -- no --> X
+    I -- yes --> J["return the code"]
+```
 
 ## 3. Tile contents
 

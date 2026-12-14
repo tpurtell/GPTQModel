@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """FITQ Q codes: the Q2 / Q3 value functions on the 8-bit split trellis at 2 bits (no fine bits) and 3 bits (one fine
 bit per value). Search, tile packing and decode; the codes, quantizer pipeline and storage checks are in `fitq.py`,
-the layout in docs/exl3-fitq-layout.md section 3.4.
+the layout in docs/exl3-fitq-layout.md section 3.5.
 
   - Search produces canonical unpacked tail-biting states int64 [..., n]:
       bits 0..31:  32-bit coarse state x_t

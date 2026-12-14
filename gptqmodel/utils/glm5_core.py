@@ -101,11 +101,21 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
 
 def fitq_input_scales(weights):
     """One FITQp input-scale vector [in] shared by several native [output, input] projections: pass all routed
-    experts' gate and up projections of a layer (or all their down projections) so that every expert of the layer
-    stores the same ``suh``. A projection quantized without a vector takes its own scales."""
-    from ..exllamav3.modules.quant.exl3_lib.fitq import input_scales
+    experts' gate and up projections of a layer so that every expert of the layer stores the same FC1 ``suh`` (the
+    shared FC1 rotation). Every other projection, each routed down projection included (Ask #264), is quantized
+    without a vector and takes its own scales. Streams one projection at a time."""
+    from ..exllamav3.modules.quant.exl3_lib.fitq import input_channel_energy, input_scales_from_energy
 
-    return input_scales([w.T for w in weights])
+    energy, columns = None, 0
+    for w in weights:
+        if w.ndim != 2 or (energy is not None and w.shape[1] != energy.shape[0]):
+            raise ValueError("FITQ input scales take [output, input] projections with one input width")
+        part = input_channel_energy(w.T)
+        energy = part if energy is None else energy + part.to(energy.device)
+        columns += int(w.shape[0])
+    if energy is None:
+        raise ValueError("FITQ input scales take at least one projection")
+    return input_scales_from_energy(energy, columns)
 
 
 def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, codebook):
@@ -462,6 +472,6 @@ def complete_moe(residual, normalized, moe):
 
 
 __all__ = ["GlmBF16Source", "DenseRawHessian", "capture_linear_input", "quantize_projection",
-           "reconstruct_projection", "validate_projection", "prepare_context", "attention_inputs",
+           "quantize_projections", "fitq_input_scales", "reconstruct_projection", "validate_projection", "prepare_context", "attention_inputs",
            "attention_entry", "attention_forward", "attention_finish", "shared_down_input",
            "router_choices", "complete_moe"]

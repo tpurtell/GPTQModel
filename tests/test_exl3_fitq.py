@@ -398,6 +398,7 @@ def _malformed():
         "srow dtype": edit("fitq_srow", lambda x: x.float()),
         "srow shape": edit("fitq_srow", lambda x: x[:-1]),
         "srow missing": lambda t: t.pop("fitq_srow"),
+        "suh zero": edit("suh", poke(0, 0.0)),
         "suh nan": edit("suh", poke(0, float("nan"))),
         "suh inf": edit("suh", poke(0, float("inf"))),
         "suh dtype": edit("suh", lambda x: x.float()),
@@ -441,6 +442,76 @@ def test_malformed_fitq_tensors_fail_closed_everywhere(case):
         native._ensure_inner()
     with pytest.raises(ValueError):
         native.tensor_storage_entry()
+
+
+def test_native_linear_wide_forward_checks_the_declared_code():
+    """A t3 marker under a storage map that declares q3k3 (both 48-int16 tiles) is refused on the BF16 / FP32 forward
+    too, not only by _ensure_inner and tensor_storage_entry."""
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+
+    W, raw = _synthetic(seed=3, n=128, rows=1024)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, device="cpu", keep=8, codes=F.SYAV_CODES)
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    assert F.validate_fitq_tensors(tensors) is F.T3
+    native = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    native.forward(torch.randn(2, 128, dtype=torch.bfloat16))               # valid under its own code
+    native.tensor_storage["codebook"] = "fitq_q3k3"                         # the cached helper must not survive
+    for dtype in (torch.bfloat16, torch.float32):
+        with pytest.raises(ValueError, match="disagrees with the declared code fitq_q3k3"):
+            native.forward(torch.randn(2, 128, dtype=dtype))
+
+
+def test_torch_linear_revalidates_when_the_declared_code_changes():
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    W, raw = _synthetic(seed=3, n=128, rows=1024)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, device="cpu", keep=8, codes=F.SYAV_CODES)
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    assert layer._validate_fitq() is F.T3                                  # cached
+    layer.tensor_storage["codebook"] = "fitq_q3k3"
+    with pytest.raises(ValueError, match="disagrees with the declared code fitq_q3k3"):
+        layer._validate_fitq()
+
+
+def test_input_scale_helpers_refuse_values_that_would_reach_the_encode_as_nan():
+    W = torch.randn(128, 128, generator=torch.Generator().manual_seed(1))
+    raw = {"H": torch.eye(128) * 64, "count": 64}
+
+    def encode(scales):
+        args = {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8,
+                "fitq_input_scales": scales}
+        H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
+        return F.quantize_fitq(W.clone(), H, args, False)
+    # Finite in fp64, +inf once narrowed to fp32; a bool vector; an int vector.
+    for scales in (torch.full((128,), 1e40, dtype=torch.float64), torch.ones(128, dtype=torch.bool),
+                   torch.ones(128, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="fitq_input_scales"):
+            encode(scales)
+    encode(torch.ones(128, dtype=torch.float64))                            # a valid fp64 vector still encodes
+    for energy in (-torch.ones(128, dtype=torch.float64), torch.full((128,), float("nan"), dtype=torch.float64),
+                   torch.ones(128, dtype=torch.bool)):
+        with pytest.raises(ValueError, match="energy"):
+            F.input_scales_from_energy(energy, 4)
+    with pytest.raises(ValueError, match="energy"):
+        F.input_scales_from_energy([1.0] * 128, 4)
+    with pytest.raises(ValueError, match="after fp16 rounding"):
+        F._normalized_input_scales(torch.full((128,), float("inf")))
+
+
+def test_fitq_refuses_a_hessian_finalized_with_another_matrix_suh():
+    """FITQp's suh differs per matrix: a Hessian finalized for one matrix (single use, no H_mean) cannot encode
+    another; the batched private factors (finalized for this very suh) and a fresh capture still can."""
+    g = torch.Generator().manual_seed(4)
+    A, B = (torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[:, None] for _ in range(2))
+    X = torch.randn(512, 128, generator=g)
+    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8}
+    H = {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}
+    F.quantize_fitq(A.clone(), H, args(), False)
+    assert H["finalized"] and "H_mean" not in H
+    with pytest.raises(ValueError, match="finalized with another suh"):
+        F.quantize_fitq(B.clone(), H, args(), False)
+    F.quantize_fitq(B.clone(), {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}, args(), False)
 
 
 def test_native_linear_refuses_valid_fitq():

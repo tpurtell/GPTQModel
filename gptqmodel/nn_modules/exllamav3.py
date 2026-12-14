@@ -169,7 +169,8 @@ class ExllamaV3Linear(nn.Module):
 
         self._normalize_inference_metadata()
         bias_version = self._bias_version()
-        signature: list[Any] = [str(trellis.device)]
+        # The declared code is part of the identity: the torch helper checks the FITQ marker against it.
+        signature: list[Any] = [str(trellis.device), (getattr(self, "tensor_storage", None) or {}).get("codebook")]
         for buffer_name in self._exl3_buffer_names:
             tensor = getattr(self, buffer_name, None)
             if tensor is None:
@@ -326,6 +327,9 @@ class ExllamaV3Linear(nn.Module):
             name=self.name,
             tensors=tensors,
             out_dtype=self.out_dtype,
+            # The declared code too: 32- and 48-int16 FITQ tiles are shared by several codes, so the BF16 / FP32
+            # forward must check the marker against the storage map like every other path.
+            tensor_storage=self.tensor_storage,
         )
         # This helper borrows our checkpoint buffers. Registering it as a child
         # would serialize the same packed tensors twice and make strict reload

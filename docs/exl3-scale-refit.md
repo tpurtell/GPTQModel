@@ -35,7 +35,7 @@ flowchart TD
 | `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales chosen before LDLQ | fitted to the codes, kept only if the error drops |
 | `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | RMS of each rotated output, chosen before LDLQ | fitted to the codes, per output |
 | `fitq_srow` of FITQ plain8 | fitted inside `ldlq_plain8` | the same |
-| codes, markers, FITQ signs | | unchanged, byte for byte |
+| codes, markers, FITQ suh / svh | | unchanged, byte for byte |
 
 Before this change `_exl3_finish` cast the pre-LDLQ `su` and `sv` to FP16, and only FITQ's plain8 code refitted its row
 scale (inside `ldlq_plain8`).

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """FITQ Q codes (exl3_lib/fitq_q.py): the Q2 / Q3 value functions on the split trellis at 2 bits (no fine bits) and
-3 bits (one fine bit), docs/exl3-fitq-layout.md section 3.4.
+3 bits (one fine bit), docs/exl3-fitq-layout.md section 3.5.
 
 Verifies:
   - the four stored codes (q2k2, q2k3, q3k2, q3k3): their format2 constants and marker ids;

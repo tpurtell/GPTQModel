@@ -27,8 +27,7 @@ CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4,
 FITQ_CODES = [code for code in F.CODES_BY_ID.values() if code is not F.PLAIN8]
 # The FITQ packages the shipped quantizer writes: (codebook, bits, code table). The `fitq` codebook writes FITQp;
 # the Q2 and SyAv tables encode through fitq.quantize_fitq(codes=...).
-FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES,
-               "syav": {2: F.SYAV_CODES["t2"], 2.5: F.SYAV_CODES["t2p5"], 3: F.SYAV_CODES["t3"]}}
+FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES, "syav": F.SYAV_CODES}
 FITQ_PACKAGES = ([("fitq", bits, "fitqp") for bits in (2, 2.5, 3, 4, 6)]
                  + [("fitq", bits, table) for table in ("q2", "syav") for bits in (2, 3)])
 
@@ -577,6 +576,43 @@ def test_every_fitq_code_returns_its_plain_row_scales_and_keeps_its_input_scales
         assert both_metrics["scale_refit"]["status"] == "skipped_plain8_refits_in_ldlq"
     else:
         assert both_metrics["scale_refit"]["status"] in ("ok", "no_improvement")
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(bits):
+    """Review #2869: FITQp suh holds input scales with a wide spread. The refit (fitq_srow only) is scored here by an
+    independent FP64 oracle in the original basis: the dense reconstruction diag(suh) H Wr H diag(svh) against the
+    raw covariance, sharing no code with the refit. The reported error is the oracle's, and the refit lowers it."""
+    g = torch.Generator().manual_seed(31 + bits)
+    k = n = 128
+    gains = torch.logspace(-2, 0.5, k)[torch.randperm(k, generator=g)]          # ~316x input-channel spread
+    weight = (torch.randn(k, n, generator=g, dtype=torch.float64) * gains[:, None].double()).float()
+    acts = torch.randn(2048, k, generator=g, dtype=torch.float64) @ (
+        torch.eye(k, dtype=torch.float64) + 0.3 * torch.randn(k, k, generator=g, dtype=torch.float64) / math.sqrt(k))
+    raw = {"H": (acts.T @ acts).float(), "count": 2048}
+
+    def encode(**options):
+        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 16,
+                **options}
+        H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
+        _, _, packed = F.quantize_fitq(weight.clone(), H, args, False)
+        return packed, args["error_metrics"]
+
+    def oracle(packed):
+        dense = F.reconstruct_fitq_tensors(packed, dtype=torch.float32).double()
+        C, W = raw["H"].double(), weight.double()
+        delta = W - dense
+        return float(torch.trace(delta.T @ C @ delta) / torch.trace(W.T @ C @ W))
+    both, metrics = encode(refit_scales=2, plain_scales=True)
+    stored = {key: value for key, value in both.items() if not key.startswith(R.PLAIN_PREFIX)}
+    plain = stored | R.plain_tensors(both)
+    spread = stored["suh"].float().abs()
+    assert float(spread.max() / spread.min()) > 50                              # strongly non-unit suh
+    assert metrics["scale_refit"]["status"] == "ok"
+    refit_error, plain_error = oracle(stored), oracle(plain)
+    assert refit_error < plain_error
+    assert metrics["hessian_weighted_relative_error"] == pytest.approx(refit_error, rel=1e-3)
+    assert metrics["scale_refit"]["plain"]["hessian_weighted_relative_error"] == pytest.approx(plain_error, rel=1e-3)
 
 
 @pytest.mark.parametrize("after,su_scale", [(-1e-3, 1.0), (1.7e308, 2.0 ** 8)])

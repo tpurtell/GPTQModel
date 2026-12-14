@@ -24,7 +24,8 @@ from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
 
 # SyAv codes by rate. FITQp writes t2p5 only; t2 / t3 are the codes earlier versions wrote at 2 / 3 bits, still
 # decoded by their marker, and encoded here through the code-table argument.
-SYAV = {2: F.SYAV_CODES["t2"], 2.5: F.SYAV_CODES["t2p5"], 3: F.SYAV_CODES["t3"]}
+SYAV = F.SYAV_CODES                       # width-keyed, as `codes=` takes it
+NAMED = {"t2": F.T2, "t2p5": F.T2P5, "t3": F.T3}
 GOLD = json.loads((Path(__file__).parent / "data" / "fitq" / "mc_fitq_syav_golden.json").read_text())
 M32 = 0xFFFFFFFF
 K_SPEC = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
@@ -130,7 +131,7 @@ def _sum_check(q):
 
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_decode_matches_fitq_spec_tile_vectors(name):
-    vec, code = TILE_VECTORS[name], F.SYAV_CODES[name]
+    vec, code = TILE_VECTORS[name], NAMED[name]
     assert (code.kS, code.words, code.centre) == (KS[name], 2 * KS[name], 32347 / 256)
     words = torch.tensor(_xorshift(code.words), dtype=torch.int64)
     q = F.decode_fitq_words(words, code).tolist()
@@ -147,7 +148,7 @@ def test_decode_matches_fitq_spec_tile_vectors(name):
 
 @pytest.mark.parametrize("name,nvals,words,q_head,total,check", RING_VECTORS)
 def test_decode_matches_fitq_spec_ring_vectors(name, nvals, words, q_head, total, check):
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     q = F.decode_syav_words(torch.tensor(words, dtype=torch.int64), code, nvals).tolist()
     assert len(q) == nvals and q[:len(q_head)] == q_head
     assert _sum_check(q) == (total, check)
@@ -156,7 +157,7 @@ def test_decode_matches_fitq_spec_ring_vectors(name, nvals, words, q_head, total
 
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_all_zero_stream_and_random_streams(name):
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     assert F.decode_fitq_words(torch.zeros(code.words, dtype=torch.int64), code).tolist() == [0] * 256
     g = torch.Generator().manual_seed(code.kS)
     rnd = torch.randint(0, 1 << 32, (4, code.words), generator=g, dtype=torch.int64)
@@ -204,7 +205,7 @@ def test_reconstruct_rotated_value_arithmetic(bits):
 @pytest.mark.parametrize("name,keep", [(n, k) for n, ks in (("t2", (64, 2048)), ("t2p5", (64, 512)),
                                                              ("t3", (64, 128))) for k in ks])
 def test_cpu_encoder_matches_fitq_reference_encoder(name, keep):
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
     gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
     states = F.encode_tiles(X, code, keep)
@@ -223,7 +224,7 @@ def test_cpu_encoder_matches_fitq_reference_encoder(name, keep):
 @pytest.mark.parametrize("name", ["t2", "t3"])
 def test_cpu_syav_strided_chunk_tail_matches_reference(name):
     """A repeated tile in a singleton tail must keep its own overlap and packed stream."""
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     targets = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
     expected = _arr(GOLD["encode"][f"{code.name}_keep64"], np.int64, (-1, 64))
     order = [7, 0, 4, 1, 7]
@@ -244,7 +245,7 @@ def test_encoder_beats_plain_rounding_and_keep_helps():
     g = torch.Generator().manual_seed(7)
     X = torch.randn(4, 64, 4, generator=g)
     for name in ("t2", "t2p5", "t3"):
-        code = F.SYAV_CODES[name]
+        code = NAMED[name]
         mse = []
         for keep in (4, 64):
             v = F.qbytes_to_values(F.states_to_qbytes(F.encode_tiles(X, code, keep), code), code)
@@ -339,6 +340,14 @@ def test_code_ids_and_tile_widths():
         F.code_of_id(5)
 
 
+def test_the_syav_table_is_width_keyed_like_every_code_table():
+    """`codes=SYAV_CODES` is documented beside FITQP_CODES / Q2_CODES: all three are keyed by MC width."""
+    assert F.SYAV_CODES == {2: F.T2, 2.5: F.T2P5, 3: F.T3}
+    assert [F.code_for_width(bits, F.SYAV_CODES).name for bits in (2, 2.5, 3)] == ["fitq_t2", "fitq_t2p5", "fitq_t3"]
+    for table in (F.FITQP_CODES, F.Q2_CODES, F.SYAV_CODES):
+        assert all(F.code_for_width(bits, table) is code for bits, code in table.items())
+
+
 def test_registry_widths_and_validation():
     from gptqmodel.exllamav3.modules.quant.exl3_lib import codebooks as cb
 
@@ -413,7 +422,7 @@ def test_t2p5_end_to_end_through_the_core_and_module_readers():
 @pytest.mark.parametrize("name", ["t2", "t3"])
 def test_cuda_default_beam_expert_batch_matches_golden(name):
     """The eight reference tiles alone miss the large-batch t3 dispatch and persistent tile loop."""
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     keep = code.default_keep
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
     gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
@@ -449,7 +458,7 @@ def _default_beam_targets(code, n_random):
 @pytest.mark.parametrize("name", ["t2", "t3"])
 def test_cuda_default_beam_stress_matches_reference(name):
     """The t2 5120-slot path runs only where two_blk_fits is false and opt-in shared memory suffices."""
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     X = _default_beam_targets(code, max(2 * sm, 512 if name == "t2" else 0)).cuda()
     states = F.encode_tiles(X, code, code.default_keep)
@@ -461,7 +470,7 @@ def test_cuda_default_beam_stress_matches_reference(name):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_default_beam_t3_dispatch_boundary():
     """Changing from B=SM to B=SM+1 must preserve all states of the shared tiles."""
-    code = F.SYAV_CODES["t3"]
+    code = NAMED["t3"]
     sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     X = _default_beam_targets(code, sm + 1)[:sm + 1].cuda()
     small = F.encode_tiles(X[:sm], code, code.default_keep)
@@ -472,7 +481,7 @@ def test_cuda_default_beam_t3_dispatch_boundary():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
     """Stress the specialized t2 keep=2048 kernel on ties, large-M, dp4a-off, retry (>X_LIMIT), odd B, n<64, and NaN."""
-    code = F.SYAV_CODES["t2"]
+    code = NAMED["t2"]
     keep = 2048
     g = torch.Generator().manual_seed(20261212)
     q = torch.randperm(256, generator=g).reshape(64, 4)
@@ -523,7 +532,7 @@ def test_cuda_t2_keep2048_stress_retry_and_edge_cases():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_t2_keep2048_supernova_dedup_ties_and_clustering():
     """Exercise Zero-Ring Supernova SMEM dedup on heavy exact-cost tie tiles and repeated-step mate clustering."""
-    code = F.SYAV_CODES["t2"]
+    code = NAMED["t2"]
     keep = 2048
     g = torch.Generator().manual_seed(20261213)
     c_val = float(code.centre)
@@ -556,7 +565,7 @@ def test_cuda_t2_keep2048_supernova_dedup_ties_and_clustering():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("name", ["t2", "t2p5", "t3"])
 def test_cuda_kernel_equals_reference_and_golden(name):
-    code = F.SYAV_CODES[name]
+    code = NAMED[name]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
     for keep in {"t2": (64, 2048), "t2p5": (64, 512), "t3": (64, 128)}[name]:
         gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))

@@ -96,16 +96,14 @@ class Plain8Code:
 
 
 # FORMAT.md 6.1 / 6.7 and fitq/format/specs/{t2,t2p5,t3}/spec.py: kS, the default unit's fp32 bits, the "1x" keep.
-SYAV_CODES = {
-    "t2": SyavCode("fitq_t2", 2, 8, 0x3C99E99B, 2048),
-    "t2p5": SyavCode("fitq_t2p5", 2.5, 10, 0x3CA84241, 512),
-    "t3": SyavCode("fitq_t3", 3, 12, 0x3CAB35F1, 128),
-}
+T2 = SyavCode("fitq_t2", 2, 8, 0x3C99E99B, 2048)
+T2P5 = SyavCode("fitq_t2p5", 2.5, 10, 0x3CA84241, 512)
+T3 = SyavCode("fitq_t3", 3, 12, 0x3CAB35F1, 128)
 T4 = SplitCode("fitq_t4", 4, 2, 1, 4, 28.5, 0x3DF62ACF)
 T6 = SplitCode("fitq_t6", 6, 4, 4, 3, 112.5, 0x3D16A4F8)
 PLAIN8 = Plain8Code()
 PLAIN8_BITS = 8
-# The Q codes (docs/exl3-fitq-layout.md section 3.4; CuteAFD #751): marker 10vK, units fitted with error feedback.
+# The Q codes (docs/exl3-fitq-layout.md section 3.5; CuteAFD #751): marker 10vK, units fitted with error feedback.
 Q2K2 = QCode("q2", 0, _f32_from_bits(0x3E2D0722), delta=0, centre=15.0, code_id=1022, name="fitq_q2k2")
 Q2K3 = QCode("q2", 1, _f32_from_bits(0x3E2073F8), delta=6, centre=18.0, code_id=1023, name="fitq_q2k3")
 Q3K2 = QCode("q3", 0, _f32_from_bits(0x3E080380), delta=0, centre=22.5, code_id=1032, name="fitq_q3k2")
@@ -113,12 +111,12 @@ Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=
 
 # Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1). A width's tile size is shared by
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
-CODES_BY_ID = {code.code_id: code for code in (SYAV_CODES["t2"], SYAV_CODES["t2p5"], SYAV_CODES["t3"],
-                                                Q2K2, Q2K3, Q3K2, Q3K3, T4, T6, PLAIN8)}
+CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, T4, T6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES and Q2_CODES
 # encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: SYAV_CODES["t2p5"], 3: Q3K3, 4: T4, 6: T6, 8: PLAIN8}
+FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 4: T4, 6: T6, 8: PLAIN8}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
+SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
 TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values())
 
 
@@ -1354,10 +1352,18 @@ def input_channel_energy(weight: torch.Tensor) -> torch.Tensor:
 
 def input_scales_from_energy(energy: torch.Tensor, columns: int) -> torch.Tensor:
     """FITQp input-channel scales before normalization, fp32 [in]: the RMS of each input channel over `columns`
-    output columns whose energies were summed into `energy`."""
-    if energy.ndim != 1 or isinstance(columns, bool) or not isinstance(columns, int) or columns <= 0:
-        raise ValueError("FITQ input scales take an fp64 [in] energy and a positive column count")
-    return (energy.to(torch.float64) / columns).sqrt().to(torch.float32)
+    output columns whose energies were summed into `energy` (finite and non-negative)."""
+    if (not isinstance(energy, torch.Tensor) or energy.ndim != 1 or energy.dtype == torch.bool
+            or not energy.dtype.is_floating_point or isinstance(columns, bool) or not isinstance(columns, int)
+            or columns <= 0):
+        raise ValueError("FITQ input scales take a floating [in] energy and a positive column count")
+    energy = energy.to(torch.float64)
+    if not bool((torch.isfinite(energy) & (energy >= 0)).all()):
+        raise ValueError("FITQ input-channel energy must be finite and non-negative")
+    scales = (energy / columns).sqrt().to(torch.float32)
+    if not bool(torch.isfinite(scales).all()):
+        raise ValueError("FITQ input scales overflow fp32")
+    return scales
 
 
 def input_scales(weights) -> torch.Tensor:
@@ -1382,7 +1388,12 @@ def _normalized_input_scales(scales: torch.Tensor) -> torch.Tensor:
     live = s > 1e-30
     s = torch.where(live, s, s[live].min() if bool(live.any()) else torch.ones((), dtype=s.dtype, device=s.device))
     s = s / s.square().mean().sqrt()
-    return s.clamp_min(SCALE_FLOOR).to(torch.float16).to(torch.float32)
+    out = s.clamp_min(SCALE_FLOOR).to(torch.float16).to(torch.float32)
+    # Unit RMS bounds every scale by sqrt(in) <= 256 for in <= 65536; anything else (NaN from a degenerate vector)
+    # must not reach the encode.
+    if not bool((torch.isfinite(out) & (out > 0)).all()):
+        raise ValueError("FITQ input scales must be finite and positive after fp16 rounding")
+    return out
 
 
 @torch.no_grad()
@@ -1405,14 +1416,19 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
     k, n = weight.shape
     if k % 128 or n % 128:
         raise ValueError("FITQ codebook needs 128-aligned stored dimensions")
+    # A Hessian finalized before this call and holding no H_mean is fixed to the suh it was finalized with; only an
+    # unfinalized one, or one that keeps H_mean, can take this matrix's own suh (see `_finish_fitq_prepare`).
+    fresh = not H_data["finalized"] or "H_mean" in H_data
     given = quant_args.get("fitq_input_scales")
     if given is None:
         scales = input_scales([weight])
-    elif (not isinstance(given, torch.Tensor) or tuple(given.shape) != (k,)
-          or not bool(torch.isfinite(given).all()) or bool((given < 0).any())):
-        raise ValueError(f"fitq_input_scales must be a finite, non-negative [{k}] tensor")
     else:
-        scales = given.to(device=device, dtype=torch.float32)
+        # Checked after the fp32 narrowing: a finite fp64 1e40 is +inf in fp32.
+        scales = (given.to(device=device, dtype=torch.float32)
+                  if isinstance(given, torch.Tensor) and given.dtype.is_floating_point else None)
+        if (scales is None or tuple(scales.shape) != (k,) or not bool(torch.isfinite(scales).all())
+                or bool((scales < 0).any())):
+            raise ValueError(f"fitq_input_scales must be a finite, non-negative floating [{k}] tensor (fp32)")
     generator = None
     if "seed" in quant_args:
         generator = torch.Generator(device=device)
@@ -1434,7 +1450,7 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
     if save_reg:
         Q.save_tensor_image(weight, save_reg)
 
-    state = dict(weight=weight, su=su, sv=sv, code=code, k=k, n=n,
+    state = dict(weight=weight, su=su, sv=sv, code=code, k=k, n=n, fresh=fresh,
                  scales="given" if given is not None else "matrix",
                  keep=int(quant_args.get("fitq_keep", code.default_keep)), count=int(H_data["count"]))
     if defer_factor:
@@ -1447,6 +1463,14 @@ def _finish_fitq_prepare(state, H_data, quant_args, verbose):
     from . import quantize as Q
 
     device = state["weight"].device
+    # FITQp's suh carries this matrix's input scales, so its Hessian must be conjugated with exactly that suh: built
+    # here (fresh), or finalized for it (the batched private factors). A finalized H_t without H_mean conjugated
+    # with another matrix's suh would encode and score this matrix against the wrong Hessian: refused, as the
+    # trellis path refuses to refit against one.
+    cached = H_data.get("su_scale")
+    if not state.pop("fresh") and not (cached is not None and torch.equal(cached, state["su"].detach().cpu())):
+        raise ValueError("FITQ needs a Hessian it can conjugate with this matrix's suh: pass the raw capture, or one "
+                         "that keeps H_mean; this one was finalized with another suh and holds no H_mean")
     q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, su_scale=state["su"])
     if H_data.get("L") is not None and H_data.get("single_use"):
         H_data["L"] = None
@@ -1562,7 +1586,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     quant_args: K, seed, sigma_reg, devices; optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (an [in] vector shared with other matrices; default: this matrix's own).
     codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
-           6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3) or SYAV_CODES.
+           6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3) or SYAV_CODES (2 -> t2, 2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
     Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
     code = code_for_width(quant_args["K"], codes)
