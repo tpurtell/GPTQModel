@@ -1339,22 +1339,38 @@ def plain_error_fields(reconstruction: dict, status: str, num, ratio, fallback: 
 
 
 # --------------------------------------------------------------------------------------------- quantizer entry
+def input_channel_energy(weight: torch.Tensor) -> torch.Tensor:
+    """The sum of squares of each input channel of one [in, out] matrix, fp64 [in] on its device. Several matrices'
+    energies add up (in a fixed order) to the energy `input_scales_from_energy` takes."""
+    if weight.ndim != 2:
+        raise ValueError("FITQ input energy takes an [in, out] matrix")
+    energy = torch.zeros(weight.shape[0], dtype=torch.float64, device=weight.device)
+    for chunk in weight.split(4096, dim=1):
+        energy += chunk.to(torch.float64).square().sum(dim=1)
+    return energy
+
+
+def input_scales_from_energy(energy: torch.Tensor, columns: int) -> torch.Tensor:
+    """FITQp input-channel scales before normalization, fp32 [in]: the RMS of each input channel over `columns`
+    output columns whose energies were summed into `energy`."""
+    if energy.ndim != 1 or isinstance(columns, bool) or not isinstance(columns, int) or columns <= 0:
+        raise ValueError("FITQ input scales take an fp64 [in] energy and a positive column count")
+    return (energy.to(torch.float64) / columns).sqrt().to(torch.float32)
+
+
 def input_scales(weights) -> torch.Tensor:
     """FITQp input-channel scales before normalization: the RMS of each input channel over one or several
     [in, out_i] matrices, fp32 [in]. A layer's routed experts pass every expert's gate and up matrix (and, for their
     own vector, every down matrix) so that all experts share one `suh` (shared FC1 rotation, CuteAFD #750); any other
-    matrix gets its own (`_fitq_prepare` computes it when no vector is given)."""
-    from . import quantize as Q
-
+    matrix gets its own (`_fitq_prepare` computes it when no vector is given). A caller that cannot hold every matrix
+    at once sums `input_channel_energy` itself."""
     weights = list(weights)
     if not weights or any(w.ndim != 2 or w.shape[0] != weights[0].shape[0] for w in weights):
         raise ValueError("FITQ input scales take [in, out] matrices with one input width")
-    total = sum(int(w.shape[1]) for w in weights)
-    square = None
-    for w in weights:
-        part = Q.block_rms(w.to(dtype=torch.float32), dim=1).square() * (int(w.shape[1]) / total)
-        square = part if square is None else square + part.to(square.device)
-    return square.sqrt()
+    energy = input_channel_energy(weights[0])
+    for w in weights[1:]:
+        energy = energy + input_channel_energy(w).to(energy.device)
+    return input_scales_from_energy(energy, sum(int(w.shape[1]) for w in weights))
 
 
 def _normalized_input_scales(scales: torch.Tensor) -> torch.Tensor:

@@ -751,6 +751,9 @@ def test_input_scales_are_weighted_channel_rms():
     torch.testing.assert_close(got.double(), want, rtol=1e-5, atol=0)
     with pytest.raises(ValueError, match="one input width"):
         F.input_scales([a, b[:128]])
+    # summed energies give the same scales without holding every matrix
+    energy = F.input_channel_energy(a) + F.input_channel_energy(b)
+    assert torch.equal(F.input_scales_from_energy(energy, 128 + 384), got)
 
 
 def test_normalized_input_scales_are_unit_rms_fp16_with_live_floor():
