@@ -291,9 +291,10 @@ def test_fitq_storage_entry_meta_shell(bits):
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
         "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
     }
+    # The storage map names the code (32- and 48-int16 tiles are shared by SyAv and Q codes).
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         layer = cls(in_features=128, out_features=128, name="p",
-                    tensor_storage={"stored_tensors": stored_tensors})
+                    tensor_storage={"stored_tensors": stored_tensors, "codebook": F.FITQP_CODES[bits].name})
         entry = layer.tensor_storage_entry()
         assert entry["stored_tensors"] == stored_tensors
         assert entry["bits_per_weight"] == bits
@@ -343,8 +344,9 @@ def test_fitq_meta_storage_validation_is_not_materialized_validation():
             setattr(shell, name, value.clone())
         assert shell.tensor_storage_entry() == entry
         # A metadata lookup must not cache a successful check of values.
+        # The materialized marker names t6 against the storage map's t4: refused before any width check.
         shell.fitq = packed["fitq"] + 2
-        with pytest.raises(ValueError, match="-int16 tiles, not"):
+        with pytest.raises(ValueError, match="disagrees with the declared code fitq_t4"):
             shell.tensor_storage_entry()
 
 
@@ -767,12 +769,11 @@ def test_normalized_input_scales_are_unit_rms_fp16_with_live_floor():
 
 
 def _quantize_with(W, raw, bits, **extra):
-    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
-
+    # The FITQ quantizer body on the CPU (quantize_exl3's dispatch needs a CUDA stream).
     args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32,
             **extra}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-    _, _, packed = quantize_exl3(W.T.contiguous(), H, args)
+    _, _, packed = F.quantize_fitq(W.T.contiguous(), H, args, False)
     return packed, args["error_metrics"]
 
 

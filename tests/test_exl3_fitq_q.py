@@ -340,17 +340,17 @@ def test_q_codes_quantize_store_and_decode_cpu(table, bits, cid):
     """The `fitq` codebook writes Q3 (FITQp) at 2 / 3 bits and `codes=Q2_CODES` writes Q2: marker id, tile width,
     storage entry name, and a decode that every reader (reference, torch linear, core validator) takes from the
     marker, so a Q2 matrix is never read as the Q3 code of its width."""
-    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3, reconstruct_exl3_tensors
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(7600 + cid, n=128, rows=1024)
     args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-    if table == "fitqp":
-        _, _, packed = quantize_exl3(W.T.contiguous(), H, args)
-    else:
-        _, _, packed = F.quantize_fitq(W.T.contiguous(), H, args, False, codes=F.Q2_CODES)
+    # The FITQ quantizer body on the CPU (quantize_exl3's dispatch needs a CUDA stream): the codebook's own table
+    # (FITQp) or the Q2 table.
+    _, _, packed = F.quantize_fitq(W.T.contiguous(), H, args, False,
+                                   codes=F.FITQP_CODES if table == "fitqp" else F.Q2_CODES)
     code = F.CODES_BY_ID[cid]
     assert int(packed["fitq"]) == cid and packed["trellis"].shape == (8, 8, code.tile_width)
     assert args["error_metrics"]["codebook"] == code.name

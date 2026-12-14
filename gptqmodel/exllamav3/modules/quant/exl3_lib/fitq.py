@@ -407,8 +407,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
       - exactly one codebook marker is stored, and it is `fitq`;
       - `fitq` is one int32, a code id of `CODES_BY_ID`; it names the code;
       - `trellis` is int16 [in/16, out/16, the code's tile width] with 128-aligned in / out;
-      - `suh` is fp16 [in] and finite (input signs times input-channel scales); `svh` is fp16 [out] of exactly
-        +-1 or 0;
+      - `suh` is fp16 [in], finite and nonzero (input signs times input-channel scales); `svh` is fp16 [out] of
+        exactly +-1 or 0;
       - `fitq_srow` is fp16 [out], finite and > 0;
       - all of them are materialized on one device.
 
@@ -447,7 +447,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         if declared is not None and declared != code.name:
             fail(f"`fitq` marker {marker_value} ({code.name}) disagrees with the declared code {declared}")
         if width != code.tile_width:
-            fail(f"`fitq` marker {marker_value} ({code.name}) has {code.tile_width}-int16 tiles, not {width}")
+            fail(f"`fitq` marker {marker_value} ({code.name}) has {code.tile_width}-int16 tiles, not {width} "
+                 f"(the trellis tile width)")
     else:
         named = [code for code in CODES_BY_ID.values()
                  if code.tile_width == width and (declared is None or code.name == declared)]
@@ -464,8 +465,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         fail("`svh` must be fp16 [out] of +-1 or 0")
     if srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
-    if suh.device.type != "meta" and not bool(torch.isfinite(suh).all()):
-        fail("`suh` must be finite")
+    if suh.device.type != "meta" and not bool((torch.isfinite(suh) & (suh != 0)).all()):
+        fail("`suh` must be finite and nonzero")
     if svh.device.type != "meta" and not bool(((svh.abs() == 1) | (svh == 0)).all()):
         fail("`svh` must be fp16 [out] of +-1 or 0")
     if srow.device.type != "meta" and not bool((torch.isfinite(srow) & (srow > 0)).all()):
