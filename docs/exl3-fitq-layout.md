@@ -264,6 +264,9 @@ a stored code, or with a unit that is not a positive finite fp32 is refused.
 the code; `unit` is the fp32 value written exactly. A package lists both Q codes of its value function's K = 2 / K = 3
 pair, also when its experts store only one.
 
+This is the contract of a package reader. The reference reconstruction in this repository (`reconstruct_fitq_tensors`)
+takes tensors without a package, so it applies the table's units: it is valid only for packages encoded with them.
+
 ## 4. Value arithmetic (rotated weight)
 
 With `s = fp32(fitq_srow[16*tj + c])` (the fp16 value converted exactly), evaluated left to right in fp32, as in
