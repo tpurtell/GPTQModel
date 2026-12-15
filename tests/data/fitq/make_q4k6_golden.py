@@ -40,7 +40,7 @@ def extreme_words(code):
     x = torch.arange(1 << 22, dtype=torch.int64) * 1021 & F.M32
     coarse, fine = [], []
     for j in range(16):
-        lane = (coarse_word(x, 3, code.value) >> (8 * (j % 4))) & 0xFF
+        lane = (coarse_word(x, 3, code.coarse) >> (8 * (j % 4))) & 0xFF
         hit = (lane == (lane.max() if j < 8 else 0)).nonzero()[:, 0]
         coarse.append(int(x[hit[(j // 4) * 5 % len(hit)]]))
         fine += [F.M32 if j < 8 else 0] * 2
