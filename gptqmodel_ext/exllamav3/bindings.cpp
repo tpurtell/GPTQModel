@@ -175,7 +175,7 @@ std::vector<torch::Tensor> fitq_encode_pass_wrapper(
     int64_t L,
     int64_t kS_c,
     int64_t f_bits,
-    int64_t is_q2,
+    int64_t qmode,
     int64_t sc,
     int64_t delta,
     int64_t K,
@@ -186,11 +186,12 @@ std::vector<torch::Tensor> fitq_encode_pass_wrapper(
     bool reference
 )
 {
-    return fitq_pmsplit_encode_pass(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit, reference);
+    return fitq_pmsplit_encode_pass(X, cstart, cend, L, kS_c, f_bits, qmode, sc, delta, K, par0, fv, centre, unit, reference);
 }
 
 std::vector<torch::Tensor> fitq_encode_tiles_wrapper(
     torch::Tensor X,
+    int64_t qmode,
     int64_t f_bits,
     int64_t sc,
     int64_t delta,
@@ -200,7 +201,7 @@ std::vector<torch::Tensor> fitq_encode_tiles_wrapper(
     double unit
 )
 {
-    return fitq_beam_encode_tiles(X, f_bits, sc, delta, K, fv, centre, unit);
+    return fitq_beam_encode_tiles(X, qmode, f_bits, sc, delta, K, fv, centre, unit);
 }
 
 void fitq_encode_ldlq_block_wrapper(
@@ -212,6 +213,7 @@ void fitq_encode_ldlq_block_wrapper(
     torch::Tensor words_out,
     torch::Tensor trellis_u32_out,
     torch::Tensor status_acc,
+    int64_t qmode,
     int64_t f_bits,
     int64_t sc,
     int64_t delta,
@@ -223,7 +225,7 @@ void fitq_encode_ldlq_block_wrapper(
 {
     fitq_beam_encode_ldlq_block(
         b_w, comp, srow, b_q_out, diff_out, words_out, trellis_u32_out, status_acc,
-        f_bits, sc, delta, K, fv, centre, unit);
+        qmode, f_bits, sc, delta, K, fv, centre, unit);
 }
 
 std::vector<torch::Tensor> fitq_split_encode_tiles_wrapper(
@@ -312,9 +314,9 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("reconstruct_frac(Tensor(a!) unpacked, Tensor packed, int ka, int mask, bool mcg, bool mul1) -> ()");
     m.def("had_r_128(Tensor input, Tensor(a!) output, Tensor? pre_scale, Tensor? post_scale, float scale) -> ()");
     m.def("hgemm(Tensor a, Tensor b, Tensor(a!) c) -> ()");
-    m.def("fitq_encode_pass(Tensor X, Tensor cstart, Tensor cend, int L, int kS_c, int f_bits, int is_q2, int sc, int delta, int K, int par0, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
-    m.def("fitq_encode_tiles(Tensor X, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> Tensor[]");
-    m.def("fitq_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) words_out, Tensor(d!) trellis_u32_out, Tensor(e!) status_acc, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
+    m.def("fitq_encode_pass(Tensor X, Tensor cstart, Tensor cend, int L, int kS_c, int f_bits, int qmode, int sc, int delta, int K, int par0, Tensor fv, float centre, float unit, bool reference) -> Tensor[]");
+    m.def("fitq_encode_tiles(Tensor X, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> Tensor[]");
+    m.def("fitq_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) words_out, Tensor(d!) trellis_u32_out, Tensor(e!) status_acc, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
     m.def("fitq_split_encode_tiles(Tensor X, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> Tensor[]");
     m.def("fitq_split_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) states_out, Tensor(d!) status_acc, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
     m.def("fitq_syav_encode_tiles(Tensor X, int kS, int K, int C0, int C1, Tensor fv, float centre, float unit) -> Tensor[]");

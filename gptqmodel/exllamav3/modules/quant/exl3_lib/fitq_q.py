@@ -20,7 +20,7 @@ import threading
 import torch
 
 M32 = 0xFFFFFFFF
-# FITQ FORMAT.md 6.1: the value-function multipliers. Q2 uses K0; Q3 (and t4 / t6, which are Q3 split codes) adds K1.
+# FITQ FORMAT.md 6.1: the value-function multipliers. Q2 uses K0; Q3 (also t4 / t6) and Q4 (q4k6) add K1.
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 STD_FV = FITQ_K0 + FITQ_K1
@@ -28,7 +28,7 @@ _STD_FV_CPU = torch.tensor(STD_FV, dtype=torch.int64)
 _MASKG = (1 << 24) - 1
 _BEAM_MAX_KEEP = 2048
 DEFAULT_KEEP = 2048   # the beam the Q codes are qualified at (#751: 1024 costs 0.3-0.7% error)
-CMAX = {"q2": 30, "q3": 45}
+CMAX = {"q2": 30, "q3": 45, "q4": 60}
 QMODE = {"q2": 2, "q3": 3}
 
 _CACHE_LOCK = threading.Lock()
@@ -166,26 +166,28 @@ def _nib(a: torch.Tensor) -> torch.Tensor:
     return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F)
 
 
-def coarse_word(x: torch.Tensor, phase: int, value: str) -> torch.Tensor:
-    """Coarse value word for 32-bit states x (int64) at phase t mod 4."""
-    ph = phase & 3
-    c = _nib((x * STD_FV[ph]) & M32)
+def _coarse(x: torch.Tensor, k0, k1, value: str) -> torch.Tensor:
+    """The coarse value word (each byte 0..CMAX[value]): Q2 sums both nibbles per byte of x K0, Q3 adds the low
+    nibbles of x K1, Q4 adds both."""
+    c = _nib((x * k0) & M32)
     if value == "q2":
         return c
+    b = (x * k1) & M32
     if value == "q3":
-        return c + (((x * STD_FV[4 + ph]) & M32) & 0x0F0F0F0F)
+        return c + (b & 0x0F0F0F0F)
+    if value == "q4":
+        return c + _nib(b)
     raise ValueError(f"unsupported value function {value!r}")
+
+
+def coarse_word(x: torch.Tensor, phase: int, value: str) -> torch.Tensor:
+    """Coarse value word for 32-bit states x (int64) at phase t mod 4."""
+    return _coarse(x, STD_FV[phase & 3], STD_FV[4 + (phase & 3)], value)
 
 
 def coarse_words_all(x: torch.Tensor, value: str) -> torch.Tensor:
     """Coarse value words for states x [..., n] where step t has phase t mod 4."""
-    k0, k1 = _fv_step_tensors(x.device, x.shape[-1])
-    c = _nib((x * k0) & M32)
-    if value == "q2":
-        return c
-    if value == "q3":
-        return c + (((x * k1) & M32) & 0x0F0F0F0F)
-    raise ValueError(f"unsupported value function {value!r}")
+    return _coarse(x, *_fv_step_tensors(x.device, x.shape[-1]), value)
 
 
 def states_to_qbytes(states: torch.Tensor, code: QCode) -> torch.Tensor:

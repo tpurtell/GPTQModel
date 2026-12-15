@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Morrowmake
 //
-// Round-2 fused class-list beam encoder for the FITQ Q3 split-trellis codes (t4 / t6: L = 32,
-// kS_c = 8, 4 values/step). Produces bit-identical states and packed LDLQ tensors to the vendored
-// fitq_pmsplit.cu kernel across SM120 and SM121.
+// Round-2 fused class-list beam encoder for the FITQ Q3 split-trellis codes (t4 / t6) and the Q4
+// one (q4k6): L = 32, kS_c = 8, 4 values/step. Produces bit-identical states and packed LDLQ tensors to the
+// vendored fitq_pmsplit.cu kernel across SM120 and SM121. The search is the same for both value functions;
+// `Coarse<QM>` holds all that depends on them, and the Q4 tables and constants are derived there from the function.
 //
 // Credits / provenance of ideas combined and extended here:
+//   - FITQ by Morrowmake (Apache-2.0): the value function of the 6-bit Q4 code and the layout of its cost tables
+//     (`c_c0_cnt_q4`, `c_sym_c0_q4`, `c_sym_rank_q4`). Changed here: recomputed from the value function, with halved
+//     pair weights (`c_n4`), behind `Coarse<QM>` so that the Q3 search of this file runs both.
 //   - Entrant A (eeacd5afa): class-bucketing by (g & 0xFF), two-lane bound symbol lists,
 //     2-lane convolution threshold prediction, unsorted beam + 256-bin cost-histogram selection,
 //     both tail-biting passes in one launch.
@@ -52,7 +57,6 @@ namespace {
 constexpr int NBIN = 256;
 constexpr int NPB = 64;
 constexpr int NMAX = 64;
-constexpr int CMAX = 45;
 constexpr float X_LIMIT = 1e15f;
 
 // Uniform warp-broadcast reciprocals in __constant__ memory; divergent per-lane lookup tables in
@@ -85,6 +89,85 @@ static __device__ const uint8_t c_sym_rank[4][256] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 2, 1, 2, 0, 2, 0, 1, 0, 1, 2, 1, 0, 2, 3, 2, 1, 2, 2, 1, 3, 1, 3, 2, 0, 2, 1, 1, 1, 3, 2, 2, 3, 4, 3, 2, 2, 3, 2, 4, 0, 4, 3, 1, 3, 2, 2, 2, 4, 3, 3, 4, 2, 4, 1, 3, 0, 3, 5, 1, 5, 1, 2, 4, 2, 4, 2, 0, 4, 1, 5, 5, 1, 3, 3, 3, 2, 6, 4, 6, 4, 5, 5, 3, 3, 3, 5, 5, 0, 6, 6, 2, 4, 4, 4, 4, 7, 5, 7, 5, 3, 6, 3, 4, 0, 6, 6, 1, 7, 3, 3, 2, 5, 5, 3, 1, 6, 0, 6, 6, 3, 4, 5, 5, 1, 7, 8, 8, 7, 7, 5, 4, 6, 4, 8, 7, 0, 7, 7, 4, 5, 5, 6, 7, 8, 9, 9, 8, 4, 6, 6, 7, 0, 9, 8, 1, 8, 4, 5, 4, 6, 7, 8, 9, 2, 0, 9, 8, 5, 5, 4, 9, 2, 9, 10, 9, 8, 7, 6, 6, 8, 2, 10, 10, 2, 10, 9, 6, 6, 8, 10, 10, 10, 11, 10, 9, 6, 7, 7, 9, 0, 11, 11, 3, 11, 5, 7, 7, 9, 11, 11, 11, 2, 11, 5, 7},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 2, 2, 1, 1, 0, 0, 2, 1, 0, 1, 0, 3, 2, 0, 1, 2, 3, 2, 1, 2, 1, 4, 3, 1, 0, 3, 0, 0, 2, 0, 2, 5, 0, 2, 1, 4, 1, 3, 0, 1, 0, 6, 1, 0, 0, 0, 2, 4, 1, 0, 1, 7, 2, 3, 1, 1, 0, 5, 2, 1, 1, 2, 3, 4, 2, 2, 1, 1, 3, 2, 2, 3, 2, 5, 3, 3, 2, 2, 0, 3, 3, 4, 3, 1, 0, 1, 3, 3, 1, 2, 4, 5, 4, 3, 1, 4, 4, 4, 2, 3, 1, 6, 5, 4, 0, 5, 2, 5, 3, 4, 2, 7, 3, 5, 1, 6, 3, 6, 5, 5, 0, 8, 4, 3, 2, 4, 4, 7, 6, 3, 1, 9, 5, 6, 8, 4, 0, 8, 7, 4, 6, 3, 6, 7, 9, 5, 6, 9, 8, 6, 7, 4, 4, 8, 10, 6, 7, 4, 0, 7, 8, 5, 5, 4, 11, 5, 8, 5, 2, 5, 9, 6, 6, 5, 0, 7, 9, 6, 3, 6, 2, 4, 7, 6, 0, 8, 2, 7, 4, 5, 3, 7, 4, 7, 1, 9, 3, 8, 5, 6, 0, 8, 5, 3, 2, 6, 4, 9, 7, 5, 1, 9, 6, 8, 10, 7, 0, 10, 8, 6, 10, 4, 7, 9, 11, 7, 9, 11, 9, 7, 11, 9},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 2, 1, 0, 0, 3, 0, 1, 1, 1, 0, 2, 1, 0, 1, 1, 1, 2, 1, 2, 0, 3, 0, 2, 1, 1, 4, 3, 3, 0, 2, 1, 0, 2, 1, 2, 0, 2, 2, 1, 3, 1, 4, 2, 4, 1, 2, 0, 5, 4, 1, 3, 2, 1, 3, 2, 3, 1, 3, 1, 3, 4, 2, 5, 4, 6, 2, 3, 5, 0, 0, 2, 4, 3, 2, 2, 2, 0, 2, 4, 3, 5, 5, 2, 3, 6, 0, 3, 4, 6, 1, 2, 3, 0, 4, 3, 3, 4, 4, 3, 4, 5, 2, 6, 3, 6, 7, 7, 4, 1, 7, 2, 3, 4, 1, 5, 5, 4, 3, 5, 2, 5, 6, 6, 8, 3, 7, 0, 9, 5, 2, 8, 7, 4, 5, 2, 6, 6, 5, 5, 7, 4, 5, 7, 8, 10, 4, 8, 8, 0, 0, 3, 9, 8, 5, 5, 6, 1, 7, 6, 7, 9, 5, 6, 8, 10, 0, 5, 9, 9, 1, 4, 4, 1, 9, 6, 6, 8, 7, 8, 6, 9, 1, 6, 7, 9, 0, 7, 6, 4, 10, 2, 5, 7, 2, 10, 6, 8, 3, 8, 4, 7, 10, 9, 8, 6, 10, 1, 3, 7, 5, 11, 11, 6, 5, 10, 11, 7, 9, 11, 10, 9, 7, 11, 11, 9, 7, 11, 11, 4},
+};
+
+// The same four tables for Q4 (fitq_q4k6), derived from its value function c = lo(a) + hi(a) + lo(b) + hi(b), where
+// a, b are byte v of x * K0[ph] and x * K1[ph] and lo, hi their nibbles; so c is in 0..4*15 = 0..60.
+//   - n(c) = the number of nibble quadruples with sum c (total 16^4 = 2^16), the distribution of c over uniform bytes.
+//     c_n4 = ceil(n / 2), total 32776: predict_T adds products of two entries into one 32-bit bin, at most
+//     32776^2 < 2^31. Only predict_T's guess of the threshold uses it; a wrong guess costs a retry, never a result.
+//   - Byte 0 of a product depends only on byte 0 of x. c_sym_c0_q4[ph][s] is c of lane 0 for low state byte s,
+//     c_c0_cnt_q4[ph][c] the number of s with that c, c_sym_rank_q4[ph][s] the number of smaller s with the same c
+//     (the position of s in a counting sort by c).
+static __device__ const uint16_t c_n4[64] = {
+    1, 2, 5, 10, 18, 28, 42, 60, 83, 110, 143, 182, 228, 280, 340, 408,
+    483, 562, 645, 730, 816, 900, 982, 1060, 1133, 1198, 1255, 1302, 1338, 1360, 1368, 1360,
+    1338, 1302, 1255, 1198, 1133, 1060, 982, 900, 816, 730, 645, 562, 483, 408, 340, 280,
+    228, 182, 143, 110, 83, 60, 42, 28, 18, 10, 5, 2, 1, 0, 0, 0
+};
+static __device__ const uint8_t c_c0_cnt_q4[4][64] = {
+    {1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 4, 2, 4, 1, 7, 4, 7, 2, 11, 5, 9, 4, 13, 7, 10, 6, 13, 6, 12, 6, 12, 6, 12, 6, 10, 7, 11, 4, 9, 5, 8, 2, 7, 4, 4, 1, 4, 2, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 0, 0, 2, 0, 1, 1, 1, 1, 5, 0, 4, 3, 3, 3, 9, 2, 8, 7, 6, 6, 13, 4, 13, 9, 8, 9, 14, 6, 14, 9, 8, 9, 12, 4, 12, 6, 5, 7, 6, 2, 7, 3, 2, 3, 2, 0, 3, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 2, 1, 3, 3, 4, 3, 3, 4, 6, 5, 5, 6, 8, 8, 9, 9, 10, 10, 9, 9, 10, 10, 10, 9, 8, 10, 10, 9, 8, 8, 6, 6, 4, 5, 4, 4, 2, 3, 2, 3, 2, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 2, 2, 3, 2, 3, 2, 4, 5, 7, 4, 9, 6, 10, 6, 10, 9, 11, 7, 13, 9, 14, 9, 13, 7, 11, 8, 10, 5, 10, 5, 9, 2, 7, 3, 4, 1, 3, 0, 3, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+};
+static __device__ const uint8_t c_sym_c0_q4[4][256] = {
+    {0, 34, 21, 39, 26, 44, 32, 34, 37, 24, 42, 14, 32, 35, 37, 40, 12, 14, 33, 35, 38, 40, 12, 46, 33, 36, 38, 10, 28, 31, 49, 36, 8, 26, 13, 47, 34, 36, 24, 26, 45, 32, 34, 22, 24, 27, 45, 32, 20, 22, 25, 27, 30, 48, 20, 38, 25, 28, 46, 18, 36, 23, 25, 44, 16, 34, 21, 23, 26, 44, 32, 34, 21, 24, 42, 30, 32, 19, 37, 24, 28, 30, 17, 35, 22, 40, 28, 46, 33, 20, 38, 10, 44, 31, 33, 36, 8, 42, 29, 31, 34, 36, 24, 42, 29, 32, 34, 22, 24, 27, 45, 32, 20, 22, 25, 43, 30, 48, 20, 22, 41, 28, 46, 18, 20, 23, 41, 44, 16, 18, 21, 39, 42, 44, 16, 34, 21, 40, 42, 14, 32, 19, 37, 40, 12, 30, 17, 35, 38, 40, 28, 30, 33, 20, 38, 26, 28, 31, 33, 20, 24, 26, 29, 31, 18, 52, 24, 42, 29, 16, 34, 22, 40, 27, 45, 32, 4, 38, 25, 43, 30, 32, 20, 38, 41, 28, 30, 18, 36, 39, 41, 28, 16, 18, 37, 39, 26, 44, 16, 34, 37, 24, 42, 14, 32, 35, 37, 40, 12, 30, 17, 35, 38, 40, 28, 30, 17, 36, 38, 26, 28, 15, 49, 36, 24, 26, 13, 31, 34, 52, 24, 26, 29, 16, 50, 22, 24, 27, 29, 48, 20, 22, 25, 27, 30, 48, 20, 38, 25, 28, 30, 18, 36, 23, 41, 28},
+    {0, 47, 47, 32, 47, 32, 32, 32, 32, 32, 32, 48, 33, 48, 33, 33, 18, 33, 33, 18, 33, 34, 34, 34, 34, 34, 34, 34, 19, 34, 19, 35, 20, 35, 35, 20, 35, 20, 20, 20, 20, 36, 36, 36, 21, 36, 21, 21, 6, 21, 21, 6, 53, 38, 38, 38, 38, 38, 38, 38, 23, 38, 39, 39, 24, 39, 39, 24, 39, 24, 24, 24, 40, 40, 40, 40, 25, 40, 25, 25, 10, 25, 41, 26, 41, 26, 26, 26, 26, 26, 26, 26, 11, 42, 27, 27, 12, 27, 27, 12, 27, 12, 12, 44, 44, 44, 44, 44, 29, 44, 29, 29, 14, 45, 45, 30, 45, 30, 30, 30, 30, 30, 30, 46, 31, 46, 31, 31, 16, 31, 31, 16, 31, 16, 32, 32, 32, 32, 32, 32, 17, 32, 17, 17, 18, 33, 33, 18, 33, 18, 18, 18, 18, 18, 50, 50, 35, 50, 35, 35, 20, 35, 35, 20, 51, 36, 36, 36, 36, 36, 36, 36, 21, 36, 21, 37, 22, 37, 37, 22, 37, 22, 22, 22, 22, 38, 38, 38, 23, 38, 23, 23, 8, 23, 23, 24, 39, 24, 24, 24, 24, 24, 24, 24, 9, 56, 41, 41, 26, 41, 41, 26, 41, 26, 26, 26, 42, 42, 42, 42, 27, 42, 27, 27, 12, 27, 43, 28, 43, 28, 28, 28, 28, 28, 28, 28, 29, 44, 29, 29, 14, 29, 29, 14, 29, 14, 30, 30, 30, 30, 30, 30, 15, 30, 15, 15},
+    {0, 30, 29, 44, 28, 27, 41, 25, 24, 39, 23, 37, 36, 20, 19, 34, 18, 48, 31, 30, 30, 29, 43, 27, 26, 25, 25, 39, 38, 22, 21, 36, 20, 34, 49, 32, 16, 31, 45, 29, 28, 27, 11, 41, 40, 24, 23, 22, 22, 36, 35, 50, 18, 17, 47, 31, 30, 29, 13, 27, 42, 26, 41, 24, 8, 38, 37, 36, 36, 19, 33, 33, 32, 31, 15, 29, 44, 28, 27, 42, 10, 24, 39, 38, 22, 37, 35, 19, 34, 33, 17, 47, 30, 30, 29, 28, 28, 26, 25, 40, 24, 23, 53, 21, 20, 35, 19, 49, 48, 16, 31, 30, 14, 44, 27, 26, 26, 25, 39, 39, 22, 37, 21, 35, 50, 34, 17, 32, 16, 30, 45, 28, 12, 27, 41, 25, 40, 23, 23, 37, 36, 36, 35, 18, 18, 32, 31, 46, 14, 13, 43, 27, 42, 41, 9, 39, 38, 22, 37, 36, 4, 34, 33, 32, 32, 15, 45, 29, 28, 43, 27, 25, 40, 24, 23, 38, 22, 20, 35, 34, 18, 33, 47, 31, 30, 29, 29, 43, 26, 26, 25, 24, 24, 38, 21, 36, 20, 35, 49, 33, 32, 31, 15, 45, 44, 12, 27, 26, 10, 40, 39, 38, 22, 21, 51, 35, 34, 33, 17, 31, 46, 30, 13, 28, 12, 26, 41, 40, 24, 23, 37, 37, 36, 35, 19, 33, 32, 32, 31, 14, 14, 28, 43, 42, 26, 25, 39, 23, 38, 37, 21, 35, 34, 18, 33, 32},
+    {0, 15, 30, 30, 45, 29, 29, 29, 28, 43, 27, 27, 27, 42, 26, 25, 10, 25, 40, 24, 39, 39, 23, 23, 22, 37, 37, 37, 21, 36, 20, 35, 20, 19, 34, 34, 49, 33, 17, 17, 32, 47, 31, 31, 15, 30, 30, 29, 14, 29, 44, 44, 27, 27, 27, 27, 26, 41, 41, 25, 25, 24, 24, 39, 24, 39, 22, 22, 37, 37, 21, 21, 36, 51, 35, 19, 19, 34, 34, 49, 18, 17, 32, 32, 31, 31, 31, 31, 30, 29, 29, 29, 29, 44, 28, 43, 12, 27, 26, 26, 41, 41, 41, 9, 24, 39, 39, 39, 23, 38, 22, 37, 6, 21, 36, 36, 51, 35, 19, 19, 34, 49, 33, 33, 33, 32, 16, 31, 16, 31, 46, 30, 29, 29, 29, 13, 28, 43, 43, 27, 11, 26, 26, 41, 26, 25, 40, 24, 39, 23, 23, 23, 38, 53, 21, 21, 21, 36, 36, 35, 20, 19, 34, 18, 33, 33, 33, 33, 32, 31, 31, 31, 31, 30, 30, 45, 14, 13, 28, 28, 43, 43, 27, 11, 26, 41, 41, 25, 25, 40, 40, 23, 8, 23, 38, 38, 37, 37, 21, 21, 36, 35, 35, 35, 35, 18, 18, 33, 18, 33, 32, 32, 47, 31, 31, 15, 30, 45, 45, 29, 13, 28, 28, 43, 12, 27, 42, 26, 41, 25, 25, 25, 40, 39, 39, 23, 23, 38, 22, 37, 22, 37, 36, 20, 35, 35, 35, 19, 34, 33, 33, 33, 17, 32, 32, 47},
+};
+static __device__ const uint8_t c_sym_rank_q4[4][256] = {
+    {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 1, 2, 0, 2, 3, 0, 2, 0, 1, 3, 0, 1, 0, 1, 0, 0, 1, 2, 1, 1, 1, 0, 3, 0, 2, 1, 0, 4, 1, 1, 3, 2, 4, 5, 2, 3, 1, 1, 5, 0, 2, 4, 2, 2, 0, 2, 2, 2, 3, 2, 2, 2, 3, 1, 3, 1, 3, 4, 1, 2, 0, 2, 6, 5, 5, 3, 1, 6, 7, 3, 6, 2, 2, 7, 3, 4, 3, 0, 3, 1, 4, 5, 0, 4, 3, 1, 5, 2, 1, 4, 1, 2, 3, 1, 4, 5, 2, 8, 4, 3, 5, 2, 8, 1, 3, 4, 2, 4, 1, 3, 4, 5, 5, 5, 4, 6, 5, 4, 6, 3, 5, 7, 7, 5, 2, 4, 3, 0, 8, 6, 3, 3, 9, 6, 6, 3, 3, 9, 0, 6, 4, 1, 6, 10, 8, 7, 2, 7, 7, 4, 6, 2, 3, 8, 4, 5, 4, 3, 6, 6, 5, 10, 5, 9, 7, 3, 11, 4, 6, 7, 3, 8, 2, 5, 8, 8, 9, 9, 3, 7, 9, 7, 10, 0, 1, 8, 10, 8, 1, 5, 11, 1, 11, 9, 4, 6, 0, 7, 12, 4, 5, 2, 9, 8, 5, 5, 10, 3, 10, 10, 6, 11, 11, 6, 9, 3, 4, 12},
+    {0, 0, 1, 0, 2, 1, 2, 3, 4, 5, 6, 0, 0, 1, 1, 2, 0, 3, 4, 1, 5, 0, 1, 2, 3, 4, 5, 6, 0, 7, 1, 0, 0, 1, 2, 1, 3, 2, 3, 4, 5, 0, 1, 2, 0, 3, 1, 2, 0, 3, 4, 1, 0, 0, 1, 2, 3, 4, 5, 6, 0, 7, 0, 1, 0, 2, 3, 1, 4, 2, 3, 4, 0, 1, 2, 3, 0, 4, 1, 2, 0, 3, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 1, 0, 2, 3, 1, 4, 2, 3, 0, 1, 2, 3, 4, 0, 5, 1, 2, 0, 0, 1, 0, 2, 1, 2, 3, 4, 5, 6, 0, 0, 1, 1, 2, 0, 3, 4, 1, 5, 2, 7, 8, 9, 10, 11, 12, 0, 13, 1, 2, 2, 6, 7, 3, 8, 4, 5, 6, 7, 8, 0, 1, 4, 2, 5, 6, 6, 7, 8, 7, 0, 4, 5, 6, 7, 8, 9, 10, 5, 11, 6, 0, 0, 1, 2, 1, 3, 2, 3, 4, 5, 8, 9, 10, 1, 11, 2, 3, 0, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 2, 3, 8, 4, 5, 9, 6, 10, 11, 12, 1, 2, 3, 4, 5, 5, 6, 7, 4, 8, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 3, 6, 4, 5, 1, 6, 7, 2, 8, 3, 7, 8, 9, 10, 11, 12, 0, 13, 1, 2},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 0, 1, 2, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 2, 1, 2, 0, 1, 0, 1, 1, 1, 2, 2, 0, 0, 1, 0, 0, 2, 3, 3, 0, 3, 0, 1, 2, 2, 0, 1, 1, 3, 4, 1, 0, 1, 1, 3, 0, 4, 1, 2, 4, 1, 0, 3, 2, 2, 3, 2, 1, 2, 2, 2, 1, 1, 4, 5, 5, 3, 4, 2, 3, 1, 4, 2, 0, 1, 2, 2, 3, 1, 1, 1, 4, 6, 0, 2, 5, 3, 4, 4, 3, 4, 4, 3, 2, 3, 1, 3, 2, 2, 2, 7, 1, 5, 0, 6, 3, 5, 2, 3, 4, 4, 5, 6, 4, 2, 3, 3, 5, 0, 1, 1, 1, 7, 2, 4, 0, 5, 3, 5, 5, 7, 0, 4, 3, 4, 5, 1, 2, 6, 6, 2, 8, 6, 3, 5, 5, 4, 6, 3, 5, 5, 4, 4, 2, 6, 8, 7, 8, 3, 5, 6, 7, 6, 7, 5, 3, 8, 4, 6, 2, 5, 6, 7, 2, 3, 3, 1, 9, 7, 1, 4, 6, 6, 7, 4, 0, 7, 6, 6, 3, 8, 1, 9, 2, 7, 2, 8, 5, 5, 8, 6, 6, 7, 9, 8, 4, 7, 7, 8, 9, 2, 3, 8, 4, 3, 9, 8, 7, 7, 7, 8, 5, 9, 7, 5, 8, 9},
+    {0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 2, 3, 3, 0, 4, 0, 1, 3, 4, 5, 6, 1, 0, 1, 2, 3, 1, 2, 2, 3, 3, 1, 2, 3, 4, 1, 2, 1, 0, 1, 1, 2, 2, 3, 1, 0, 2, 1, 2, 2, 3, 4, 5, 4, 5, 6, 7, 8, 2, 1, 1, 0, 7, 2, 3, 2, 3, 4, 0, 4, 4, 5, 6, 2, 0, 3, 5, 0, 3, 2, 3, 1, 2, 3, 4, 4, 2, 1, 2, 3, 3, 0, 6, 1, 7, 0, 5, 9, 10, 11, 0, 2, 2, 3, 8, 0, 4, 5, 5, 6, 4, 1, 5, 7, 3, 4, 5, 1, 0, 4, 5, 6, 4, 5, 3, 2, 5, 5, 1, 4, 5, 6, 7, 4, 8, 9, 10, 11, 6, 7, 1, 1, 1, 3, 4, 4, 5, 9, 1, 7, 6, 7, 5, 6, 2, 3, 6, 0, 7, 2, 3, 6, 7, 7, 8, 6, 4, 5, 6, 7, 2, 3, 8, 4, 9, 5, 6, 1, 12, 13, 2, 8, 2, 3, 12, 2, 5, 6, 6, 1, 10, 1, 8, 8, 7, 8, 9, 4, 8, 9, 8, 9, 4, 4, 8, 5, 9, 7, 3, 8, 9, 10, 6, 6, 10, 11, 12, 3, 7, 8, 2},
+};
+
+// The coarse value function of a code: Q3 (t4, t6: 0..45) or Q4 (q4k6: 0..60). tab_err rows hold 64 values.
+template <int QM>
+struct Coarse;
+
+template <>
+struct Coarse<3> {
+  static constexpr int CMAX = 45;
+  static constexpr uint32_t DIV_M = 1425u, DIV_S = 16u;   // floor(i / 46), i < 46^2
+  static constexpr float THR_MUL = 1099511627776.0f;      // 2^48 / 256: c_n3 sums to 2^12 per value
+  static __device__ __forceinline__ unsigned n(int c) { return (unsigned)__ldg(&c_n3[c]); }
+  static __device__ __forceinline__ int c0_cnt(int ph, int c) { return (int)__ldg(&c_c0_cnt[ph][c]); }
+  static __device__ __forceinline__ int sym_c0(int ph, int s) { return (int)__ldg(&c_sym_c0[ph][s]); }
+  static __device__ __forceinline__ int sym_rank(int ph, int s) { return (int)__ldg(&c_sym_rank[ph][s]); }
+  static __device__ __forceinline__ uint32_t word(uint32_t A, uint32_t B) {
+    return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+  }
+  static __device__ __forceinline__ uint32_t byte1(uint32_t A, uint32_t B) {
+    return ((A >> 8) & 0x0Fu) + ((A >> 12) & 0x0Fu) + ((B >> 8) & 0x0Fu);
+  }
+  static __device__ __forceinline__ uint32_t byte3(uint32_t A, uint32_t B) {
+    return ((A >> 24) & 0x0Fu) + (A >> 28) + ((B >> 24) & 0x0Fu);
+  }
+};
+
+template <>
+struct Coarse<4> {
+  static constexpr int CMAX = 60;
+  // floor(i / 61) = (i * M) >> 20 with M = ceil(2^20 / 61): 61 * M = 2^20 + 14, so it is exact while i * 14 < 2^20;
+  // here i < 61^2 = 3721.
+  static constexpr uint32_t DIV_M = 17190u, DIV_S = 20u;
+  static constexpr float THR_MUL = 4503599627370496.0f;   // 2^60 / 256: c_n4 sums to about 2^15 per value, 4 values
+  static __device__ __forceinline__ unsigned n(int c) { return (unsigned)__ldg(&c_n4[c]); }
+  static __device__ __forceinline__ int c0_cnt(int ph, int c) { return (int)__ldg(&c_c0_cnt_q4[ph][c]); }
+  static __device__ __forceinline__ int sym_c0(int ph, int s) { return (int)__ldg(&c_sym_c0_q4[ph][s]); }
+  static __device__ __forceinline__ int sym_rank(int ph, int s) { return (int)__ldg(&c_sym_rank_q4[ph][s]); }
+  static __device__ __forceinline__ uint32_t word(uint32_t A, uint32_t B) {
+    return Coarse<3>::word(A, B) + ((B >> 4) & 0x0F0F0F0Fu);
+  }
+  static __device__ __forceinline__ uint32_t byte1(uint32_t A, uint32_t B) {
+    return Coarse<3>::byte1(A, B) + ((B >> 12) & 0x0Fu);
+  }
+  static __device__ __forceinline__ uint32_t byte3(uint32_t A, uint32_t B) {
+    return Coarse<3>::byte3(A, B) + (B >> 28);
+  }
 };
 
 struct BeamArgs {
@@ -180,10 +263,6 @@ __device__ __forceinline__ float lane_err_q(float xv, int q, float centre, float
   return d * d;
 }
 
-__device__ __forceinline__ uint32_t coarse_word(uint32_t A, uint32_t B) {
-  return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-}
-
 __device__ __forceinline__ float step_err_exact(uint32_t c, const float* __restrict__ tab_err) {
   float e = tab_err[c & 0xFFu];
   e += tab_err[64u + ((c >> 8) & 0xFFu)];
@@ -268,9 +347,11 @@ __device__ __forceinline__ void scan_hist256(Fixed* const F, int need, int lane)
 
 // Division-free 2-lane convolution threshold model:
 // 4-thread-per-bin parallel P[0..63] + single-warp register Q[0..63] & prefix scan (saves 1 sync/try).
-template <int KM, int NT, int CAP>
+template <int QM, int KM, int NT, int CAP>
 __device__ __forceinline__ void predict_T(int Kcur, float target) {
   using L = Lay<KM, NT, CAP>;
+  using C = Coarse<QM>;
+  constexpr int NC = C::CMAX + 1;
   Fixed* const F = L::F();
   const int tid = threadIdx.x;
   float* const P = reinterpret_cast<float*>(F->hist + 192);
@@ -281,18 +362,18 @@ __device__ __forceinline__ void predict_T(int Kcur, float target) {
     if (tid < 192) F->hist[tid] = 0;
     __syncthreads();
 
-    for (int i = tid; i < 2 * 2116; i += NT) {
-      const int pr = (i >= 2116) ? 1 : 0;
-      const int ii = i - pr * 2116;
-      const int c0 = (int)(((uint32_t)ii * 1425u) >> 16);  // exact ii / 46 for 0 <= ii < 2116
-      const int c1 = ii - c0 * 46;
+    for (int i = tid; i < 2 * NC * NC; i += NT) {
+      const int pr = (i >= NC * NC) ? 1 : 0;
+      const int ii = i - pr * (NC * NC);
+      const int c0 = (int)(((uint32_t)ii * C::DIV_M) >> C::DIV_S);
+      const int c1 = ii - c0 * NC;
       const int v0 = pr * 2;
       const float e = (F->tab_err[v0 * 64 + c0] - F->em[v0]) +
                       (F->tab_err[v0 * 64 + 64 + c1] - F->em[v0 + 1]);
       const float fa = e * inv;
       if (fa < (float)NPB) {
         atomicAdd(reinterpret_cast<unsigned*>(&F->hist[pr * 64 + (int)fa]),
-                  (unsigned)__ldg(&c_n3[c0]) * (unsigned)__ldg(&c_n3[c1]));
+                  C::n(c0) * C::n(c1));
       }
     }
     const float Mmin = F->Mmin;
@@ -320,7 +401,7 @@ __device__ __forceinline__ void predict_T(int Kcur, float target) {
       float qa = 0.0f, qb = 0.0f;
       for (int a = 0; a <= lane; a++) qa += P[a] * (float)(unsigned)F->hist[64 + lane - a];
       for (int a = 0; a <= lane + 32; a++) qb += P[a] * (float)(unsigned)F->hist[64 + lane + 32 - a];
-      const float thr = target * 1099511627776.0f;  // 2^48 / 256
+      const float thr = target * C::THR_MUL;
       float ia = qa;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
@@ -432,7 +513,7 @@ __device__ __forceinline__ void build_rings(int Kcur) {
 
 // TS=32 warp tasking with in-warp dead-state compaction (M + em_sum < T), coalesced e0s + c1-only
 // list build, optimal 16/8/rem sub-run chunking (~98% lane utilization), and UNR-pipelined eval.
-template <int KM, int NT, int CAP, int UNR>
+template <int QM, int KM, int NT, int CAP, int UNR>
 __device__ __forceinline__ void eval_hits(int Kcur, bool mate, uint32_t K0p, uint32_t K1p) {
   using L = Lay<KM, NT, CAP>;
   constexpr int BUF = L::BUF;
@@ -494,7 +575,7 @@ __device__ __forceinline__ void eval_hits(int Kcur, bool mate, uint32_t K0p, uin
           const uint32_t s = (uint32_t)F->ro[pos];
           const uint32_t x = clr | s;
           const uint32_t A = x * K0p, B = x * K1p;
-          const uint32_t c1 = ((A >> 8) & 0x0Fu) + ((A >> 12) & 0x0Fu) + ((B >> 8) & 0x0Fu);
+          const uint32_t c1 = Coarse<QM>::byte1(A, B);
           const float e01 = F->e0s[pos] + F->tab_err[64u + c1];
           const bool pass = (mm + ((e01 + em2) + em3) < T);
           const unsigned m = __ballot_sync(FULL, pass);
@@ -541,7 +622,7 @@ __device__ __forceinline__ void eval_hits(int Kcur, bool mate, uint32_t K0p, uin
             #pragma unroll
             for (int k = 0; k < UNR; k++) {
               const uint32_t x = hi | s_[k];
-              cw_[k] = coarse_word(x * K0p, x * K1p);
+              cw_[k] = Coarse<QM>::word(x * K0p, x * K1p);
             }
             #pragma unroll
             for (int k = 0; k < UNR; k++) e_[k] = e_[k] + F->tab_err[128u + ((cw_[k] >> 16) & 0xFFu)];
@@ -570,7 +651,7 @@ __device__ __forceinline__ void eval_hits(int Kcur, bool mate, uint32_t K0p, uin
                         const float Mm = L::bM()[m];
                         const uint32_t xm = (gm << 8) | s;
                         const uint32_t Am = xm * K0p, Bm = xm * K1p;
-                        const uint32_t c3 = ((Am >> 24) & 0x0Fu) + (Am >> 28) + ((Bm >> 24) & 0x0Fu);
+                        const uint32_t c3 = Coarse<QM>::byte3(Am, Bm);
                         const float cm = Mm + (e_[k] + F->tab_err[192u + c3]);
                         if (cm < cost || (cm == cost && (__float_as_uint(Mm) < mb_bits ||
                                                          (__float_as_uint(Mm) == mb_bits && gm < (hi >> 8))))) {
@@ -892,12 +973,13 @@ __device__ __forceinline__ bool select_beam(int cnt, int nu, int K, uint32_t* __
   return (F->ecur == (all ? nu : K));
 }
 
-template <int KM, int NT, int CAP, int UNR>
+template <int QM, int KM, int NT, int CAP, int UNR>
 __device__ __forceinline__ bool beam_steps(
     const BeamArgs& a, int n, int n_loop, int shift, int st, int K,
     uint32_t* __restrict__ bt_tile) {
   using L = Lay<KM, NT, CAP>;
-  constexpr int BUF = L::BUF;
+  using C = Coarse<QM>;
+  constexpr int BUF = L::BUF, CMAX = C::CMAX;
   Fixed* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const int nf = 1 << a.f_bits;
@@ -965,8 +1047,8 @@ __device__ __forceinline__ bool beam_steps(
       warp_bitonic_sort64<unsigned long long>(ka, kb, lane);
       const int c0_a = (int)(ka & 63ull);
       const int c0_b = (int)(kb & 63ull);
-      const int cnt_a = (int)__ldg(&c_c0_cnt[ph][c0_a]);
-      const int cnt_b = (lane + 32 <= CMAX) ? (int)__ldg(&c_c0_cnt[ph][c0_b]) : 0;
+      const int cnt_a = C::c0_cnt(ph, c0_a);
+      const int cnt_b = (lane + 32 <= CMAX) ? C::c0_cnt(ph, c0_b) : 0;
       int inc_a = cnt_a;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
@@ -991,8 +1073,8 @@ __device__ __forceinline__ bool beam_steps(
     __syncthreads();
 
     if (tid < 256) {
-      const int c0 = (int)__ldg(&c_sym_c0[ph][tid]);
-      const int pos = F->hist[64 + c0] + (int)__ldg(&c_sym_rank[ph][tid]);
+      const int c0 = C::sym_c0(ph, tid);
+      const int pos = F->hist[64 + c0] + C::sym_rank(ph, tid);
       const float e0 = F->tab_err[c0];
       F->ro[pos] = (uint8_t)tid;
       F->e0s[pos] = e0;
@@ -1039,7 +1121,7 @@ __device__ __forceinline__ bool beam_steps(
         build_rings<KM, NT, CAP>(Kcur);
         rings = true;
       }
-      if (!all_fit) predict_T<KM, NT, CAP>(Kcur, ptarget);
+      if (!all_fit) predict_T<QM, KM, NT, CAP>(Kcur, ptarget);
       if (tid == 0) {
         F->cnt = 0;
         F->next = 0;
@@ -1053,7 +1135,7 @@ __device__ __forceinline__ bool beam_steps(
       __syncthreads();
       if (F->fail) return false;
 
-      eval_hits<KM, NT, CAP, UNR>(Kcur, mate, K0p, K1p);
+      eval_hits<QM, KM, NT, CAP, UNR>(Kcur, mate, K0p, K1p);
       cnt = F->cnt;
       const int raw = mate ? (cnt + F->nsup) : cnt;
       if (cnt > BUF) {
@@ -1123,7 +1205,7 @@ __device__ __noinline__ int ldlq_load_tile(
   return bad_x;
 }
 
-template <int KM, int NT, int CAP>
+template <int QM, int KM, int NT, int CAP>
 __device__ __noinline__ void ldlq_finalize_tile(
     const BeamArgs& a, const KernelIO& io, int b, uint32_t g0) {
   using L = Lay<KM, NT, CAP>;
@@ -1140,7 +1222,7 @@ __device__ __noinline__ void ldlq_finalize_tile(
     const int ph = t & 3;
     const uint32_t K0f = (ph == 0) ? a.K0[0] : (ph == 1) ? a.K0[1] : (ph == 2) ? a.K0[2] : a.K0[3];
     const uint32_t K1f = (ph == 0) ? a.K1[0] : (ph == 1) ? a.K1[1] : (ph == 2) ? a.K1[2] : a.K1[3];
-    const uint32_t cw = coarse_word(x_t * K0f, x_t * K1f);
+    const uint32_t cw = Coarse<QM>::word(x_t * K0f, x_t * K1f);
     uint32_t f_pack = 0u;
     for (int v = 0; v < 4; v++) {
       const int cv = (int)((cw >> (8 * v)) & 0xFFu);
@@ -1215,11 +1297,12 @@ __device__ __noinline__ void ldlq_finalize_tile(
   }
 }
 
-template <int KM, int NT, int CAP, int UNR, bool LDLQ_MODE>
+template <int QM, int KM, int NT, int CAP, int UNR, bool LDLQ_MODE>
 __device__ __forceinline__ void encode_one_tile(
     const BeamArgs& a, const KernelIO& io, int b, uint32_t* __restrict__ bt_tile) {
   using L = Lay<KM, NT, CAP>;
   constexpr int NW = L::NW;
+  constexpr int CMAX = Coarse<QM>::CMAX;
   Fixed* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const int n = io.n, K = io.K;
@@ -1262,7 +1345,7 @@ __device__ __forceinline__ void encode_one_tile(
 
   for (int pass = 0; pass < 2; pass++) {
     const int st = F->o_state;
-    if (!beam_steps<KM, NT, CAP, UNR>(a, n, pass ? (n - 4) : n, pass ? 0 : (n - h), st, K, bt_tile)) {
+    if (!beam_steps<QM, KM, NT, CAP, UNR>(a, n, pass ? (n - 4) : n, pass ? 0 : (n - h), st, K, bt_tile)) {
       __syncthreads();
       if (tid == 0) {
         if constexpr (LDLQ_MODE) atomicOr(io.hdr, 2);
@@ -1352,7 +1435,7 @@ __device__ __forceinline__ void encode_one_tile(
       if (tid < 16) F->wmin[tid] = fminf(__int_as_float(F->hist[2 * tid]), __int_as_float(F->hist[2 * tid + 1]));
       if (tid < 256) {
         const uint32_t s3 = ((uint32_t)tid << 24) | (sf0 << 16) | (sf1 << 8) | sf2;
-        const float e3v = step_err_exact(coarse_word(s3 * a.K0[3], s3 * a.K1[3]), terr + 768);
+        const float e3v = step_err_exact(Coarse<QM>::word(s3 * a.K0[3], s3 * a.K1[3]), terr + 768);
         e3_sym[tid] = e3v;
         const float wm = warp_min(e3v);
         if (lane == 0) F->hist[64 + wid] = __float_as_int(wm);
@@ -1383,9 +1466,9 @@ __device__ __forceinline__ void encode_one_tile(
             const uint32_t s0 = (gj << 8) | sym_v;
             const uint32_t s1 = (s0 << 8) | sf0;
             const uint32_t s2 = (s1 << 8) | sf1;
-            float tot = mj + step_err_exact(coarse_word(s0 * a.K0[0], s0 * a.K1[0]), terr);
-            tot += step_err_exact(coarse_word(s1 * a.K0[1], s1 * a.K1[1]), terr + 256);
-            tot += step_err_exact(coarse_word(s2 * a.K0[2], s2 * a.K1[2]), terr + 512);
+            float tot = mj + step_err_exact(Coarse<QM>::word(s0 * a.K0[0], s0 * a.K1[0]), terr);
+            tot += step_err_exact(Coarse<QM>::word(s1 * a.K0[1], s1 * a.K1[1]), terr + 256);
+            tot += step_err_exact(Coarse<QM>::word(s2 * a.K0[2], s2 * a.K1[2]), terr + 512);
             tot += e3_sym[sym_v];
             const uint32_t ut = __float_as_uint(tot);
             const unsigned long long key = ((unsigned long long)__float_as_uint(mj) << 32) |
@@ -1459,7 +1542,7 @@ __device__ __forceinline__ void encode_one_tile(
 
   const uint32_t g0 = (uint32_t)F->o_state & 0xFFFFFFu;
   if constexpr (LDLQ_MODE) {
-    ldlq_finalize_tile<KM, NT, CAP>(a, io, b, g0);
+    ldlq_finalize_tile<QM, KM, NT, CAP>(a, io, b, g0);
     return;
   }
 
@@ -1469,7 +1552,7 @@ __device__ __forceinline__ void encode_one_tile(
     const int ph = t & 3;
     const uint32_t K0f = (ph == 0) ? a.K0[0] : (ph == 1) ? a.K0[1] : (ph == 2) ? a.K0[2] : a.K0[3];
     const uint32_t K1f = (ph == 0) ? a.K1[0] : (ph == 1) ? a.K1[1] : (ph == 2) ? a.K1[2] : a.K1[3];
-    const uint32_t cw = coarse_word(x_t * K0f, x_t * K1f);
+    const uint32_t cw = Coarse<QM>::word(x_t * K0f, x_t * K1f);
     uint32_t f_pack = 0u;
     for (int v = 0; v < 4; v++) {
       const int cv = (int)((cw >> (8 * v)) & 0xFFu);
@@ -1488,7 +1571,7 @@ __device__ __forceinline__ void encode_one_tile(
   }
 }
 
-template <int KM, int NT, int CAP, int MIN_BLKS, int UNR, bool LDLQ_MODE>
+template <int QM, int KM, int NT, int CAP, int MIN_BLKS, int UNR, bool LDLQ_MODE>
 __global__ void __launch_bounds__(NT, MIN_BLKS) fitq_beam_kernel(
     const __grid_constant__ BeamArgs a,
     const __grid_constant__ KernelIO io) {
@@ -1498,7 +1581,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq_beam_kernel(
   if (!io.persistent) {
     const int b = (int)blockIdx.x;
     if (b >= io.B) return;
-    encode_one_tile<KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
+    encode_one_tile<QM, KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
     return;
   }
 
@@ -1507,7 +1590,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq_beam_kernel(
     __syncthreads();
     const int b = L::F()->tile_b;
     if (b >= io.B) break;
-    encode_one_tile<KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
+    encode_one_tile<QM, KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
     __syncthreads();
   }
 }
@@ -1658,7 +1741,7 @@ static BeamArgs make_args(int64_t f_bits, int64_t sc, int64_t delta, const at::T
   return a;
 }
 
-template <int KM, int NT, int CAP, int MIN_BLKS, int UNR, bool LDLQ_MODE>
+template <int QM, int KM, int NT, int CAP, int MIN_BLKS, int UNR, bool LDLQ_MODE>
 static void dispatch_one(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev,
     BeamWorkspace& ws,
@@ -1667,7 +1750,7 @@ static void dispatch_one(
     int64_t* states_p, float* bq_p, float* diff_p, int64_t* words_p, uint32_t* trellis_p,
     int* status_acc_p) {
   constexpr int smem = Lay<KM, NT, CAP>::total;
-  auto kern = fitq_beam_kernel<KM, NT, CAP, MIN_BLKS, UNR, LDLQ_MODE>;
+  auto kern = fitq_beam_kernel<QM, KM, NT, CAP, MIN_BLKS, UNR, LDLQ_MODE>;
   const int active_blks = configure_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
   const int nres = max(1, di.sm_count * active_blks);
   const bool persistent = (B > nres);
@@ -1710,7 +1793,7 @@ static void dispatch_one(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool LDLQ_MODE>
+template <int QM, bool LDLQ_MODE>
 static bool launch_best(
     int dev, cudaStream_t stream, const torch::Device& tdev,
     BeamWorkspace& ws,
@@ -1725,28 +1808,36 @@ static bool launch_best(
   if (K <= 1024) {
     if (B <= di.sm_count) {
       // Single-CTA-per-SM regime (e.g., B=128 on 188-SM SM120): NT=1024 doubles warps/tile!
-      dispatch_one<1024, 1024, 96, 1, 2, LDLQ_MODE>(
+      dispatch_one<QM, 1024, 1024, 96, 1, 2, LDLQ_MODE>(
           dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
           states_p, bq_p, diff_p, words_p, trellis_p, status_acc_p);
     } else {
       // Multi-CTA-per-SM regime: NT=512 x 2 blocks/SM hides __syncthreads() across independent CTAs!
-      dispatch_one<1024, 512, 128, 2, 2, LDLQ_MODE>(
+      dispatch_one<QM, 1024, 512, 128, 2, 2, LDLQ_MODE>(
           dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
           states_p, bq_p, diff_p, words_p, trellis_p, status_acc_p);
     }
   } else {
     // K in 1025..2048: 1 block/SM SMEM-limited -> NT=1024 doubles SM occupancy (67% vs 33%)!
-    dispatch_one<2048, 1024, 96, 1, 2, LDLQ_MODE>(
+    dispatch_one<QM, 2048, 1024, 96, 1, 2, LDLQ_MODE>(
         dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
         states_p, bq_p, diff_p, words_p, trellis_p, status_acc_p);
   }
   return true;
 }
 
+// launch_best of the code's value function (qmode 3 or 4).
+template <bool LDLQ_MODE, typename... Args>
+static bool launch_code(int64_t qmode, Args&&... args) {
+  return (qmode == 4) ? launch_best<4, LDLQ_MODE>(std::forward<Args>(args)...)
+                      : launch_best<3, LDLQ_MODE>(std::forward<Args>(args)...);
+}
+
 }  // namespace
 
 std::vector<at::Tensor> fitq_beam_encode_tiles(
-    at::Tensor X, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, at::Tensor fv, double centre, double unit) {
+    at::Tensor X, int64_t qmode, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, at::Tensor fv, double centre,
+    double unit) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4 && X.size(0) > 0,
               "fitq_beam_encode_tiles: X must be a non-empty CUDA float32 [B, n, 4]");
   TORCH_CHECK(X.size(0) <= std::numeric_limits<int>::max(),
@@ -1755,6 +1846,7 @@ std::vector<at::Tensor> fitq_beam_encode_tiles(
               "fitq_beam_encode_tiles: n must be a multiple of 4 in 8..64");
   const int B = static_cast<int>(X.size(0));
   const int n = static_cast<int>(X.size(1));
+  TORCH_CHECK(qmode == 3 || qmode == 4, "fitq_beam_encode_tiles: qmode must be 3 (Q3) or 4 (Q4)");
   TORCH_CHECK(f_bits >= 2 && f_bits <= 4, "fitq_beam_encode_tiles: f_bits must be 2, 3 or 4");
   TORCH_CHECK(K >= 1 && K <= 2048, "fitq_beam_encode_tiles: K must be in 1..2048");
   TORCH_CHECK(fv.numel() == 8 && fv.dtype() == torch::kInt64
@@ -1771,8 +1863,8 @@ std::vector<at::Tensor> fitq_beam_encode_tiles(
 
   auto ws = get_workspace(dev, stream);
   std::lock_guard<std::mutex> ws_lock(ws->mu);
-  if (!launch_best<false>(
-          dev, stream, X.device(), *ws, Xc.data_ptr<float>(), nullptr, nullptr, nullptr,
+  if (!launch_code<false>(
+          qmode, dev, stream, X.device(), *ws, Xc.data_ptr<float>(), nullptr, nullptr, nullptr,
           B, n, static_cast<int>(K), 0, f_bits, sc, delta, fv, centre, unit,
           states.data_ptr<int64_t>(), nullptr, nullptr, nullptr, nullptr, nullptr)) {
     return {states, torch::arange(B, opts_i32)};
@@ -1801,6 +1893,7 @@ void fitq_beam_encode_ldlq_block(
     at::Tensor words_out,
     at::Tensor trellis_u32_out,
     at::Tensor status_acc,
+    int64_t qmode,
     int64_t f_bits,
     int64_t sc,
     int64_t delta,
@@ -1846,7 +1939,8 @@ void fitq_beam_encode_ldlq_block(
   TORCH_CHECK(status_acc.is_cuda() && status_acc.device() == b_w.device() && status_acc.dtype() == torch::kInt32
                   && status_acc.is_contiguous() && status_acc.numel() >= 1,
               "fitq_beam_encode_ldlq_block: bad status_acc");
-  TORCH_CHECK(K >= 1 && K <= 2048 && f_bits >= 2 && f_bits <= 4, "fitq_beam_encode_ldlq_block: bad K or f_bits");
+  TORCH_CHECK(K >= 1 && K <= 2048 && f_bits >= 2 && f_bits <= 4 && (qmode == 3 || qmode == 4),
+              "fitq_beam_encode_ldlq_block: bad K, f_bits or qmode");
   TORCH_CHECK(fv.numel() == 8 && fv.dtype() == torch::kInt64
                   && (fv.is_cpu() || (fv.is_cuda() && fv.device() == b_w.device())),
               "fitq_beam_encode_ldlq_block: bad fv");
@@ -1860,8 +1954,8 @@ void fitq_beam_encode_ldlq_block(
 
   auto ws = get_workspace(dev, stream);
   std::lock_guard<std::mutex> ws_lock(ws->mu);
-  if (!launch_best<true>(
-          dev, stream, b_w.device(), *ws, nullptr, bw_c.data_ptr<float>(), comp_c.data_ptr<float>(), srow_c.data_ptr<float>(),
+  if (!launch_code<true>(
+          qmode, dev, stream, b_w.device(), *ws, nullptr, bw_c.data_ptr<float>(), comp_c.data_ptr<float>(), srow_c.data_ptr<float>(),
           B, 64, static_cast<int>(K), out_dim, f_bits, sc, delta, fv, centre, unit,
           nullptr, b_q_out.data_ptr<float>(),
           have_diff ? diff_out.data_ptr<float>() : nullptr,
