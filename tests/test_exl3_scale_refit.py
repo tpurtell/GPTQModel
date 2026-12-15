@@ -489,13 +489,13 @@ def test_fitq_refit_counts_against_the_serialized_scale():
 
 def _no_refit(monkeypatch):
     """Hold the refit off: every column keeps the scale the encode chose."""
-    monkeypatch.setattr(F, "refit_row_scales", lambda weight, trellis, srow, *args: (srow, None, 0))
+    monkeypatch.setattr(F, "refit_row_scales", lambda weight, trellis, srow, *args, rotation_out: (srow, None, 0))
 
 
 def _finish_refit(case, **options):
     weight, trellis, srow, H, reg, sv = case
     return F._refit_finished(weight, ROW_DECODE(trellis, srow.half()), trellis, srow, H, sv, reg=reg,
-                             decode=ROW_DECODE, **options)
+                             decode=ROW_DECODE, rotation_out=128, **options)
 
 
 def test_the_fitq_refit_moves_no_scale_outside_its_factor_range():

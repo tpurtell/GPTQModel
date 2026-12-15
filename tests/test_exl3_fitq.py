@@ -456,7 +456,7 @@ def test_native_linear_wide_forward_checks_the_declared_code():
     assert F.validate_fitq_tensors(tensors) is F.T3
     native = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     native.forward(torch.randn(2, 128, dtype=torch.bfloat16))               # valid under its own code
-    native.tensor_storage["codebook"] = "fitq_q3k3"                         # the cached helper must not survive
+    native.tensor_storage.update(codebook="fitq_q3k3", rotation=F.rotation_record((128, 128)))  # no stale helper
     for dtype in (torch.bfloat16, torch.float32):
         with pytest.raises(ValueError, match="disagrees with the declared code fitq_q3k3"):
             native.forward(torch.randn(2, 128, dtype=dtype))
@@ -471,6 +471,9 @@ def test_torch_linear_revalidates_when_the_declared_code_changes():
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     assert layer._validate_fitq() is F.T3                                  # cached
     layer.tensor_storage["codebook"] = "fitq_q3k3"
+    with pytest.raises(ValueError, match="states its rotation"):            # a storage record states its widths
+        layer._validate_fitq()
+    layer.tensor_storage["rotation"] = F.rotation_record((128, 128))
     with pytest.raises(ValueError, match="disagrees with the declared code fitq_q3k3"):
         layer._validate_fitq()
 
