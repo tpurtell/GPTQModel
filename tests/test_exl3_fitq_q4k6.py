@@ -137,6 +137,29 @@ def test_the_marker_names_the_code_not_the_width():
         F.validate_fitq_tensors(meta, allow_meta=True)
 
 
+def test_published_t6_metadata_names_its_code():
+    """Storage records copied from the K6 views of published packages: they name fitq_t6, so metadata alone still reads as
+    t6 now that q4k6 shares the 96-int16 tile. The stored marker decides once it is materialized."""
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+
+    packages = json.loads((Path(__file__).parent / "data" / "fitq" / "published_t6_storage.json").read_text())
+    assert len(packages) == 3
+    for package in packages.values():
+        for name, record in package["tensor_storage"].items():
+            shapes = {k.removeprefix(name + "."): v["shape"] for k, v in record["stored_tensors"].items()}
+            for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
+                shell = cls(in_features=shapes["suh"][0], out_features=shapes["svh"][0], name=name, tensor_storage=record)
+                entry = shell.tensor_storage_entry()
+                assert (entry["codebook"], entry["bits_per_weight"]) == ("fitq_t6", 6)
+                assert entry["stored_tensors"] == record["stored_tensors"]
+                shell.fitq = torch.tensor(6, dtype=torch.int32)
+                assert shell.tensor_storage_entry()["codebook"] == "fitq_t6"
+                shell.fitq = torch.tensor(1046, dtype=torch.int32)
+                with pytest.raises(ValueError, match="disagrees with the declared code fitq_t6"):
+                    shell.tensor_storage_entry()
+
+
 def test_the_code_is_chosen_by_its_table_only():
     assert F.Q4_CODES == {6: F.Q4K6} and F.FITQP_CODES[6] is F.T6
     assert F.code_for_width(6) is F.T6 and F.code_for_width(6, F.Q4_CODES) is F.Q4K6
