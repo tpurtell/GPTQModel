@@ -590,7 +590,7 @@ def _ext():
 def _beam_pass(X, start, end, code: SplitCode, keep: int, reference: bool, fma: bool):
     if X.is_cuda:
         e = end if end is not None else _empty_cached(X.device, torch.int32)
-        states, status = _ext().fitq_encode_pass(X, start, e, _L, _KSC, code.f_bits, 0, code.sc, code.delta,
+        states, status = _ext().fitq_encode_pass(X, start, e, _L, _KSC, code.f_bits, code.qmode, code.sc, code.delta,
                                                  keep, 0, _FV_CPU, code.centre, code.unit, reference)
         return states, status
     return _beam_pass_torch(X, start, end, code, keep, fma), None
@@ -624,7 +624,7 @@ def _encode_two_pass(
 def _encode_fused(Xc: torch.Tensor, code: SplitCode, keep: int, fma: bool, first_seq: int = 0) -> torch.Tensor:
     """Both passes in one persistent-CTA launch of fitq_beam.cu; rare unsettled tiles go to fitq_pmsplit.cu."""
     st, retry_idx = _ext().fitq_encode_tiles(
-        Xc, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+        Xc, code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
     )
     if retry_idx.numel():
         if retry_idx.numel() > 1:
@@ -974,7 +974,7 @@ def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCo
                     words[blk_idx] if words is not None else empty_i64,
                     trellis_u32[blk_idx] if trellis_u32 is not None else empty_i32,
                     status_acc,
-                    code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+                    code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
                 )
                 done += 1
                 if pb:
@@ -1066,7 +1066,7 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
             comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
             ext.fitq_encode_ldlq_block(
                 w_cat, comp_cat, srow_cat, q_cat, diff_cat, empty_i64, trellis_cat_u32, status_acc,
-                code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+                code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
             )
             quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
             diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))

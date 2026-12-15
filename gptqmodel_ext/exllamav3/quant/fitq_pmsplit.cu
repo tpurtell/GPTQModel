@@ -3,7 +3,9 @@
 //
 // Vendored from FITQ (https://github.com/Morrowmake/fitq, commit ba9646c, fitq/convert/enc/pmsplit.cu,
 // sha256 c969102e62fb22c1188938c0976473ed189f2efa6678ca87377f41d65167f142), licensed under the Apache License, Version 2.0
-// (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, none to the kernels or the launch logic:
+// (http://www.apache.org/licenses/LICENSE-2.0). Changes for GPTQModel, none to what the kernels compute for Q2 and Q3:
+//   - the value function is a template parameter QM (2 = Q2, 3 = Q3, 4 = Q4) instead of the flag IS_Q2, and Q4 is new;
+//   - the unused decode kernel is removed;
 //   - <torch/extension.h> replaced by <torch/torch.h> (this extension registers torch.ops, not a pybind module);
 //   - the host entry points are renamed fitq_pmsplit_* and declared in fitq_pmsplit.cuh, everything else is in an
 //     anonymous namespace;
@@ -12,20 +14,21 @@
 //     is done in gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py).
 //
 // Fast CUDA beam Viterbi encoder + bit-exact decoder for FITQ 1.0 Option-2 unified zero-dp4a V=4 split-trellis codes
-// (t3p5: L=24 kS_c=6 f=2 Q2; t4: L=32 kS_c=8 f=2 Q3; t5: L=32 kS_c=8 f=3 Q3; t6: L=32 kS_c=8 f=4 Q3; zero Q4).
+// (t3p5: L=24 kS_c=6 f=2 Q2; t4: L=32 kS_c=8 f=2 Q3; t5: L=32 kS_c=8 f=3 Q3; t6: L=32 kS_c=8 f=4 Q3), and for q4k6 (L=32 kS_c=8 f=4 Q4).
 //
 // Each step t outputs 4 u8 weights q_v = sc * c_v + delta * f_v (v = 0..3):
-//   - Coarse c_v (0..30 for Q2, 0..45 for Q3) comes from L-bit coarse window x_t advancing by kS_c bits:
-//       Q2 (is_q2=1, 1 mul):  A = x_t * K0[ph]; c = (A & 0x0F0F0F0F) + ((A>>4) & 0x0F0F0F0F)
-//       Q3 (is_q2=0, 2 muls): A = x_t * K0[ph], B = x_t * K1[ph];
+//   - Coarse c_v (0..30 for Q2, 0..45 for Q3, 0..60 for Q4) comes from L-bit coarse window x_t advancing by kS_c bits:
+//       Q2 (qmode=2, 1 mul):   A = x_t * K0[ph]; c = (A & 0x0F0F0F0F) + ((A>>4) & 0x0F0F0F0F)
+//       Q3 (qmode=3, 2 muls): A = x_t * K0[ph], B = x_t * K1[ph];
 //                             c = (A & 0x0F0F0F0F) + ((A>>4) & 0x0F0F0F0F) + (B & 0x0F0F0F0F)
+//       Q4 (qmode=4, 2 muls): Q3's c + ((B>>4) & 0x0F0F0F0F)   (GPTQModel addition)
 //   - Fine f_v (0..(1<<f_bits)-1) is uncoded and chosen analytically per (lane v, coarse byte c_v) via a 4x64
 //     per-step shared-memory table tab_err[v][c_v] = min_f (x_v - (sc*c_v + delta*f - centre)*unit)^2.
 //   - Output state_t (int64) packs: low 32 bits = coarse state x_t, bits 32..47 = f0 | (f1<<4) | (f2<<8) | (f3<<12).
 //
 // Exactness & zero-truncation guarantees:
-//   - encode_pass (templated <IS_Q2, KSC>, ascending-M slot traversal with early-exit, 256-bin bucket-radix +
-//     warp-register sorts for both bkeys and top-K beam selection, parallel slot build, 46-bucket c0 counting sort
+//   - encode_pass (templated <QM, KSC>, ascending-M slot traversal with early-exit, 256-bin bucket-radix +
+//     warp-register sorts for both bkeys and top-K beam selection, parallel slot build, 64-bucket c0 counting sort
 //     for kS_c=8 & 4x64 warp-register sort for kS_c=6, L41 global spill + L46 shift-binned mid-pass T_work
 //     tightening, m1==m0+1 straight-line 2x-ILP fast path, packed u32 backtrack) and encode_pass_ref (unpruned
 //     brute-force reference) use identical fp32 arithmetic and produce bit-identical states on every finite input.
@@ -54,7 +57,7 @@ struct SplitArgs {
   uint32_t maskL;
   uint32_t maskG;
   uint32_t maskB;
-  int L, kS_c, LG, LB, R, f_bits, is_q2, sc, delta;
+  int L, kS_c, LG, LB, R, f_bits, sc, delta;
   float centre, unit;
   float tmul;
   unsigned long long* spill;
@@ -65,7 +68,7 @@ struct SplitArgs {
 
 // Optimal auto-selected defaults (all valid choices produce 100% bit-identical states):
 //   - tmul = 2.0f: wider initial guess eliminates under-fill re-passes while ascending-M + L46 tightens early
-//   - BUF = 2048 at K <= 512 (3 blocks/SM) and IS_Q2 K <= 1024 (3 blocks/SM); 4096 at Q3 K = 1024 (2 blocks/SM)
+//   - BUF = 2048 at K <= 512 (3 blocks/SM) and Q2 K <= 1024 (3 blocks/SM); 4096 at Q3 K = 1024 (2 blocks/SM)
 constexpr float DEFAULT_TMUL = 2.00f;
 
 // All fixed-size shared arrays packed at compile-time offset 0 of smem_raw (eliminates ~16 pointer registers!)
@@ -104,17 +107,18 @@ struct SplitLay {
   }
 };
 
-template <bool IS_Q2>
+template <int QM>
 __device__ __forceinline__ uint32_t coarse_word_t(uint32_t A, uint32_t B) {
   uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-  if constexpr (!IS_Q2) c += B & 0x0F0F0F0Fu;
+  if constexpr (QM != 2) c += B & 0x0F0F0F0Fu;
+  if constexpr (QM == 4) c += (B >> 4) & 0x0F0F0F0Fu;
   return c;
 }
 
-__device__ __forceinline__ uint32_t coarse_word(uint32_t A, uint32_t B, int is_q2) {
-  uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-  if (!is_q2) c += B & 0x0F0F0F0Fu;
-  return c;
+// Byte 0 of B's contribution to the coarse word.
+template <int QM>
+__device__ __forceinline__ uint32_t c0_second(uint32_t B) {
+  return (QM == 2) ? 0u : (QM == 3) ? (B & 0x0Fu) : ((B & 0x0Fu) + ((B >> 4) & 0x0Fu));
 }
 
 __device__ __forceinline__ float lane_err_q(float xv, int q, float centre, float unit) {
@@ -646,7 +650,7 @@ __device__ __noinline__ int resolve_spill_dev(
   return 0;
 }
 
-template <bool IS_Q2, int KSC, typename SbkT>
+template <int QM, int KSC, typename SbkT>
 __device__ __noinline__ int tie_fill_dev(
     FixedSmem* F, unsigned long long* buf,
     const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
@@ -665,8 +669,8 @@ __device__ __noinline__ int tie_fill_dev(
     float best = Tcap;
     for (int m = m0; m < m1; m++) {
       const uint32_t A = slotA[m] + sK0;
-      const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
-      const float cst = bM[mem[m]] + step_err_exact(coarse_word_t<IS_Q2>(A, B), F->tab_err);
+      const uint32_t B = (QM == 2) ? 0u : (slotB[m] + sK1);
+      const float cst = bM[mem[m]] + step_err_exact(coarse_word_t<QM>(A, B), F->tab_err);
       if (cst < best) best = cst;
     }
     return best;
@@ -690,7 +694,7 @@ __device__ __noinline__ int tie_fill_dev(
         u = (bk << KSC) | (uint32_t)sym_v;
         ok = valid_u(u);
         if (ok) {
-          cst = eval_full(m0, m1, (uint32_t)sym_v * K0p, IS_Q2 ? 0u : ((uint32_t)sym_v * K1p), T_cut);
+          cst = eval_full(m0, m1, (uint32_t)sym_v * K0p, (QM == 2) ? 0u : ((uint32_t)sym_v * K1p), T_cut);
         }
       }
       const bool hit = ok && (cst < T_cut);
@@ -721,7 +725,7 @@ __device__ __noinline__ int tie_fill_dev(
         if (sym_v < R) {
           u = (bk << KSC) | (uint32_t)sym_v;
           if (valid_u(u)) {
-            const float cst = eval_full(m0, m1, (uint32_t)sym_v * K0p, IS_Q2 ? 0u : ((uint32_t)sym_v * K1p), QINF);
+            const float cst = eval_full(m0, m1, (uint32_t)sym_v * K0p, (QM == 2) ? 0u : ((uint32_t)sym_v * K1p), QINF);
             hit = (__float_as_uint(cst) == u_lo);
           }
         }
@@ -741,7 +745,7 @@ __device__ __noinline__ int tie_fill_dev(
   return F->sci[2];
 }
 
-template <bool REF, bool IS_Q2, int KSC, typename SbkT>
+template <bool REF, int QM, int KSC, typename SbkT>
 __device__ __noinline__ void hist_fallback_dev(
     FixedSmem* F, const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
     const uint32_t* slotA, const uint32_t* slotB, const float* bM,
@@ -787,7 +791,7 @@ __device__ __noinline__ void hist_fallback_dev(
           for (int m = m0; m < m1; m++) {
             const float M = bM[mem[m]];
             if (M + lbv >= best) break;
-            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+            const uint32_t c = coarse_word_t<QM>(slotA[m] + sk.x, (QM == 2) ? 0u : (slotB[m] + sk.y));
             const float cst = M + step_err_tail3(c, e0v, F->tab_err);
             if (cst < best) best = cst;
           }
@@ -806,7 +810,7 @@ __device__ __noinline__ void hist_fallback_dev(
           const uint2 sk = F->symK[i];
           float best = T_hi_f;
           for (int m = m0; m < m1; m++) {
-            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+            const uint32_t c = coarse_word_t<QM>(slotA[m] + sk.x, (QM == 2) ? 0u : (slotB[m] + sk.y));
             const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
             if (cst < best) best = cst;
           }
@@ -835,7 +839,7 @@ __device__ __noinline__ void hist_fallback_dev(
   __syncthreads();
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <bool REF, int QM, int KSC>
 __device__ __noinline__ void finalize_and_reconstruct_dev(
     FixedSmem* F, const float* xs, const uint32_t* bG, const float* bM,
     unsigned long long* buf, const uint32_t* __restrict__ bt_tbl,
@@ -843,7 +847,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     const SplitArgs& a, int64_t* __restrict__ states_out, int* __restrict__ status_out) {
   constexpr int R = 1 << KSC;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
-  constexpr int cmax = IS_Q2 ? 30 : 45;
+  constexpr int cmax = (QM == 2) ? 30 : (QM == 3) ? 45 : 60;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const int nf = 1 << a.f_bits;
   uint32_t* const us = reinterpret_cast<uint32_t*>(buf);
@@ -856,10 +860,10 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     const uint32_t sym_fix0 = (g_end >> (2 * KSC)) & SYM_MASK;
     const uint32_t sym_fix1 = (g_end >> KSC) & SYM_MASK;
     const uint32_t sym_fix2 = g_end & SYM_MASK;
-    const uint32_t K0_0 = a.K0[(t0 + 0 + par0) & 3], K1_0 = IS_Q2 ? 0u : a.K1[(t0 + 0 + par0) & 3];
-    const uint32_t K0_1 = a.K0[(t0 + 1 + par0) & 3], K1_1 = IS_Q2 ? 0u : a.K1[(t0 + 1 + par0) & 3];
-    const uint32_t K0_2 = a.K0[(t0 + 2 + par0) & 3], K1_2 = IS_Q2 ? 0u : a.K1[(t0 + 2 + par0) & 3];
-    const uint32_t K0_3 = a.K0[(t0 + 3 + par0) & 3], K1_3 = IS_Q2 ? 0u : a.K1[(t0 + 3 + par0) & 3];
+    const uint32_t K0_0 = a.K0[(t0 + 0 + par0) & 3], K1_0 = (QM == 2) ? 0u : a.K1[(t0 + 0 + par0) & 3];
+    const uint32_t K0_1 = a.K0[(t0 + 1 + par0) & 3], K1_1 = (QM == 2) ? 0u : a.K1[(t0 + 1 + par0) & 3];
+    const uint32_t K0_2 = a.K0[(t0 + 2 + par0) & 3], K1_2 = (QM == 2) ? 0u : a.K1[(t0 + 2 + par0) & 3];
+    const uint32_t K0_3 = a.K0[(t0 + 3 + par0) & 3], K1_3 = (QM == 2) ? 0u : a.K1[(t0 + 3 + par0) & 3];
 
     // 4 x 1024 B step tables directly inside F->symK + F->e0s + F->e0lb (4096 B contiguous, dead here!)
     float* const t_err_all = reinterpret_cast<float*>(F->symK);
@@ -907,10 +911,10 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
       const uint32_t s1 = ((s0 << KSC) | sym_fix0) & a.maskL;
       const uint32_t s2 = ((s1 << KSC) | sym_fix1) & a.maskL;
       const uint32_t s3 = ((s2 << KSC) | sym_fix2) & a.maskL;
-      float tot = mj + step_err_exact(coarse_word_t<IS_Q2>(s0 * K0_0, IS_Q2 ? 0u : (s0 * K1_0)), t_err_all);
-      tot += step_err_exact(coarse_word_t<IS_Q2>(s1 * K0_1, IS_Q2 ? 0u : (s1 * K1_1)), t_err_all + 256);
-      tot += step_err_exact(coarse_word_t<IS_Q2>(s2 * K0_2, IS_Q2 ? 0u : (s2 * K1_2)), t_err_all + 512);
-      tot += step_err_exact(coarse_word_t<IS_Q2>(s3 * K0_3, IS_Q2 ? 0u : (s3 * K1_3)), t_err_all + 768);
+      float tot = mj + step_err_exact(coarse_word_t<QM>(s0 * K0_0, (QM == 2) ? 0u : (s0 * K1_0)), t_err_all);
+      tot += step_err_exact(coarse_word_t<QM>(s1 * K0_1, (QM == 2) ? 0u : (s1 * K1_1)), t_err_all + 256);
+      tot += step_err_exact(coarse_word_t<QM>(s2 * K0_2, (QM == 2) ? 0u : (s2 * K1_2)), t_err_all + 512);
+      tot += step_err_exact(coarse_word_t<QM>(s3 * K0_3, (QM == 2) ? 0u : (s3 * K1_3)), t_err_all + 768);
       const uint32_t pair = ((uint32_t)j << 8) | sym_v;
       if (tot < best_cost || (tot == best_cost && pair < best_pair)) {
         best_cost = tot;
@@ -987,8 +991,8 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     const uint32_t x_t = ((prev_g << KSC) | (us[t] & SYM_MASK)) & a.maskL;
     const int ph = (t + par0) & 3;
     const uint32_t A = x_t * a.K0[ph];
-    const uint32_t B = IS_Q2 ? 0u : (x_t * a.K1[ph]);
-    const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+    const uint32_t B = (QM == 2) ? 0u : (x_t * a.K1[ph]);
+    const uint32_t c = coarse_word_t<QM>(A, B);
     uint32_t f_pack = 0u;
     for (int v = 0; v < 4; v++) {
       const int cv = (int)((c >> (8 * v)) & 0xFFu);
@@ -1010,7 +1014,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
   }
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <bool REF, int QM, int KSC>
 __device__ __forceinline__ void pmsplit_fwd_impl(
     const float* __restrict__ X,
     const int* __restrict__ cstart,
@@ -1023,12 +1027,12 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     int* __restrict__ status_out) {
   constexpr int R = 1 << KSC;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
-  constexpr int cmax = IS_Q2 ? 30 : 45;
+  constexpr int cmax = (QM == 2) ? 30 : (QM == 3) ? 45 : 60;
   using SbkT = typename std::conditional<KSC == 8, uint16_t, uint32_t>::type;
   const int b = blockIdx.x;
   if (b >= B) return;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  const SplitLay L(K, n, buf_in_smem ? BUF : 0, IS_Q2 ? 1 : 0, KSC);
+  const SplitLay L(K, n, buf_in_smem ? BUF : 0, (QM == 2) ? 1 : 0, KSC);
   extern __shared__ __align__(16) unsigned char smem_raw[];
 
   FixedSmem* const F = reinterpret_cast<FixedSmem*>(smem_raw);
@@ -1040,7 +1044,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   uint16_t* const mem = reinterpret_cast<uint16_t*>(smem_raw + L.mem);
   int16_t* const j_slot = reinterpret_cast<int16_t*>(smem_raw + L.j_slot);
   uint32_t* const slotA = reinterpret_cast<uint32_t*>(smem_raw + L.slotA);
-  uint32_t* const slotB = IS_Q2 ? nullptr : reinterpret_cast<uint32_t*>(smem_raw + L.slotB);
+  uint32_t* const slotB = (QM == 2) ? nullptr : reinterpret_cast<uint32_t*>(smem_raw + L.slotB);
   unsigned long long* const buf = buf_in_smem
       ? reinterpret_cast<unsigned long long*>(smem_raw + L.buf)
       : (gbuf_all + (size_t)b * (size_t)BUF);
@@ -1095,7 +1099,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
 
   for (int t = 0; t < n_loop; t++) {
     const int ph = (t + par0) & 3;
-    const uint32_t K0p = a.K0[ph], K1p = IS_Q2 ? 0u : a.K1[ph];
+    const uint32_t K0p = a.K0[ph], K1p = (QM == 2) ? 0u : a.K1[ph];
     const int Kcur = F->sci[0];
 
     // 1. Precompute 4 x (cmax+1) optimal fine-bit error table + warp-parallel emin[0..3]
@@ -1133,7 +1137,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         j_slot[0] = 0;
         const uint32_t hi = (g0_cur << KSC) & a.maskL;
         slotA[0] = hi * K0p;
-        if constexpr (!IS_Q2) slotB[0] = hi * K1p;
+        if constexpr (QM != 2) slotB[0] = hi * K1p;
         F->sci[1] = 1;
         const float em0 = fminf(F->scf[8], F->scf[9]);
         const float em1 = fminf(F->scf[10], F->scf[11]);
@@ -1179,7 +1183,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
           mem[i] = j_val;
           const uint32_t hi = (bG[j_val] << KSC) & a.maskL;
           slotA[i] = hi * K0p;
-          if constexpr (!IS_Q2) slotB[i] = hi * K1p;
+          if constexpr (QM != 2) slotB[i] = hi * K1p;
           is_new = (i == 0) || (bk != (bkeys32[i - 1] >> 12));
         }
         const unsigned m = __ballot_sync(0xFFFFFFFFu, is_new);
@@ -1216,8 +1220,8 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       uint8_t* sym_c0_tmp = reinterpret_cast<uint8_t*>(F->hist + 128);
       if (tid < 256) {
         const uint32_t A0 = (uint32_t)tid * K0p;
-        const uint32_t B0 = IS_Q2 ? 0u : ((uint32_t)tid * K1p);
-        const uint32_t c0 = (A0 & 0x0Fu) + ((A0 >> 4) & 0x0Fu) + (IS_Q2 ? 0u : (B0 & 0x0Fu));
+        const uint32_t B0 = (QM == 2) ? 0u : ((uint32_t)tid * K1p);
+        const uint32_t c0 = (A0 & 0x0Fu) + ((A0 >> 4) & 0x0Fu) + c0_second<QM>(B0);
         sym_c0_tmp[tid] = (uint8_t)c0;
         atomicAdd(&F->hist[c0], 1);
       }
@@ -1257,7 +1261,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         const float e0v = F->tab_err[c0];
         float lb = e0v + F->scf[1]; lb += F->scf[2]; lb += F->scf[3];
         F->ro[pos] = (uint16_t)tid;
-        F->symK[pos] = make_uint2((uint32_t)tid * K0p, IS_Q2 ? 0u : ((uint32_t)tid * K1p));
+        F->symK[pos] = make_uint2((uint32_t)tid * K0p, (QM == 2) ? 0u : ((uint32_t)tid * K1p));
         F->e0s[pos] = e0v;
         F->e0lb[pos] = lb;
       }
@@ -1268,10 +1272,10 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         const uint32_t sym_b = (uint32_t)(lane + 32);
         const uint32_t x_a = (q << 6) | sym_a;
         const uint32_t x_b = (q << 6) | sym_b;
-        const uint32_t Aa = x_a * K0p, Ba = IS_Q2 ? 0u : (x_a * K1p);
-        const uint32_t Ab = x_b * K0p, Bb = IS_Q2 ? 0u : (x_b * K1p);
-        const uint32_t c0_a = (Aa & 0x0Fu) + ((Aa >> 4) & 0x0Fu) + (IS_Q2 ? 0u : (Ba & 0x0Fu));
-        const uint32_t c0_b = (Ab & 0x0Fu) + ((Ab >> 4) & 0x0Fu) + (IS_Q2 ? 0u : (Bb & 0x0Fu));
+        const uint32_t Aa = x_a * K0p, Ba = (QM == 2) ? 0u : (x_a * K1p);
+        const uint32_t Ab = x_b * K0p, Bb = (QM == 2) ? 0u : (x_b * K1p);
+        const uint32_t c0_a = (Aa & 0x0Fu) + ((Aa >> 4) & 0x0Fu) + c0_second<QM>(Ba);
+        const uint32_t c0_b = (Ab & 0x0Fu) + ((Ab >> 4) & 0x0Fu) + c0_second<QM>(Bb);
         unsigned long long ka = ((unsigned long long)__float_as_uint(F->tab_err[c0_a]) << 8) | (unsigned long long)sym_a;
         unsigned long long kb = ((unsigned long long)__float_as_uint(F->tab_err[c0_b]) << 8) | (unsigned long long)sym_b;
         warp_bitonic_sort64<unsigned long long>(ka, kb, lane);
@@ -1285,8 +1289,8 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         float lbb = e0b + em1; lbb += em2; lbb += em3;
         F->ro[base_q + lane] = (uint16_t)sa;
         F->ro[base_q + lane + 32] = (uint16_t)sb;
-        F->symK[base_q + lane] = make_uint2(sa * K0p, IS_Q2 ? 0u : (sa * K1p));
-        F->symK[base_q + lane + 32] = make_uint2(sb * K0p, IS_Q2 ? 0u : (sb * K1p));
+        F->symK[base_q + lane] = make_uint2(sa * K0p, (QM == 2) ? 0u : (sa * K1p));
+        F->symK[base_q + lane + 32] = make_uint2(sb * K0p, (QM == 2) ? 0u : (sb * K1p));
         F->e0s[base_q + lane] = e0a;
         F->e0s[base_q + lane + 32] = e0b;
         F->e0lb[base_q + lane] = lba;
@@ -1295,7 +1299,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     } else {
       if (tid < R) {
         F->ro[tid] = (uint16_t)tid;
-        F->symK[tid] = make_uint2((uint32_t)tid * K0p, IS_Q2 ? 0u : ((uint32_t)tid * K1p));
+        F->symK[tid] = make_uint2((uint32_t)tid * K0p, (QM == 2) ? 0u : ((uint32_t)tid * K1p));
         F->e0s[tid] = 0.0f;
         F->e0lb[tid] = 0.0f;
       }
@@ -1455,7 +1459,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
           if constexpr (!REF && KSC == 8) {
             if (m1 == m0 + 1 && no_end_filter) {
               const uint32_t sA = slotA[m0];
-              const uint32_t sB = IS_Q2 ? 0u : slotB[m0];
+              const uint32_t sB = (QM == 2) ? 0u : slotB[m0];
               for (int i0 = 0; i0 < 256; i0 += 64) {
                 if (m_min + F->e0lb[i0] >= T_work) break;
                 const bool do_b = (m_min + F->e0lb[i0 + 32] < T_work);
@@ -1463,14 +1467,14 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   const int ia = i0 + lane;
                   const int ib = i0 + 32 + lane;
                   uint32_t ca, cb;
-                  if constexpr (IS_Q2) {
-                    ca = coarse_word_t<true>(sA + F->symK[ia].x, 0u);
-                    cb = coarse_word_t<true>(sA + F->symK[ib].x, 0u);
+                  if constexpr (QM == 2) {
+                    ca = coarse_word_t<2>(sA + F->symK[ia].x, 0u);
+                    cb = coarse_word_t<2>(sA + F->symK[ib].x, 0u);
                   } else {
                     const uint2 ka = F->symK[ia];
                     const uint2 kb = F->symK[ib];
-                    ca = coarse_word_t<false>(sA + ka.x, sB + ka.y);
-                    cb = coarse_word_t<false>(sA + kb.x, sB + kb.y);
+                    ca = coarse_word_t<QM>(sA + ka.x, sB + ka.y);
+                    cb = coarse_word_t<QM>(sA + kb.x, sB + kb.y);
                   }
                   const float e0a = F->e0s[ia], e0b = F->e0s[ib];
                   const float e1a = F->tab_err[64u + ((ca >> 8) & 0xFFu)];
@@ -1492,14 +1496,14 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   const int ia = i0 + lane;
                   const int ib = i0 + 32 + lane;
                   const uint2 ka = F->symK[ia];
-                  const uint32_t ca = coarse_word_t<IS_Q2>(sA + ka.x, IS_Q2 ? 0u : (sB + ka.y));
+                  const uint32_t ca = coarse_word_t<QM>(sA + ka.x, (QM == 2) ? 0u : (sB + ka.y));
                   const float csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                   const bool ha = (csta < T_work);
                   float cstb = QINF;
                   bool hb = false;
                   if (m_min + F->e0lb[ib] < T_work) {
                     const uint2 kb = F->symK[ib];
-                    const uint32_t cb = coarse_word_t<IS_Q2>(sA + kb.x, IS_Q2 ? 0u : (sB + kb.y));
+                    const uint32_t cb = coarse_word_t<QM>(sA + kb.x, (QM == 2) ? 0u : (sB + kb.y));
                     cstb = m_min + step_err_tail3(cb, F->e0s[ib], F->tab_err);
                     hb = (cstb < T_work);
                   }
@@ -1515,7 +1519,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   bool ha = false;
                   if (m_min + F->e0lb[ia] < T_work) {
                     const uint2 ka = F->symK[ia];
-                    const uint32_t ca = coarse_word_t<IS_Q2>(sA + ka.x, IS_Q2 ? 0u : (sB + ka.y));
+                    const uint32_t ca = coarse_word_t<QM>(sA + ka.x, (QM == 2) ? 0u : (sB + ka.y));
                     csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                     ha = (csta < T_work);
                   }
@@ -1541,7 +1545,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                     for (int m = m0; m < m1; m++) {
                       const float M = bM[mem[m]];
                       if (M + lbv >= best) break;
-                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                      const uint32_t c = coarse_word_t<QM>(slotA[m] + sk.x, (QM == 2) ? 0u : (slotB[m] + sk.y));
                       const float cst = M + step_err_tail3(c, e0v, F->tab_err);
                       if (cst < best) best = cst;
                     }
@@ -1558,20 +1562,20 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
             if (m_min + F->e0lb[qoff] >= T_work) continue;
             if (m1 == m0 + 1 && no_end_filter) {
               const uint32_t sA = slotA[m0];
-              const uint32_t sB = IS_Q2 ? 0u : slotB[m0];
+              const uint32_t sB = (QM == 2) ? 0u : slotB[m0];
               const int ia = qoff + lane;
               const int ib = qoff + 32 + lane;
               const bool do_b = (m_min + F->e0lb[qoff + 32] < T_work);
               if (do_b && (m_min + F->e0lb[qoff + 63] < T_work)) {
                 uint32_t ca, cb;
-                if constexpr (IS_Q2) {
-                  ca = coarse_word_t<true>(sA + F->symK[ia].x, 0u);
-                  cb = coarse_word_t<true>(sA + F->symK[ib].x, 0u);
+                if constexpr (QM == 2) {
+                  ca = coarse_word_t<2>(sA + F->symK[ia].x, 0u);
+                  cb = coarse_word_t<2>(sA + F->symK[ib].x, 0u);
                 } else {
                   const uint2 ka = F->symK[ia];
                   const uint2 kb = F->symK[ib];
-                  ca = coarse_word_t<false>(sA + ka.x, sB + ka.y);
-                  cb = coarse_word_t<false>(sA + kb.x, sB + kb.y);
+                  ca = coarse_word_t<QM>(sA + ka.x, sB + ka.y);
+                  cb = coarse_word_t<QM>(sA + kb.x, sB + kb.y);
                 }
                 const float e0a = F->e0s[ia], e0b = F->e0s[ib];
                 const float e1a = F->tab_err[64u + ((ca >> 8) & 0xFFu)];
@@ -1590,13 +1594,13 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   commit_hits(ha, csta, ua, hb, cstb, ub, T_work);
                 }
               } else if (do_b) {
-                const uint32_t ca = coarse_word_t<IS_Q2>(sA + F->symK[ia].x, IS_Q2 ? 0u : (sB + F->symK[ia].y));
+                const uint32_t ca = coarse_word_t<QM>(sA + F->symK[ia].x, (QM == 2) ? 0u : (sB + F->symK[ia].y));
                 const float csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                 const bool ha = (csta < T_work);
                 float cstb = QINF;
                 bool hb = false;
                 if (m_min + F->e0lb[ib] < T_work) {
-                  const uint32_t cb = coarse_word_t<IS_Q2>(sA + F->symK[ib].x, IS_Q2 ? 0u : (sB + F->symK[ib].y));
+                  const uint32_t cb = coarse_word_t<QM>(sA + F->symK[ib].x, (QM == 2) ? 0u : (sB + F->symK[ib].y));
                   cstb = m_min + step_err_tail3(cb, F->e0s[ib], F->tab_err);
                   hb = (cstb < T_work);
                 }
@@ -1609,7 +1613,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 float csta = QINF;
                 bool ha = false;
                 if (m_min + F->e0lb[ia] < T_work) {
-                  const uint32_t ca = coarse_word_t<IS_Q2>(sA + F->symK[ia].x, IS_Q2 ? 0u : (sB + F->symK[ia].y));
+                  const uint32_t ca = coarse_word_t<QM>(sA + F->symK[ia].x, (QM == 2) ? 0u : (sB + F->symK[ia].y));
                   csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                   ha = (csta < T_work);
                 }
@@ -1633,7 +1637,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                     for (int m = m0; m < m1; m++) {
                       const float M = bM[mem[m]];
                       if (M + lbv >= best) break;
-                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                      const uint32_t c = coarse_word_t<QM>(slotA[m] + sk.x, (QM == 2) ? 0u : (slotB[m] + sk.y));
                       const float cst = M + step_err_tail3(c, e0v, F->tab_err);
                       if (cst < best) best = cst;
                     }
@@ -1657,7 +1661,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 if (ok) {
                   const uint2 sk = F->symK[i];
                   for (int m = m0; m < m1; m++) {
-                    const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                    const uint32_t c = coarse_word_t<QM>(slotA[m] + sk.x, (QM == 2) ? 0u : (slotB[m] + sk.y));
                     const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
                     if (cst < best) best = cst;
                   }
@@ -1726,7 +1730,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       const uint32_t u_hi = (uint32_t)F->sci[6];
 
       if (u_lo + 1u >= u_hi) {
-        const int got = tie_fill_dev<IS_Q2, KSC, SbkT>(F, buf, sbk, sst, mem, slotA, slotB, bM,
+        const int got = tie_fill_dev<QM, KSC, SbkT>(F, buf, sbk, sst, mem, slotA, slotB, bM,
                                                        nslots, K, BUF, K0p, K1p, u_lo,
                                                        end_exact, end_u, cbits, cmask, cval);
         if (got < 0) {
@@ -1739,7 +1743,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         break;
       }
 
-      hist_fallback_dev<REF, IS_Q2, KSC, SbkT>(F, sbk, sst, mem, slotA, slotB, bM,
+      hist_fallback_dev<REF, QM, KSC, SbkT>(F, sbk, sst, mem, slotA, slotB, bM,
                                                nslots, K, emin0123, u_lo, u_hi, no_end_filter,
                                                end_exact, end_u, cbits, cmask, cval);
     }
@@ -1777,13 +1781,13 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         best_j = (int)mem[m0];
       } else {
         const uint32_t sK0 = sym_v * K0p;
-        const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
+        const uint32_t sK1 = (QM == 2) ? 0u : (sym_v * K1p);
         float mn = QINF;
         best_j = 0;
         for (int m = m0; m < m1; m++) {
           const uint32_t A = slotA[m] + sK0;
-          const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
-          const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+          const uint32_t B = (QM == 2) ? 0u : (slotB[m] + sK1);
+          const uint32_t c = coarse_word_t<QM>(A, B);
           const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
           if (cst < mn) {
             mn = cst;
@@ -1811,56 +1815,31 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   }
 
   // 6 & 7. Finalize closure, backtrack, and reconstruct states + fine nibbles
-  finalize_and_reconstruct_dev<REF, IS_Q2, KSC>(F, xs, bG, bM, buf, bt_tbl,
+  finalize_and_reconstruct_dev<REF, QM, KSC>(F, xs, bG, bM, buf, bt_tbl,
                                                 b, n, K, par0, st, en, fused_close,
                                                 a, states_out, status_out);
   RELEASE_SPILL;
 #undef RELEASE_SPILL
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <bool REF, int QM, int KSC>
 __global__ void __launch_bounds__(NT, 2) pmsplit_fwd(
     const float* __restrict__ X, const int* __restrict__ cstart, const int* __restrict__ cend,
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<REF, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+  pmsplit_fwd_impl<REF, QM, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
                                     bt_tbl, gbuf_all, states_out, status_out);
 }
 
-template <bool IS_Q2, int KSC>
+template <int QM, int KSC>
 __global__ void __launch_bounds__(NT, 3) pmsplit_fwd_3b(
     const float* __restrict__ X, const int* __restrict__ cstart, const int* __restrict__ cend,
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<false, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+  pmsplit_fwd_impl<false, QM, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
                                       bt_tbl, gbuf_all, states_out, status_out);
-}
-
-__global__ void pmsplit_decode_kern(
-    const int64_t* __restrict__ st,
-    int64_t N_total, int n_steps, int par0,
-    int is_q2, uint32_t sc, uint32_t delta,
-    uint32_t K0_0, uint32_t K0_1, uint32_t K0_2, uint32_t K0_3,
-    uint32_t K1_0, uint32_t K1_1, uint32_t K1_2, uint32_t K1_3,
-    uint8_t* __restrict__ out) {
-  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= N_total) return;
-  const int t = (int)(idx % n_steps);
-  const int ph = (t + par0) & 3;
-  const uint32_t K0 = (ph == 0) ? K0_0 : (ph == 1) ? K0_1 : (ph == 2) ? K0_2 : K0_3;
-  const uint32_t K1 = (ph == 0) ? K1_0 : (ph == 1) ? K1_1 : (ph == 2) ? K1_2 : K1_3;
-  const uint64_t sv = (uint64_t)st[idx];
-  const uint32_t x = (uint32_t)(sv & 0xFFFFFFFFull);
-  const uint32_t fp = (uint32_t)((sv >> 32) & 0xFFFFull);
-  const uint32_t c = coarse_word(x * K0, is_q2 ? 0u : (x * K1), is_q2);
-  const uint32_t f = (fp & 0xFu) | ((fp & 0xF0u) << 4) | ((fp & 0xF00u) << 8) | ((fp & 0xF000u) << 12);
-  const uint32_t r = sc * c + delta * f;
-  out[4 * idx + 0] = (uint8_t)(r & 0xFFu);
-  out[4 * idx + 1] = (uint8_t)((r >> 8) & 0xFFu);
-  out[4 * idx + 2] = (uint8_t)((r >> 16) & 0xFFu);
-  out[4 * idx + 3] = (uint8_t)((r >> 24) & 0xFFu);
 }
 
 struct DevInfo {
@@ -1952,7 +1931,7 @@ static void clear_workspace_impl() {
   g_spill_pools.clear();
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <bool REF, int QM, int KSC>
 static void launch_spec(
     int dev, cudaStream_t stream, bool use_3b,
     const float* Xp, const int* csp, const int* cep,
@@ -1961,14 +1940,14 @@ static void launch_spec(
     int64_t* states_p, int* status_p) {
   if constexpr (!REF) {
     if (use_3b) {
-      auto kern = pmsplit_fwd_3b<IS_Q2, KSC>;
+      auto kern = pmsplit_fwd_3b<QM, KSC>;
       configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
       kern<<<B, NT, smem_bytes, stream>>>(
           Xp, csp, cep, B, n, K, BUF, buf_in_smem ? 1 : 0, par0, use_l46_cfg, a, bt_p, gbuf_p, states_p, status_p);
       return;
     }
   }
-  auto kern = pmsplit_fwd<REF, IS_Q2, KSC>;
+  auto kern = pmsplit_fwd<REF, QM, KSC>;
   configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
   kern<<<B, NT, smem_bytes, stream>>>(
       Xp, csp, cep, B, n, K, BUF, buf_in_smem ? 1 : 0, par0, use_l46_cfg, a, bt_p, gbuf_p, states_p, status_p);
@@ -1977,7 +1956,7 @@ static void launch_spec(
 template <bool REF>
 static std::vector<torch::Tensor> run_encode(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
-    int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
+    int64_t L, int64_t kS_c, int64_t f_bits, int64_t qmode, int64_t sc, int64_t delta,
     int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4,
               "pmsplit: X must be CUDA float32 [B, n, 4]");
@@ -1991,7 +1970,9 @@ static std::vector<torch::Tensor> run_encode(
   TORCH_CHECK(L == 24 || L == 32, "pmsplit: L must be 24 or 32");
   TORCH_CHECK(kS_c == 6 || kS_c == 8, "pmsplit: kS_c must be 6 or 8");
   TORCH_CHECK(f_bits >= 2 && f_bits <= 4, "pmsplit: f_bits must be 2, 3 or 4");
+  TORCH_CHECK(qmode >= 2 && qmode <= 4 && (qmode != 4 || kS_c == 8), "pmsplit: qmode must be 2, 3 or 4 (4: kS_c 8)");
   TORCH_CHECK(K >= 1 && K <= 4096, "pmsplit: K must be in 1..4096");
+  const bool is_q2 = (qmode == 2);
   TORCH_CHECK(fv.numel() == 8, "pmsplit: fv must hold 8 uint32 constants (K0[0..3], K1[0..3])");
 
   torch::Tensor fv_cpu = (fv.is_cpu() && fv.dtype() == torch::kInt64 && fv.is_contiguous())
@@ -2013,7 +1994,6 @@ static std::vector<torch::Tensor> run_encode(
   a.maskG = (1u << a.LG) - 1u;
   a.maskB = (1u << a.LB) - 1u;
   a.f_bits = (int)f_bits;
-  a.is_q2 = (int)is_q2;
   a.sc = (int)sc;
   a.delta = (int)delta;
   a.centre = (float)centre;
@@ -2100,18 +2080,21 @@ static std::vector<torch::Tensor> run_encode(
 
   if (is_q2) {
     if (kS_c == 6) {
-      launch_spec<REF, true, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, 2, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     } else {
-      launch_spec<REF, true, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, 2, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     }
+  } else if (qmode == 4) {
+    launch_spec<REF, 4, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+                           (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
   } else {
     if (kS_c == 8) {
-      launch_spec<REF, false, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, 3, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     } else {
-      launch_spec<REF, false, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, 3, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     }
   }
@@ -2123,7 +2106,7 @@ static std::vector<torch::Tensor> run_encode(
 
 std::vector<torch::Tensor> fitq_pmsplit_encode_pass(
     torch::Tensor X, torch::Tensor cstart, torch::Tensor cend,
-    int64_t L, int64_t kS_c, int64_t f_bits, int64_t is_q2, int64_t sc, int64_t delta,
+    int64_t L, int64_t kS_c, int64_t f_bits, int64_t qmode, int64_t sc, int64_t delta,
     int64_t K, int64_t par0, torch::Tensor fv, double centre, double unit, bool reference) {
   // Every device operand is checked here, before any launch: the kernels index cstart / cend by sequence and
   // read X as [B, n, 4] on X's device.
@@ -2139,8 +2122,8 @@ std::vector<torch::Tensor> fitq_pmsplit_encode_pass(
               "fitq_encode_pass: fv must hold 8 int64 constants (K0[0..3], K1[0..3])");
   const at::cuda::OptionalCUDAGuard device_guard(X.device());
   if (reference)
-    return run_encode<true>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
-  return run_encode<false>(X, cstart, cend, L, kS_c, f_bits, is_q2, sc, delta, K, par0, fv, centre, unit);
+    return run_encode<true>(X, cstart, cend, L, kS_c, f_bits, qmode, sc, delta, K, par0, fv, centre, unit);
+  return run_encode<false>(X, cstart, cend, L, kS_c, f_bits, qmode, sc, delta, K, par0, fv, centre, unit);
 }
 
 void fitq_pmsplit_clear_workspace() { clear_workspace_impl(); }

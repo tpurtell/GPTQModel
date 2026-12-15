@@ -250,3 +250,122 @@ def test_reference_beam_matches_golden_and_packs(keep):
     levels = (c[..., None] + 4 * torch.arange(16) - 120).float() * CODE.unit
     best = (X[..., None] - levels).square().amin(-1)
     assert torch.allclose((X - F.qbytes_to_values(q, CODE)).square(), best, rtol=0, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------------------------- CUDA encoders
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _torch_reference(X, keep):
+    """The torch reference beam on X's device (`encode_tiles` runs the kernels on CUDA tensors)."""
+    out = []
+    for x in X.split(max(1, (1 << 16) // keep)):
+        zero = torch.zeros(len(x), dtype=torch.int64, device=x.device)
+        first = F._beam_pass_torch(torch.roll(x, 32, dims=1).contiguous(), zero, None, CODE, keep, True)
+        overlap = ((first[:, 32] & M32) >> 8) & 0xFFFFFF
+        out.append(F._beam_pass_torch(x.contiguous(), overlap, overlap, CODE, keep, True))
+    return torch.cat(out)
+
+
+def _stress_targets():
+    """Ties (constant tiles, exact levels, level midpoints and their neighbours, repeated rows), both ends of the range and
+    far beyond, tiny and huge magnitudes, one large value among small ones."""
+    g = torch.Generator().manual_seed(20261216)
+    q = torch.randint(0, 241, (64, 4), generator=g).double()
+    levels = ((q - 120) * CODE.unit).float()
+    mid = ((q.clamp_max(239) + 0.5 - 120) * CODE.unit).float()
+    up, down = torch.full((64, 4), 9.0), torch.full((64, 4), -9.0)
+    top = torch.full((64, 4), 120 * CODE.unit)
+    alternating = torch.where(torch.arange(64)[:, None] % 2 == 0, 4.3, -4.3).expand(64, 4)
+    spike = torch.randn(64, 4, generator=g) * 1e-3
+    spike[17, 2] = 1e6
+    tiles = [torch.zeros(64, 4), torch.full((64, 4), -0.0), torch.full((64, 4), 0.5), up, down, top, -top, alternating, levels,
+             torch.nextafter(levels, up), torch.nextafter(levels, down), mid, torch.nextafter(mid, up),
+             torch.nextafter(mid, down), torch.randn(1, 4, generator=g).expand(64, 4), spike,
+             torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25, torch.full((64, 4), 1e-42)]
+    tiles += [torch.randn(64, 4, generator=g) * 10.0 ** e for e in (-6, 0, 1, 2, 3, 4, 8, 14)]
+    return torch.stack([t.contiguous() for t in tiles])
+
+
+@cuda
+@pytest.mark.parametrize("keep", [1, 3, 33, 64, 512, 1024, 1025, 2048])
+def test_cuda_encoders_equal_the_torch_reference(keep):
+    g = torch.Generator().manual_seed(20261217 + keep)
+    X = torch.cat([_stress_targets(), torch.randn(24, 64, 4, generator=g)]).cuda()
+    want = _torch_reference(X, keep)
+    assert torch.equal(F.encode_tiles(X, CODE, keep), want)                                # the fused kernel
+    assert torch.equal(F._encode_two_pass(X, CODE, keep, False, True), want)               # its retry kernel
+    if keep in (64, 1024):
+        assert torch.equal(F.encode_tiles(X, CODE, keep, reference=True), want)            # the unpruned kernel
+        assert torch.equal(F.encode_tiles(_arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda(), CODE, keep).cpu(),
+                           _arr(GOLD["encode"][f"keep{keep}"], np.int64, (-1, 64)))
+    assert F.check_tailbiting(want)
+
+
+@cuda
+def test_cuda_q4k6_is_not_t6_on_the_same_kernel():
+    X = torch.randn(4, 64, 4, generator=torch.Generator().manual_seed(1)).cuda()
+    assert not torch.equal(F.encode_tiles(X, CODE, 64), F.encode_tiles(X, F.T6, 64))
+
+
+@cuda
+@pytest.mark.parametrize("keep", [1024, 2048])
+def test_cuda_persistent_batch_equals_the_torch_reference(keep):
+    """More tiles than resident blocks, so that every block encodes several tiles with stale shared memory."""
+    B = 2 * torch.cuda.get_device_properties(0).multi_processor_count + 136
+    X = torch.randn(B, 64, 4, generator=torch.Generator().manual_seed(20261218)).cuda()
+    X[::9] = _stress_targets().cuda().repeat(B // 100 + 1, 1, 1)[:len(X[::9])]
+    states = F.encode_tiles_batch(X, CODE, keep, segments=[100, B - 100])
+    pick = torch.cat([torch.arange(0, B, 9), torch.arange(1, B, 9)]).cuda()
+    assert torch.equal(states[pick], _torch_reference(X[pick], keep))
+    assert torch.equal(states, torch.cat([F._encode_two_pass(x, CODE, keep, False, True) for x in X.split(128)]))
+
+
+@cuda
+@pytest.mark.parametrize("keep", [512, 2048])
+def test_cuda_retry_and_non_finite_targets(keep):
+    X = torch.randn(8, 64, 4, generator=torch.Generator().manual_seed(20261219)).cuda()
+    X[5, 11, 2] = 2e15                                    # beyond the fused kernel's range, squares still finite
+    states, retry = F._ext().fitq_encode_tiles(X, CODE.qmode, CODE.f_bits, CODE.sc, CODE.delta, keep, F._FV_CPU, CODE.centre,
+                                               CODE.unit)
+    assert retry.tolist() == [5]
+    assert torch.equal(F.encode_tiles(X, CODE, keep), _torch_reference(X, keep))
+    X[5, 11, 2] = 1e20                                    # its square overflows
+    with pytest.raises(RuntimeError, match=r"sequence 5\b"):
+        F.encode_tiles(X, CODE, keep)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        X[5, 11, 2] = bad
+        with pytest.raises(RuntimeError, match="non-finite"):
+            F.encode_tiles(X, CODE, keep)
+
+
+@cuda
+@pytest.mark.parametrize("keep", [1024, 2048])
+def test_cuda_fused_ldlq_equals_the_tile_encoder(keep):
+    """One launch per 16-row block (load, encode, decode, pack) against the encoder, the torch decoder and packer."""
+    g = torch.Generator().manual_seed(20261220)
+    n = 256 if keep == 2048 else 16 * (2 * torch.cuda.get_device_properties(0).multi_processor_count + 64)
+    W = (torch.randn(128, n, generator=g) * 0.05).cuda()
+    L = torch.tril(torch.randn(128, 128, generator=g) * 0.01, diagonal=-1).cuda()
+    want = F._ldlq_split_impl(W, L, CODE, keep, direct_trellis=True, use_beam=False)
+    for direct in (True, False):
+        q, packed, srow = F._ldlq_split_impl(W, L, CODE, keep, direct_trellis=direct, use_beam=True)
+        trellis = packed if direct else F._words_to_trellis(packed)
+        assert torch.equal(trellis, want[1]) and torch.equal(q.view(torch.int32), want[0].view(torch.int32))
+        assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), CODE).view(torch.int32), q.view(torch.int32))
+    pair = F._ldlq_split_batch([W, W * 2], [L, L], CODE, keep)
+    assert all(torch.equal(a, b) for a, b in zip(pair[0], want))
+
+
+@cuda
+def test_cuda_quantize_stores_and_decodes():
+    g = torch.Generator().manual_seed(20261221)
+    W = torch.randn(192, 256, generator=g) * 0.05
+    x = torch.randn(1024, 256, generator=g)
+    raw = {"H": x.T @ x, "count": 1024}
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 6, device="cuda:0", codes=F.Q4_CODES)
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    assert F.validate_fitq_tensors(tensors) is CODE and int(tensors["fitq"]) == 1046
+    assert metrics["p"]["codebook"] == "fitq_q4k6" and metrics["p"]["hessian_metric_status"] == "ok"
+    out = F.reconstruct_fitq_tensors(tensors)[:, :192].T
+    assert float((out - W).square().sum() / W.square().sum()) < 6e-4

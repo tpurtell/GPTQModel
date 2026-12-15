@@ -565,7 +565,7 @@ def test_cuda_operands_are_checked_before_launch():
     e = torch.empty(0, dtype=torch.int32, device="cuda")
     fv = torch.tensor(F.FITQ_K0 + F.FITQ_K1, dtype=torch.int64)
     def run(X=X, cstart=z, cend=e, fv=fv):
-        return ext.fitq_encode_pass(X, cstart, cend, 32, 8, code.f_bits, 0, code.sc, code.delta, 64, 0, fv,
+        return ext.fitq_encode_pass(X, cstart, cend, 32, 8, code.f_bits, code.qmode, code.sc, code.delta, 64, 0, fv,
                                     code.centre, code.unit, False)
     states, status = run()
     assert states.shape == (4, 64) and int(status.abs().sum()) == 0
@@ -691,7 +691,7 @@ def test_cuda_large_magnitude_retry_path():
     # Recoverable >1e15 target: triggers fitq_beam.cu X_LIMIT retry while squared error (~4e30) stays finite in fp32.
     X[5, 11, 2] = 2e15
     _, retry_idx = ext.fitq_encode_tiles(
-        X, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+        X, code.qmode, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
     )
     assert retry_idx.tolist() == [5]
     ref = F.encode_tiles(X, code, 512, reference=True)
@@ -702,7 +702,7 @@ def test_cuda_large_magnitude_retry_path():
     X_unrec = X.clone()
     X_unrec[5, 11, 2] = 1e20
     _, retry_idx_unrec = ext.fitq_encode_tiles(
-        X_unrec, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+        X_unrec, code.qmode, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
     )
     assert retry_idx_unrec.tolist() == [5]
     with pytest.raises(RuntimeError, match=r"sequence 5\b"):
@@ -724,7 +724,7 @@ def test_cuda_large_magnitude_retry_path():
     empty_i64 = F._empty_cached(Wd.device, torch.int64)
     ext.fitq_encode_ldlq_block(
         Wd[:16], comp_big, srow_16, bq_tmp, empty_f32, empty_i64, tr_tmp, status_acc,
-        code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+        code.qmode, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
     )
     assert int(status_acc.item()) == 2
 
@@ -754,7 +754,7 @@ def test_cuda_noncontiguous_inputs_exact():
         assert torch.equal(F.encode_tiles(X_nc, code, 512), ref)
         assert torch.equal(F.encode_tiles_batch(X_nc, code, 512, segments=[3, 5]), ref)
         st_nc, retry_nc = ext.fitq_encode_tiles(
-            X_nc, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
+            X_nc, code.qmode, code.f_bits, code.sc, code.delta, 512, F._FV_CPU, code.centre, code.unit,
         )
         assert retry_nc.numel() == 0 and torch.equal(st_nc, ref)
 

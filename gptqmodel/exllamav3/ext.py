@@ -420,7 +420,7 @@ class _ExllamaV3TorchOpsFacade:
         L: int,
         kS_c: int,
         f_bits: int,
-        is_q2: int,
+        qmode: int,
         sc: int,
         delta: int,
         K: int,
@@ -430,9 +430,9 @@ class _ExllamaV3TorchOpsFacade:
         unit: float,
         reference: bool = False,
     ):
-        """One FITQ split-trellis beam pass (vendored pmsplit kernel): returns (states, status)."""
+        """One FITQ split-trellis beam pass (vendored pmsplit kernel; qmode 2, 3 or 4): returns (states, status)."""
         states, status = _runtime_op("fitq_encode_pass")(
-            X, cstart, cend, int(L), int(kS_c), int(f_bits), int(is_q2), int(sc), int(delta), int(K), int(par0),
+            X, cstart, cend, int(L), int(kS_c), int(f_bits), int(qmode), int(sc), int(delta), int(K), int(par0),
             fv, float(centre), float(unit), bool(reference),
         )
         return states, status
@@ -440,6 +440,7 @@ class _ExllamaV3TorchOpsFacade:
     def fitq_encode_tiles(
         self,
         X: torch.Tensor,
+        qmode: int,
         f_bits: int,
         sc: int,
         delta: int,
@@ -448,9 +449,10 @@ class _ExllamaV3TorchOpsFacade:
         centre: float,
         unit: float,
     ):
-        """Tail-biting FITQ Q3 split-trellis encode (fused two-pass class-list kernel): returns (states, retry_idx)."""
+        """Tail-biting FITQ Q3 / Q4 (qmode 3 / 4) split-trellis encode (fused two-pass class-list kernel): returns
+        (states, retry_idx)."""
         states, retry_idx = _runtime_op("fitq_encode_tiles")(
-            X, int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+            X, int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
         return states, retry_idx
 
@@ -464,6 +466,7 @@ class _ExllamaV3TorchOpsFacade:
         words_out: torch.Tensor,
         trellis_u32_out: torch.Tensor,
         status_acc: torch.Tensor,
+        qmode: int,
         f_bits: int,
         sc: int,
         delta: int,
@@ -475,7 +478,7 @@ class _ExllamaV3TorchOpsFacade:
         """Zero-sync fused two-pass FITQ LDLQ 16-row block quantizer."""
         _runtime_op("fitq_encode_ldlq_block")(
             b_w, comp, srow, b_q_out, diff_out, words_out, trellis_u32_out, status_acc,
-            int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
+            int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
 
     def fitq_split_encode_tiles(
