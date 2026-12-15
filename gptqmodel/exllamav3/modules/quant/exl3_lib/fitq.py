@@ -45,15 +45,16 @@ def _f32_from_bits(bits: int) -> float:
 
 class SplitCode:
     """One FITQ split-trellis code (L=32, 8 coarse bits per 4-value step, f uncoded bits per value): q = sc * c +
-    delta * f with c the coarse value function `value` ("q3" or "q4", `fitq_q.coarse_word`)."""
+    delta * f with c the coarse value function `coarse` ("q3" or "q4", `fitq_q.coarse_word`). Not named `value`: readers
+    of a code table tell the Q codes, whose unit a package states, by that field."""
 
     default_keep = DEFAULT_KEEP
 
-    def __init__(self, name: str, bits: int, value: str, f_bits: int, sc: int, delta: int, centre: float,
+    def __init__(self, name: str, bits: int, coarse: str, f_bits: int, sc: int, delta: int, centre: float,
                  unit_bits: int, code_id: int):
-        self.name, self.bits, self.value, self.f_bits, self.sc, self.delta = name, bits, value, f_bits, sc, delta
+        self.name, self.bits, self.coarse, self.f_bits, self.sc, self.delta = name, bits, coarse, f_bits, sc, delta
         self.rate, self.code_id = bits, code_id
-        self.qmode, self.cmax = {"q3": 3, "q4": 4}[value], fitq_q.CMAX[value]
+        self.qmode, self.cmax = {"q3": 3, "q4": 4}[coarse], fitq_q.CMAX[coarse]
         self.tile_width = 16 * bits
         self.centre = centre
         self.unit_bits = unit_bits
@@ -185,7 +186,7 @@ def states_to_qbytes(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.
         r = syav_words_all(states.to(torch.int64) & M32)
         return torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1).to(torch.uint8)
     st = states.to(torch.int64)
-    c = coarse_words_all(st & M32, code.value)
+    c = coarse_words_all(st & M32, code.coarse)
     fp = (st >> 32) & 0xFFFF
     f = (fp & 0xF) | ((fp & 0xF0) << 4) | ((fp & 0xF00) << 8) | ((fp & 0xF000) << 12)
     r = (code.sc * c + code.delta * f) & M32
@@ -306,7 +307,7 @@ def decode_fitq_words(words: torch.Tensor, code: SplitCode | SyavCode) -> torch.
     pair = (prev << 32) | c  # bit pattern of the u64 (P:C); arithmetic shift below is masked to 32 bits
     xs = [((pair >> (8 * (3 - i))) & M32) for i in range(4)]
     x = torch.stack(xs, dim=-1).reshape(*w.shape[:-1], 64)
-    cw = coarse_words_all(x, code.value)
+    cw = coarse_words_all(x, code.coarse)
     if code.f_bits == 2:
         f = torch.stack([(wf >> (2 * i)) & 0x03030303 for i in range(4)], dim=-1)
     else:
@@ -530,7 +531,7 @@ def _beam_pass_torch(X, start, end, code: SplitCode, keep: int, fma: bool) -> to
         new[:, 1:] = bk_s[:, 1:] != bk_s[:, :-1]
         slot = new.cumsum(1) - 1
         x = ((g_s[:, :, None] << 8) | syms) & M32
-        cst = m_s[:, :, None] + _step_err(coarse_word(x, t, code.value), tab[:, t])
+        cst = m_s[:, :, None] + _step_err(coarse_word(x, t, code.coarse), tab[:, t])
         slot_e = slot[:, :, None].expand(B, K, 256)
         best = torch.full((B, K, 256), inf, dtype=torch.float32, device=dev)
         best = best.scatter_reduce(1, slot_e, cst, "amin", include_self=True)
@@ -550,10 +551,10 @@ def _beam_pass_torch(X, start, end, code: SplitCode, keep: int, fma: bool) -> to
         g_end = end.to(torch.int64) & _MASKG
         fix = [(g_end >> 16) & 0xFF, (g_end >> 8) & 0xFF, g_end & 0xFF]
         s = ((bG[:, :, None] << 8) | syms) & M32
-        tot = bM[:, :, None] + _step_err(coarse_word(s, t0, code.value), tab[:, t0])
+        tot = bM[:, :, None] + _step_err(coarse_word(s, t0, code.coarse), tab[:, t0])
         for i in range(3):
             s = ((s << 8) | fix[i][:, None, None]) & M32
-            tot = tot + _step_err(coarse_word(s, t0 + 1 + i, code.value), tab[:, t0 + 1 + i])
+            tot = tot + _step_err(coarse_word(s, t0 + 1 + i, code.coarse), tab[:, t0 + 1 + i])
         pair = (torch.arange(K, dtype=torch.int64, device=dev)[:, None] << 8) | syms
         win = ((_bits_of(tot) << 32) | pair).reshape(B, -1).amin(dim=1)
         if bool(((win >> 32) >= 0x7F800000).any()):
@@ -574,7 +575,7 @@ def _beam_pass_torch(X, start, end, code: SplitCode, keep: int, fma: bool) -> to
     for t in range(n):
         xs[:, t] = ((g << 8) | sym_out[:, t]) & M32
         g = xs[:, t] & _MASKG
-    c = coarse_words_all(xs, code.value)
+    c = coarse_words_all(xs, code.coarse)
     fp = torch.zeros(B, n, dtype=torch.int64, device=dev)
     for v in range(4):
         cv = (c >> (8 * v)) & 0xFF

@@ -109,6 +109,12 @@ def test_cpu_ref_tailbiting_and_roundtrip(code):
     assert torch.equal(S.decode_trellis(trellis, code), q.reshape(6, 256).to(torch.uint8))
 
 
+def test_only_q_codes_carry_a_value_function_field():
+    """CuteAFD's package writer lists a table's codes with a ``value`` in codes.json, with their units: the Q codes alone."""
+    assert {code.name for code in F.CODES_BY_ID.values() if hasattr(code, "value")} == {
+        "fitq_q2k2", "fitq_q2k3", "fitq_q3k2", "fitq_q3k3"}
+
+
 def test_ref_matches_shipped_t4_and_t6_cpu():
     g = torch.Generator().manual_seed(42)
     X = torch.randn(4, 64, 4, generator=g)

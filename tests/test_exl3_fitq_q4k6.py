@@ -80,7 +80,7 @@ def _golden_tiles():
 
 def test_the_code_and_its_golden_header():
     assert (CODE.name, CODE.code_id, CODE.bits, CODE.rate, CODE.tile_width, CODE.words) == ("fitq_q4k6", 1046, 6, 6, 96, 48)
-    assert (CODE.value, CODE.f_bits, CODE.sc, CODE.delta, CODE.centre, CODE.unit_bits) == ("q4", 4, 3, 4, 120.0, 0x3D116618)
+    assert (CODE.coarse, CODE.f_bits, CODE.sc, CODE.delta, CODE.centre, CODE.unit_bits) == ("q4", 4, 3, 4, 120.0, 0x3D116618)
     assert CODE.unit == _f32(0x3D116618) and CODE.centre == (3 * 60 + 4 * 15) / 2
     assert (GOLD["code"], GOLD["marker"], GOLD["centre"], GOLD["unit_f32_hex"]) == ("fitq_q4k6", 1046, 120.0, "3D116618")
 
