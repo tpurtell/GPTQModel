@@ -313,7 +313,9 @@ def test_the_matrix_record_and_the_sign_records_must_agree():
 def test_a_storage_record_without_the_rotation_is_refused():
     assert F.storage_rotation(None) is None and F.storage_rotation({}) is None
     assert F.storage_rotation({"rotation": F.rotation_record((256, 128))}) == (256, 128)
-    for entry in ({"codebook": "fitq_t4"}, {"rotation": {"input": 256}}, {"rotation": {"input": 256, "output": 128.0}},
+    with pytest.raises(ValueError, match="FITQ format 1 .* is not read here"):
+        F.storage_rotation({"codebook": "fitq_t4"})
+    for entry in ({"rotation": None}, {"rotation": {"input": 256}}, {"rotation": {"input": 256, "output": 128.0}},
                   {"rotation": [256, 128]}, {"rotation": {"input": 256, "output": 128, "block": 128}}):
         with pytest.raises(ValueError, match="states its rotation"):
             F.storage_rotation(entry)
@@ -326,8 +328,21 @@ def test_the_torch_linear_refuses_a_record_without_the_rotation():
     entry = ExllamaV3TorchLinear.from_tensors(in_features=256, out_features=128, name="p", tensors=packed).tensor_storage_entry()
     del entry["rotation"]
     layer = ExllamaV3TorchLinear(in_features=256, out_features=128, name="p", tensor_storage=entry, tensors=packed)
-    with pytest.raises(ValueError, match="states its rotation"):
+    with pytest.raises(ValueError, match="FITQ format 1 .* is not read here"):
         layer.get_weight_tensor(torch.float32)
+
+
+def test_format_1_tensors_are_refused_by_name():
+    """Both sign records flat is the layout of FITQ 1.0: every decoder says so instead of naming a geometry error."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+    from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
+
+    packed = _packed()
+    packed.update(suh=packed["suh"].flatten(), svh=packed["svh"].flatten())
+    for check in (F.validate_fitq_tensors, F.reconstruct_fitq_tensors, lambda t: reconstruct_exl3_tensors(t, device="cpu"),
+                  lambda t: validate_core_tensors(t, [128, 256], codebook="fitq")):
+        with pytest.raises(ValueError, match="FITQ format 1 .* is not read here"):
+            check(packed)
 
 
 def test_the_projection_api_needs_the_rotation_for_fitq_only():

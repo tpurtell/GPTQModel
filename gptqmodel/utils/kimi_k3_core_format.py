@@ -52,7 +52,9 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
     fitq = marked.marker_suffix == "fitq"
     widths = tuple(range(16, 129, 16))
     if fitq:
-        from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
+        from ..exllamav3.modules.quant.exl3_lib.fitq import FORMAT_1_REFUSED, TILE_WIDTHS
+        if suh.ndim == 1 and svh.ndim == 1:
+            raise ValueError(FORMAT_1_REFUSED)
         widths = tuple(sorted(TILE_WIDTHS))  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
     elif marked.name == "mul1":
         widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)

@@ -153,7 +153,7 @@ def test_published_t6_metadata_names_its_code():
             stored[f"{name}.suh"]["shape"], stored[f"{name}.svh"]["shape"] = [inputs // 128, 128], [outputs // 128, 128]
             record = dict(published, stored_tensors=stored, rotation={"input": 128, "output": 128})
             for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
-                with pytest.raises(ValueError, match="states its rotation"):
+                with pytest.raises(ValueError, match="FITQ format 1 .* is not read here"):
                     cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=published).tensor_storage_entry()
                 shell = cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=record)
                 entry = shell.tensor_storage_entry()

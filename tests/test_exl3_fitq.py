@@ -473,7 +473,7 @@ def test_torch_linear_revalidates_when_the_declared_code_changes():
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     assert layer._validate_fitq() is F.T3                                  # cached
     layer.tensor_storage["codebook"] = "fitq_q3k3"
-    with pytest.raises(ValueError, match="states its rotation"):            # a storage record states its widths
+    with pytest.raises(ValueError, match="FITQ format 1 "):                 # a storage record states its widths
         layer._validate_fitq()
     layer.tensor_storage["rotation"] = F.rotation_record((128, 128))
     with pytest.raises(ValueError, match="disagrees with the declared code fitq_q3k3"):

@@ -382,6 +382,10 @@ def _codebook_markers() -> list[str]:
     return list(dict.fromkeys(m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None))
 
 
+FORMAT_1_REFUSED = ("this is FITQ format 1 (flat sign records, no rotation record: FITQ 1.0 and every package without "
+                    "`fitq_format`), which is not read here; only format 2 is")
+
+
 def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False, declared: str | None = None,
                           rotation: tuple[int, int] | None = None):
     """The one fail-closed check of a packed MC-FITQ tensor set (docs/exl3-fitq-layout.md); returns its code.
@@ -445,6 +449,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
     inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
     if inputs <= 0 or outputs <= 0 or inputs % 128 or outputs % 128:
         fail("stored dimensions must be positive multiples of 128")
+    if suh.ndim == 1 and svh.ndim == 1:
+        fail(FORMAT_1_REFUSED)
     stated = []
     for key, sign, width in (("suh", suh, inputs), ("svh", svh, outputs)):
         if sign.dtype != torch.float16 or sign.ndim != 2 or sign.shape[0] * sign.shape[1] != width:
@@ -484,7 +490,9 @@ def storage_rotation(entry: dict | None) -> tuple[int, int] | None:
     malformed one, is refused: no width is implied."""
     if not entry:
         return None
-    rotation = entry.get("rotation")
+    if "rotation" not in entry:
+        raise ValueError(FORMAT_1_REFUSED)
+    rotation = entry["rotation"]
     if (not isinstance(rotation, dict) or set(rotation) != {"input", "output"}
             or any(type(value) is not int for value in rotation.values())):
         raise ValueError(f"a FITQ tensor-storage entry states its rotation as {{'input': R_in, 'output': R_out}}, "
