@@ -160,13 +160,16 @@ def test_a_wide_encode_round_trips_through_the_reference_decoder(rotation, bits)
 @pytest.mark.parametrize("inputs", [512, 2048, 4096])
 @pytest.mark.parametrize("bits,code", [(2, F.Q3K2), (3, F.Q3K3), (4, F.T4), (6, F.Q4K6), (6, F.T6), (8, F.PLAIN8)],
                          ids=lambda value: getattr(value, "name", None))
-def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits, code):
+@pytest.mark.parametrize("outputs", [200, 256])
+def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits, code, outputs):
     """The projection API at the code's own beam with the input rotated over its whole width: the stored tensors decode
-    to ``diag(suh) H_in Wr H_out diag(svh)`` with dense FP64 rotations, with the error the quantizer reports."""
+    to ``diag(suh) H_in Wr H_out diag(svh)`` with dense FP64 rotations, with the error the quantizer reports. That
+    error counts every stored column: 200 outputs are stored as 256, and the 56 padding columns miss their zero target
+    until ``svh`` drops them."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
     from gptqmodel.utils import glm5_core
 
-    outputs, stored, rotation = 200, 256, (inputs, 128)
+    stored, rotation = 256, (inputs, 128)
     native = _weight(outputs, inputs, seed=31)
     H = _covariance(inputs, seed=32, rows=2 * inputs)
     raw = {"H": (H * 2 * inputs).cuda(), "count": 2 * inputs, "finalized": False}
@@ -186,11 +189,19 @@ def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits
     assert packed["suh"].shape == (1, inputs) and bool((packed["suh"].abs() == 1).all())
     wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], code).double()
     want = blocks(inputs, inputs) @ wr @ blocks(stored, 128)
-    want = want * packed["suh"].double().reshape(-1, 1) * packed["svh"].double().reshape(1, -1)
+    want = want * packed["suh"].double().reshape(-1, 1)
+    svh = packed["svh"].double().reshape(-1)
+    assert bool((svh[:outputs].abs() == 1).all()) and bool((svh[outputs:] == 0).all())
     decoded = reconstruct_exl3_tensors(packed, device="cuda:0").cpu().double()
-    torch.testing.assert_close(decoded, want, rtol=0, atol=2e-6)
-    dW = want[:, :outputs].T - native.double()
-    rel = float(((dW @ H.double()) * dW).sum() / ((native.double() @ H.double()) * native.double()).sum())
+    torch.testing.assert_close(decoded, want * svh, rtol=0, atol=2e-6)
+
+    def weighted(rows):
+        return float(((rows @ H.double()) * rows).sum())
+
+    delivered = weighted((want * svh)[:, :outputs].T - native.double())
+    padding = weighted(want[:, outputs:].T)                # a sign per column would not change it
+    assert (padding > 0.1 * delivered) if outputs < stored else padding == 0
+    rel = (delivered + padding) / weighted(native.double())
     assert rel == pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
     assert rel < {2: 0.15, 3: 4e-2, 4: 2e-2, 6: 2e-3, 8: 5e-4}[bits]
 
