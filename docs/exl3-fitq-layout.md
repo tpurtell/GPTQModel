@@ -29,20 +29,26 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
 | `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes) |
-| `<name>.suh` | fp16 | `[in]` | input signs, optionally times input-channel scales: finite and nonzero (the scales have unit RMS and are at least `2^-14`) |
-| `<name>.svh` | fp16 | `[out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel |
+| `<name>.suh` | fp16 | `[in/R_in, R_in]` | input signs, optionally times input-channel scales: finite and nonzero (the scales have unit RMS and are at least `2^-14`); the row length is the input rotation block `R_in` |
+| `<name>.svh` | fp16 | `[out/R_out, R_out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel; the row length is the output rotation block `R_out` |
 
 - Tile `trellis[ti, tj]` covers input features `16*ti .. 16*ti+15` and output features `16*tj .. 16*tj+15`.
 - File layout, shard layout, tensor names and the tile/shard reorder rules are unchanged: a reader that only
   moves tiles around needs no change.
-- Rotation is unchanged: 128-block Sylvester Hadamard on both sides, input signs and scales in `suh`, output signs
-  in `svh`. With `Wr` the decoded
-  rotated matrix `[in, out]` (section 4):
+- Rotation (#843): each matrix states its Sylvester Hadamard block widths `R_in` and `R_out`, powers of two of at
+  least 128 that divide `in` and `out`. The sign records carry them as their row length, and the tensor-storage
+  entry states them as `"rotation": {"input": R_in, "output": R_out}`; a loader refuses an entry without it, or one
+  that disagrees with the sign records. No width is implied. With `Wr` the decoded rotated matrix `[in, out]`
+  (section 4):
 
-      W[in, out] = diag(suh) * H128_blocks * Wr * H128_blocks * diag(svh)
+      W[in, out] = diag(suh) * H_Rin_blocks * Wr * H_Rout_blocks * diag(svh)
 
-  which is exactly `reconstruct_exl3_tensors` for MCG / MUL1, and is FITQ's `W = diag(s_out) had_out W~ had_in
-  diag(s_in)` (`FORMAT.md` §7.2) with `rot_in = rot_out = 128`, transposed to our `[in, out]` orientation.
+  which is FITQ's `W = diag(s_out) had_out W~ had_in diag(s_in)` (`FORMAT.md` §7.2) with `rot_in = R_in`,
+  `rot_out = R_out`, transposed to our `[in, out]` orientation. `H_R = H_(R/128) ⊗ H_128`, so an `R`-wide block is
+  the `H128` rotation of each 128 slice followed by an `R/128`-point mix across the slices (each scaled by
+  `1/sqrt`); at `R = 128` it is exactly `reconstruct_exl3_tensors` of MCG / MUL1, which keep flat sign records and
+  imply 128 x 128. Where an engine splits a matrix input across GPUs the encoder keeps that input at 128. The INT8
+  activation path keeps its 128-wide blocks after the rotation.
   An engine must multiply by the stored `suh` values, not only their signs. There is no global scale folded into
   `suh` and there are no output-channel scales in `svh`; the per-output magnitude lives in `fitq_srow` (section 2).
 
