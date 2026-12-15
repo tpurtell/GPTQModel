@@ -60,10 +60,10 @@ def test_quantize_fitq_k8_package_is_unchanged(monkeypatch):
     W = torch.randn(n, n, generator=g) * (0.02 + 0.03 * torch.rand(n, 1, generator=g))
     acts = torch.randn(4096, n, generator=g) @ (torch.randn(n, n, generator=g) * torch.logspace(-1.5, 0.5, n))
     raw = {"H": acts.T @ acts, "count": 4096}
-    fused, fused_metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, device="cuda:0")
+    fused, fused_metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, rotation=(128, 128), device="cuda:0")
     reference = F.ldlq_plain8
     monkeypatch.setattr(F, "ldlq_plain8", lambda *a, **k: reference(*a, **k, reference=True))
-    loop, loop_metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, device="cuda:0")
+    loop, loop_metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 8, rotation=(128, 128), device="cuda:0")
     assert fused.keys() == loop.keys()
     for key in fused:
         assert torch.equal(fused[key].reshape(-1).view(torch.uint8), loop[key].reshape(-1).view(torch.uint8)), key

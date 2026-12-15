@@ -274,18 +274,43 @@ def _hadamard_128_as(device_type: str, device_index: int | None, dtype: torch.dt
     return _hadamard_128(device_type, device_index).to(dtype=dtype)
 
 
-def _apply_hadamard_left(x: torch.Tensor) -> torch.Tensor:
+@lru_cache(maxsize=None)
+def _slice_mix(m: int, device_type: str, device_index: int | None, dtype: torch.dtype) -> torch.Tensor:
+    """Sylvester H_m / sqrt(m): the cross-slice stage of an (m * 128)-wide rotation (H_R = H_m kron H_128)."""
+    had = torch.ones((1, 1), dtype=torch.float32, device=torch.device(device_type, device_index))
+    while had.shape[0] < m:
+        had = torch.cat((torch.cat((had, had), dim=1), torch.cat((had, -had), dim=1)), dim=0)
+    return (had / math.sqrt(m)).to(dtype=dtype).contiguous()
+
+
+def _rotation_slices(width: int, rotation: int, what: str) -> int:
+    if rotation < 128 or rotation & (rotation - 1) or width % rotation:
+        raise ValueError(f"EXL3 {what} rotation block {rotation} must be a power of two >= 128 dividing {width}.")
+    return rotation // 128
+
+
+def _apply_hadamard_left(x: torch.Tensor, rotation: int = 128) -> torch.Tensor:
     if x.shape[0] % 128 != 0:
         raise ValueError(f"EXL3 expects in_features to be divisible by 128, got {x.shape[0]}.")
+    m = _rotation_slices(x.shape[0], rotation, "input")
     had = _hadamard_for(x)
-    return (had @ x.view(-1, 128, x.shape[1])).view_as(x)
+    y = (had @ x.view(-1, 128, x.shape[1])).view_as(x)
+    if m == 1:
+        return y
+    mix = _slice_mix(m, x.device.type, x.device.index, x.dtype)
+    return (mix @ y.view(-1, m, 128 * x.shape[1])).view_as(x)
 
 
-def _apply_hadamard_right(x: torch.Tensor) -> torch.Tensor:
+def _apply_hadamard_right(x: torch.Tensor, rotation: int = 128) -> torch.Tensor:
     if x.shape[1] % 128 != 0:
         raise ValueError(f"EXL3 expects out_features to be divisible by 128, got {x.shape[1]}.")
+    m = _rotation_slices(x.shape[1], rotation, "output")
     had = _hadamard_for(x)
-    return (x.view(x.shape[0], -1, 128) @ had).view_as(x)
+    y = (x.view(x.shape[0], -1, 128) @ had).view_as(x)
+    if m == 1:
+        return y
+    mix = _slice_mix(m, x.device.type, x.device.index, x.dtype)
+    return (mix @ y.reshape(-1, m, 128)).view_as(x)
 
 
 class ExllamaV3TorchLinear(nn.Module):
@@ -363,22 +388,25 @@ class ExllamaV3TorchLinear(nn.Module):
 
     def _validate_fitq(self, *, allow_meta: bool = False):
         """Return the stored code after validating the current buffers; cache only complete value checks."""
-        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+        from ..exllamav3.modules.quant.exl3_lib.fitq import storage_rotation, validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
         declared = self.tensor_storage.get("codebook")
+        rotation = storage_rotation(self.tensor_storage)
         # Metadata-only validation is intentionally uncached: materialization
         # must run the full check, not reuse a successful shape check.
         if allow_meta and any(value is not None and value.device.type == "meta"
                               for value in tensors.values()):
-            return validate_fitq_tensors(tensors, name=self.name, allow_meta=True, declared=declared)
-        signature = (declared, *(
+            return validate_fitq_tensors(tensors, name=self.name, allow_meta=True, declared=declared,
+                                         rotation=rotation)
+        signature = (declared, rotation, *(
             (id(value), None if value is None or value.is_inference() else value._version)
             for value in tensors.values()
         ))
         cached = getattr(self, "_fitq_validated", None)
         if cached is None or cached[0] != signature:
-            cached = (signature, validate_fitq_tensors(tensors, name=self.name, declared=declared))
+            cached = (signature, validate_fitq_tensors(tensors, name=self.name, declared=declared,
+                                                       rotation=rotation))
             self._fitq_validated = cached
         return cached[1]
 
@@ -431,14 +459,25 @@ class ExllamaV3TorchLinear(nn.Module):
                 or inputs != self.in_features or inputs % 128 != 0
                 or outputs != padded_outputs):
             raise ValueError(f"EXL3 module `{self.name}` storage differs from logical dimensions or 128-channel padding")
+        # FITQ sign records are [width / R, R] (they carry the rotation block width R); the classic ones are flat.
         for suffix, expected in (("suh", inputs), ("svh", outputs)):
             scale = getattr(self, suffix, None)
-            if scale is None or tuple(scale.shape) != (expected,):
+            if scale is None or scale.numel() != expected or scale.ndim != (2 if fitq else 1):
                 raise ValueError(f"EXL3 module `{self.name}` has invalid {suffix} geometry")
         bias = getattr(self, "bias", None)
         if bias is not None and tuple(bias.shape) != (self.out_features,):
             raise ValueError(f"EXL3 module `{self.name}` has invalid logical bias geometry")
         return inputs, outputs
+
+    def _rotation(self) -> tuple[int, int]:
+        """(input, output) rotation block widths: a FITQ set's sign records carry them; the classic layout implies
+        128 x 128."""
+        if stored_codebook(self).marker_suffix == "fitq":
+            from ..exllamav3.modules.quant.exl3_lib.fitq import fitq_rotation
+
+            self._validate_fitq()
+            return fitq_rotation({"suh": getattr(self, "suh"), "svh": getattr(self, "svh")})
+        return 128, 128
 
     def _unpack_indices(
         self,
@@ -580,10 +619,11 @@ class ExllamaV3TorchLinear(nn.Module):
 
     def _materialize_weight_fp32(self) -> torch.Tensor:
         inner = self._decode_inner_weight()
-        inner = _apply_hadamard_left(inner)
-        inner *= getattr(self, "suh").to(dtype=torch.float32).unsqueeze(1)
-        inner = _apply_hadamard_right(inner)
-        inner *= getattr(self, "svh").to(dtype=torch.float32).unsqueeze(0)
+        rotation_in, rotation_out = self._rotation()
+        inner = _apply_hadamard_left(inner, rotation_in)
+        inner *= getattr(self, "suh").to(dtype=torch.float32).reshape(-1, 1)
+        inner = _apply_hadamard_right(inner, rotation_out)
+        inner *= getattr(self, "svh").to(dtype=torch.float32).reshape(1, -1)
         return inner[:, :self.out_features].contiguous()
 
     def get_weight_tensor(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
@@ -601,9 +641,10 @@ class ExllamaV3TorchLinear(nn.Module):
         if x_2d.shape[0] == 0:
             return x_2d.new_empty((0, self.out_features))
 
-        suh = getattr(self, "suh").to(dtype=compute_dtype)
-        svh = getattr(self, "svh").to(dtype=compute_dtype)
-        x_work = _apply_hadamard_right(x_2d * suh)
+        rotation_in, rotation_out = self._rotation()
+        suh = getattr(self, "suh").to(dtype=compute_dtype).flatten()
+        svh = getattr(self, "svh").to(dtype=compute_dtype).flatten()
+        x_work = _apply_hadamard_right(x_2d * suh, rotation_in)
         y = torch.empty(
             (x_2d.shape[0], self.out_features),
             dtype=compute_dtype,
@@ -611,12 +652,14 @@ class ExllamaV3TorchLinear(nn.Module):
         )
 
         tiles_n = stored_outputs // 16
-        for tile_n_start in range(0, tiles_n, _EXL3_OUTPUT_TILES_PER_CHUNK):
-            tile_n_end = min(tile_n_start + _EXL3_OUTPUT_TILES_PER_CHUNK, tiles_n)
+        # Whole output rotation blocks per chunk: both are powers of two, so the larger is a multiple of the other.
+        step = max(_EXL3_OUTPUT_TILES_PER_CHUNK, rotation_out // 16)
+        for tile_n_start in range(0, tiles_n, step):
+            tile_n_end = min(tile_n_start + step, tiles_n)
             out_start = tile_n_start * 16
             out_end = tile_n_end * 16
             chunk = self._decode_inner_weight(tile_n_start, tile_n_end).to(dtype=compute_dtype)
-            y_chunk = _apply_hadamard_right(x_work @ chunk)
+            y_chunk = _apply_hadamard_right(x_work @ chunk, rotation_out)
             y_chunk *= svh[out_start:out_end]
             logical_end = min(out_end, self.out_features)
             y[:, out_start:logical_end] = y_chunk[:, :logical_end - out_start]
@@ -734,7 +777,10 @@ class ExllamaV3TorchLinear(nn.Module):
             entry["mul1_multiplier"] = mul1_multiplier
 
         if stored_codebook(self).marker_suffix == "fitq":
+            from ..exllamav3.modules.quant.exl3_lib.fitq import fitq_rotation, rotation_record
+
             entry["codebook"] = self._validate_fitq(allow_meta=True).name
+            entry["rotation"] = rotation_record(fitq_rotation({"suh": self.suh, "svh": self.svh}))
 
         return entry
 

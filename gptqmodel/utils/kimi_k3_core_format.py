@@ -56,16 +56,20 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         widths = tuple(sorted(TILE_WIDTHS))  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
     elif marked.name == "mul1":
         widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)
+    # FITQ sign records are [width / R, R]: they carry the matrix's rotation block width R (fitq.validate_fitq_tensors
+    # checks R); the classic layout stores flat [width] signs and implies R = 128.
     if (trellis.dtype != torch.int16 or trellis.ndim != 3
             or tuple(trellis.shape[:2]) != (inputs // 16, stored_outputs // 16)
             or trellis.shape[2] not in widths
-            or suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,)
-            or svh.dtype != torch.float16 or tuple(svh.shape) != (stored_outputs,)
+            or suh.dtype != torch.float16 or suh.numel() != inputs or suh.ndim != (2 if fitq else 1)
+            or svh.dtype != torch.float16 or svh.numel() != stored_outputs or svh.ndim != (2 if fitq else 1)
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
+    rotation = None
     if fitq:
         # The marker names the FITQ code (every stored code decodes, whichever table wrote it).
         bits = validate_fitq_tensors(packed).rate
+        rotation = [int(suh.shape[1]), int(svh.shape[1])]
     else:
         if int(trellis.shape[-1]) % 16 != 0:
             bits = int(trellis.shape[-1]) / 16.0
@@ -75,10 +79,13 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
             raise ValueError(f"unsupported EXL3 {codebook.upper()} marker value")
     if not bool(torch.isfinite(suh).all()) or not bool(torch.isfinite(svh).all()):
         raise ValueError("nonfinite EXL3 scales")
-    if outputs != stored_outputs and bool(torch.count_nonzero(svh[outputs:])):
+    if outputs != stored_outputs and bool(torch.count_nonzero(svh.flatten()[outputs:])):
         raise ValueError("EXL3 padded output channels must have zero scales")
-    return {"native_shape": [outputs, inputs], "stored_shape": [stored_outputs, inputs],
+    evidence = {"native_shape": [outputs, inputs], "stored_shape": [stored_outputs, inputs],
                 "bits": bits, "output_padding": stored_outputs - outputs}
+    if rotation is not None:
+        evidence["rotation"] = rotation
+    return evidence
 
 
 @torch.no_grad()

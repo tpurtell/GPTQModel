@@ -41,8 +41,8 @@ def test_quantize_projections_matches_one_by_one(bits):
         items += [(_weight(384, 256, 10 * expert), raw), (_weight(384, 256, 10 * expert + 1), raw)]
     items.append((_weight(256, 384, 77), _raw(384, 78)))
     items.append((_weight(256, 384, 79), _raw(384, 80)))
-    alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq") for w, r in items]
-    batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq")
+    alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq", rotation=(128, 128)) for w, r in items]
+    batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq", rotation=(128, 128))
     assert len(batched) == len(alone)
     for a, b in zip(alone, batched):
         _same(a, b)
@@ -57,7 +57,7 @@ def test_mixed_widths_and_plain8_in_one_call_match_quantize_fitq():
             raw = _raw(256, 300 + index)
             raw["single_use"] = True
             out.append((weight, raw, {"K": bits, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")],
-                                      "codebook": "fitq"}))
+                                      "codebook": "fitq", "rotation": (128, 128)}))
         return out
     alone = []
     for weight, raw, args in entries():
@@ -108,7 +108,7 @@ def _fitq_entries(bits_list, *, args=None, seed=400):
         raw["single_use"] = True
         entry_args = args if args is not None else {}
         entry_args.update({"K": bits, "seed": 787, "sigma_reg": .025, "devices": [torch.device("cuda:0")],
-                           "codebook": "fitq"})
+                           "codebook": "fitq", "rotation": (128, 128)})
         out.append((weight, raw, entry_args))
     return out
 
@@ -159,9 +159,9 @@ def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch):
                 wide.append(b_w.shape[1])
                 status.bitwise_or_(2)
     items = [(_weight(384, 256, 600 + i), _raw(256, 700 + i)) for i in range(3)]
-    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq") for w, r in items]
+    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128)) for w, r in items]
     monkeypatch.setattr(F, "_ext", lambda: Ext())
-    batched = glm5_core.quantize_projections(items, bits=4, device="cuda:0", codebook="fitq")
+    batched = glm5_core.quantize_projections(items, bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128))
     assert wide                                               # the batch ran, was handed back, and refit alone
     for a, b in zip(alone, batched):
         _same(a, b)
@@ -184,7 +184,7 @@ def test_the_fitq_codebook_honours_swap_to_device_and_save_reg(monkeypatch):
 def test_quantize_projections_consumes_items_in_bounded_chunks(monkeypatch):
     pulled, calls = [], []
     pairs = [(_weight(256, 256, 800 + i), _raw(256, 850 + i)) for i in range(5)]
-    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq") for w, r in pairs]
+    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128)) for w, r in pairs]
     def lazy():
         for pair in pairs:
             pulled.append(1)

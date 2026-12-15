@@ -138,7 +138,7 @@ def test_exl3_rco_refuses_fitq_before_width_selection(options):
 @pytest.mark.parametrize("labels", [("k2", "k3", "k4"), ("k4",), ("k4", "k6", "k8")])
 def test_exl3_rco_refuses_fitq_settings(labels):
     with pytest.raises(RCOFormatError, match="RCO does not support FITQ"):
-        adapter_from_settings("exl3", {"codebook": "fitq", "out_scales": "auto"}, labels)
+        adapter_from_settings("exl3", {"codebook": "fitq", "rotation": (128, 128), "out_scales": "auto"}, labels)
 
 
 @pytest.mark.parametrize("codebook,marker_bits", [("3inst", 0), ("mcg", 32), ("mul1", 32)])

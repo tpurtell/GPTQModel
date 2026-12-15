@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""FITQ in the MC tensor layout: marker ``fitq`` (the code id) and one fp16 row scale per output feature in
-``fitq_srow``. One codebook, ``fitq``, reads and writes it:
+"""FITQ in the MC tensor layout: marker ``fitq`` (the code id), one fp16 row scale per output feature in
+``fitq_srow``, and sign records ``suh`` [in / R_in, R_in] / ``svh`` [out / R_out, R_out] that carry the matrix's
+rotation block widths (``states_rotation``). One codebook, ``fitq``, reads and writes it:
 
 - It decodes every stored FITQ code by its marker: SyAv t2 / t2p5 / t3, the Q codes q2k2 / q2k3 / q3k2 / q3k3,
   split t4 / t6 and plain8 (``fitq.CODES_BY_ID``).
@@ -28,6 +29,7 @@ class FitqCodebook(Codebook):
     name = "fitq"
     marker_suffix = "fitq"
     extra_suffixes = ("fitq_srow",)
+    states_rotation = True
     codes = fitq.FITQP_CODES
 
     def supports(self, bits) -> bool:

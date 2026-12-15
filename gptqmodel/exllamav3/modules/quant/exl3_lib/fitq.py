@@ -15,6 +15,10 @@
 # signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
 # scores an encode on held-out rows. The SyAv and Q2 tables encode through the `codes` argument.
 #
+# Each matrix states its rotation: the caller passes the input and output Hadamard block widths
+# (`quant_args["rotation"]`, powers of two >= 128 dividing the width), and the sign records carry them as their row
+# length, `suh` [in / R_in, R_in] and `svh` [out / R_out, R_out] (`fitq_rotation`). Nothing assumes 128.
+#
 # Layout contract: docs/exl3-fitq-layout.md.
 
 from __future__ import annotations
@@ -397,7 +401,8 @@ def _codebook_markers() -> list[str]:
     return list(dict.fromkeys(m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None))
 
 
-def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False, declared: str | None = None):
+def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False, declared: str | None = None,
+                          rotation: tuple[int, int] | None = None):
     """The one fail-closed check of a packed MC-FITQ tensor set (docs/exl3-fitq-layout.md); returns its code.
 
     `tensors` maps EXL3 suffixes to tensors (absent or None = not stored). Every loader and reconstruction
@@ -405,8 +410,10 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
       - exactly one codebook marker is stored, and it is `fitq`;
       - `fitq` is one int32, a code id of `CODES_BY_ID`; it names the code;
       - `trellis` is int16 [in/16, out/16, the code's tile width] with 128-aligned in / out;
-      - `suh` is fp16 [in], finite and nonzero (input signs times input-channel scales); `svh` is fp16 [out] of
-        exactly +-1 or 0;
+      - `suh` is fp16 [in / R_in, R_in], finite and nonzero (input signs times input-channel scales), and `svh` fp16
+        [out / R_out, R_out] of exactly +-1 or 0: each sign record carries its rotation block width R as its row
+        length, a power of two >= 128 (`fitq_rotation`); with `rotation` = (R_in, R_out) given (the matrix record's
+        widths), they must agree;
       - `fitq_srow` is fp16 [out], finite and > 0;
       - all of them are materialized on one device.
 
@@ -457,33 +464,66 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
     inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
     if inputs <= 0 or outputs <= 0 or inputs % 128 or outputs % 128:
         fail("stored dimensions must be positive multiples of 128")
-    if suh.dtype != torch.float16 or tuple(suh.shape) != (inputs,):
-        fail("`suh` must be fp16 [in]")
-    if svh.dtype != torch.float16 or tuple(svh.shape) != (outputs,):
-        fail("`svh` must be fp16 [out] of +-1 or 0")
+    stated = []
+    for key, sign, width in (("suh", suh, inputs), ("svh", svh, outputs)):
+        if sign.dtype != torch.float16 or sign.ndim != 2 or sign.shape[0] * sign.shape[1] != width:
+            fail(f"`{key}` must be fp16 [{'in' if key == 'suh' else 'out'} / R, R]: the sign record carries its "
+                 f"rotation block width R")
+        block = int(sign.shape[1])
+        if block < 128 or block & (block - 1):
+            fail(f"`{key}` rotation block width {block} is not a power of two >= 128")
+        stated.append(block)
+    if rotation is not None and tuple(rotation) != tuple(stated):
+        fail(f"the sign records' rotation {tuple(stated)} disagrees with the matrix record's {tuple(rotation)}")
     if srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
     if suh.device.type != "meta" and not bool((torch.isfinite(suh) & (suh != 0)).all()):
         fail("`suh` must be finite and nonzero")
     if svh.device.type != "meta" and not bool(((svh.abs() == 1) | (svh == 0)).all()):
-        fail("`svh` must be fp16 [out] of +-1 or 0")
+        fail("`svh` must be fp16 [out / R, R] of +-1 or 0")
     if srow.device.type != "meta" and not bool((torch.isfinite(srow) & (srow > 0)).all()):
         fail("`fitq_srow` must be fp16 [out], finite and positive")
     return code
 
 
+def fitq_rotation(tensors) -> tuple[int, int]:
+    """(R_in, R_out): the rotation block widths a valid FITQ tensor set's sign records carry."""
+    return int(tensors["suh"].shape[1]), int(tensors["svh"].shape[1])
+
+
+def rotation_record(rotation) -> dict:
+    """The matrix record's rotation field, ``{"input": R_in, "output": R_out}``, of a FITQ tensor-storage entry."""
+    rotation_in, rotation_out = rotation
+    return {"input": int(rotation_in), "output": int(rotation_out)}
+
+
+def storage_rotation(entry: dict | None) -> tuple[int, int] | None:
+    """(R_in, R_out) as a FITQ tensor-storage entry states them (``rotation_record``). None only for no entry at all
+    (a tensor set built in memory, whose sign records alone carry the widths); an entry without the field, or with a
+    malformed one, is refused: no width is implied."""
+    if not entry:
+        return None
+    rotation = entry.get("rotation")
+    if (not isinstance(rotation, dict) or set(rotation) != {"input", "output"}
+            or any(type(value) is not int for value in rotation.values())):
+        raise ValueError(f"a FITQ tensor-storage entry states its rotation as {{'input': R_in, 'output': R_out}}, "
+                         f"got {rotation!r}")
+    return rotation["input"], rotation["output"]
+
+
 def reconstruct_fitq_tensors(tensors: dict, *, device="cpu", dtype=torch.float32) -> torch.Tensor:
     """Reference reconstruction [in, out] of a packed MC-FITQ tensor set (trellis, suh, svh, fitq, fitq_srow)."""
-    from .quantize import had_k, had_n, preapply_had_l, preapply_had_r
+    from .quantize import preapply_had_l, preapply_had_r
 
     code = validate_fitq_tensors(tensors)
+    rotation_in, rotation_out = fitq_rotation(tensors)
     trellis, suh, svh, srow = (tensors[k] for k in ("trellis", "suh", "svh", "fitq_srow"))
     target = torch.device(device)
     w = reconstruct_rotated(trellis.to(target), srow.to(target), code)
-    w = preapply_had_l(w, had_k)
-    w *= suh.to(device=target, dtype=torch.float32).unsqueeze(1)
-    w = preapply_had_r(w, had_n)
-    w *= svh.to(device=target, dtype=torch.float32).unsqueeze(0)
+    w = preapply_had_l(w, rotation_in)
+    w *= suh.to(device=target, dtype=torch.float32).reshape(-1, 1)
+    w = preapply_had_r(w, rotation_out)
+    w *= svh.to(device=target, dtype=torch.float32).reshape(1, -1)
     return w.to(dtype=dtype)
 
 
@@ -1210,7 +1250,7 @@ REFIT_FACTOR = (0.8, 1.25)           # the refit moves no row scale by a factor 
 
 @torch.no_grad()
 def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, H: torch.Tensor,
-                     reg_addend: float, sv: torch.Tensor, decode):
+                     reg_addend: float, sv: torch.Tensor, decode, *, rotation_out: int):
     """Closed-form FP16-aware refit of the row scales of a FITQ trellis code on fixed codes: plain8's refit
     (`ldlq_plain8`) for the codes that have no refit of their own.
 
@@ -1228,11 +1268,13 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
 
     The columns are independent only while every output is delivered. A padded or dead output (a zero in sv) drops
     its error after the output rotation, which couples the columns, so there the new scales are kept only when
-    they also strictly lower the delivered error. Returns (srow, weight_q decoded at srow, accepted columns);
-    weight_q is None when nothing was kept."""
-    from .quantize import blockwise_preapply_had_r_, had_n
+    they also strictly lower the delivered error, judged after the matrix's output rotation (blocks of
+    ``rotation_out``). Returns (srow, weight_q decoded at srow, accepted columns); weight_q is None when nothing was
+    kept."""
+    from .quantize import blockwise_preapply_had_r_, rotation_width
 
     k, n = weight.shape
+    rotation_width(n, rotation_out)
     device = weight.device
     f64 = torch.float64
     half = srow.to(device=device, dtype=torch.float16).flatten()      # what is serialized, and the baseline
@@ -1242,7 +1284,7 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     G = (G + G.T).mul_(0.5)
     a, g, e = (torch.empty(n, dtype=f64, device=device) for _ in range(3))
     # Whole output rotation blocks per chunk, so that the delivered check below can rotate a chunk on its own.
-    step = max(1, _REFIT_CHUNK_ELEMENTS // (max(k, 1) * had_n)) * had_n
+    step = max(1, _REFIT_CHUNK_ELEMENTS // (max(k, 1) * rotation_out)) * rotation_out
     chunks = [slice(start, min(start + step, n)) for start in range(0, n, step)]
     for c in chunks:
         Wc = base[:, c].to(f64)
@@ -1274,7 +1316,7 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
             diff, total = b64 - n64, 2.0 * weight[:, c].to(f64) - b64 - n64
             del b64, n64
             for part in (diff, total):
-                blockwise_preapply_had_r_(part, had_n)
+                blockwise_preapply_had_r_(part, rotation_out)
                 part.masked_fill_(dropped[:, c], 0.0)
             moved += (diff * (G @ total)).sum()
         if not float(moved) < 0.0:
@@ -1295,13 +1337,13 @@ def hessian_error(E, weight, H, reg: float):
     return "undamped_cancellation", num, den, None
 
 
-def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, decode, plain8=False):
+def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, decode, rotation_out: int, plain8=False):
     """The row-scale refit of one encoded matrix, the last step of every FITQ code: (srow, weight_q, metrics)."""
     if plain8:
         return srow, weight_q, {"status": "plain8_refits_in_ldlq"}
     if H is None:
         return srow, weight_q, {"status": "skipped_fallback"}
-    srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode)
+    srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode, rotation_out=rotation_out)
     return srow, weight_q if refit_q is None else refit_q, {"status": "ok" if accepted else "no_improvement",
                                                            "accepted_columns": accepted}
 
@@ -1352,7 +1394,8 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
 
     `suh` is the input sign stream; with `quant_args["fitq_input_scales"]` it is multiplied by the matrix's own
     input-channel scales (`input_scales`), rounded to fp16 before the encode, so the codes and the Hessian
-    congruence see exactly the stored `suh`.
+    congruence see exactly the stored `suh`. `quant_args["rotation"]` (required) is the (input, output) Hadamard block
+    width pair; the Hessian congruence takes the input one.
     ``swap_to_device`` and ``save_reg`` mean what they mean for the shared EXL3 body: the device the
     matrix is quantized on when it differs from ``quant_args["devices"][0]``, and a path for an image of
     the rotated (regularized) weight."""
@@ -1364,6 +1407,9 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
     k, n = weight.shape
     if k % 128 or n % 128:
         raise ValueError("FITQ codebook needs 128-aligned stored dimensions")
+    if "rotation" not in quant_args:
+        raise ValueError("FITQ states each matrix's rotation: quant_args['rotation'] = (input, output) block widths")
+    rotation = Q.rotation_of(quant_args, k, n)
     # A Hessian finalized before this call and holding no H_mean is fixed to the suh it was finalized with; only an
     # unfinalized one, or one that keeps H_mean, can take this matrix's own suh (see `_finish_fitq_prepare`).
     fresh = not H_data["finalized"] or "H_mean" in H_data
@@ -1382,16 +1428,16 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
 
     zero_out = (weight.abs().amax(dim=0, keepdim=True) <= 1e-30)
     weight *= sv                                   # signs, then Hadamard (FITQ 7.1)
-    Q.blockwise_preapply_had_r_(weight, Q.had_n)
+    Q.blockwise_preapply_had_r_(weight, rotation[1])
     weight /= su                                   # input signs and scales, then Hadamard
-    Q.blockwise_preapply_had_l_(weight, Q.had_k)
+    Q.blockwise_preapply_had_l_(weight, rotation[0])
     sv = sv.clone()
     sv[zero_out] = 0.0
     quant_args["zeros"] = bool(zero_out.all())
     if save_reg:
         Q.save_tensor_image(weight, save_reg)
 
-    state = dict(weight=weight, su=su, sv=sv, code=code, k=k, n=n, fresh=fresh,
+    state = dict(weight=weight, su=su, sv=sv, code=code, k=k, n=n, fresh=fresh, rotation=rotation,
                  input_scales=scales is not None,
                  keep=int(quant_args.get("fitq_keep", code.default_keep)), count=int(H_data["count"]))
     if defer_factor:
@@ -1445,8 +1491,8 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     """Phase 3 of quantize_fitq: error metrics and the packed tensors of one matrix."""
     from . import quantize as Q
 
-    weight, su, sv, H, q_fallback, code, scaled, keep, k, n, count = (state[key] for key in (
-        "weight", "su", "sv", "H", "q_fallback", "code", "input_scales", "keep", "k", "n", "count"))
+    weight, su, sv, H, q_fallback, code, scaled, keep, k, n, count, rotation = (state[key] for key in (
+        "weight", "su", "sv", "H", "q_fallback", "code", "input_scales", "keep", "k", "n", "count", "rotation"))
     state.clear()
 
     trellis = trellis.reshape(k // 16, n // 16, code.tile_width)
@@ -1454,7 +1500,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     # One refit for every FITQ code (Q codes included), decoded by the code itself; it changes only fitq_srow, never
     # suh. plain8 refits its scales inside ldlq_plain8.
     srow, weight_q, refit_metrics = _refit_finished(
-        weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8,
+        weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8, rotation_out=rotation[1],
         decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
 
     E = weight - weight_q
@@ -1489,22 +1535,24 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "apply_out_scales": False,
         "fitq_keep": None if code is PLAIN8 else keep,
         "fitq_input_scales": scaled,
+        "rotation": list(rotation),
         "scale_refit": refit_metrics,
         "reconstruction": error_metrics,
     }
     del E, H, weight
 
+    # Each sign record carries its rotation block width as its row length.
     out = {
-        "suh": su.flatten().contiguous().to(dtype=torch.half, copy=True),
-        "svh": sv.flatten().contiguous().to(dtype=torch.half, copy=True),
+        "suh": su.reshape(k // rotation[0], rotation[0]).contiguous().to(dtype=torch.half, copy=True),
+        "svh": sv.reshape(n // rotation[1], rotation[1]).contiguous().to(dtype=torch.half, copy=True),
         "trellis": trellis.contiguous(),
         "fitq": torch.tensor(code.code_id, dtype=torch.int32),
         "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
     }
     if return_weight_q:
-        weight_q = Q.preapply_had_l(weight_q, Q.had_k)
+        weight_q = Q.preapply_had_l(weight_q, rotation[0])
         weight_q *= su
-        weight_q = Q.preapply_had_r(weight_q, Q.had_n)
+        weight_q = Q.preapply_had_r(weight_q, rotation[1])
         weight_q *= sv
     else:
         weight_q = None
@@ -1520,7 +1568,8 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
 
     weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
     H_data: the usual raw Hessian mapping (H / count / finalized).
-    quant_args: K, seed, sigma_reg, devices; optional fitq_keep (default: the code's default beam) and
+    quant_args: K, seed, sigma_reg, devices, rotation ((input, output) Hadamard block widths: powers of two >= 128
+                dividing in and out); optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
     codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
            6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3) or SYAV_CODES (2 -> t2, 2.5 -> t2p5, 3 -> t3).
@@ -1540,21 +1589,23 @@ def held_out_errors(weight: torch.Tensor, tensors: dict, rows: torch.Tensor) -> 
 
     weight: the native [out, in] matrix; tensors: its packed set; rows: [T, in] inputs it was not calibrated on.
     ``exact`` multiplies the rows as they are. ``int8`` takes the engine's A8 prefill step (SparkInfer
-    ``_fitq_a8.h128_quantize_a8_k128``): H128(x * suh), then per row and 128-block INT8 at scale absmax / 127."""
+    ``_fitq_a8.h128_quantize_a8_k128``): the input rotation of x * suh (H128 there; the matrix's own R_in here), then
+    per row and 128-column block INT8 at scale absmax / 127: the INT8 blocks stay 128 wide whatever the rotation."""
     from . import quantize as Q
 
     code = validate_fitq_tensors(tensors)
+    rotation_in, rotation_out = fitq_rotation(tensors)
     device = rows.device
     outputs, inputs = weight.shape
     if rows.ndim != 2 or rows.shape[1] != inputs or not len(rows):
         raise ValueError(f"held-out rows must be [T, {inputs}] with T > 0")
-    su, sv = (tensors[key].to(device=device, dtype=torch.float32) for key in ("suh", "svh"))
+    su, sv = (tensors[key].to(device=device, dtype=torch.float32).flatten() for key in ("suh", "svh"))
     wr = reconstruct_rotated(tensors["trellis"].to(device), tensors["fitq_srow"].to(device), code)
     reference = weight.to(device=device, dtype=torch.float32)
     # The weight error once, instead of the difference of two products, which would drown it in round-off.
     dense = wr.clone()
-    Q.blockwise_preapply_had_l_(dense, Q.had_k)
-    Q.blockwise_preapply_had_r_(dense, Q.had_n)
+    Q.blockwise_preapply_had_l_(dense, rotation_in)
+    Q.blockwise_preapply_had_r_(dense, rotation_out)
     delta = reference.T - dense.mul_(su[:, None]).mul_(sv)[:, :outputs]
     del dense
     total = exact = int8 = torch.zeros((), dtype=torch.float64, device=device)
@@ -1563,10 +1614,10 @@ def held_out_errors(weight: torch.Tensor, tensors: dict, rows: torch.Tensor) -> 
         y = x @ reference.T
         total = total + y.square().sum(dtype=torch.float64)
         exact = exact + (x @ delta).square_().sum(dtype=torch.float64)
-        rotated = Q.preapply_had_r(x * su, Q.had_k).view(len(x), -1, 128)
+        rotated = Q.preapply_had_r(x * su, rotation_in).view(len(x), -1, 128)
         peak = rotated.abs().amax(dim=-1, keepdim=True)
         steps = torch.round(rotated * torch.where(peak > 0, 127.0 / peak, 0.0))
-        out = Q.preapply_had_r((steps * (peak / 127.0)).view(len(x), -1) @ wr, Q.had_n) * sv
+        out = Q.preapply_had_r((steps * (peak / 127.0)).view(len(x), -1) @ wr, rotation_out) * sv
         int8 = int8 + (out[:, :outputs] - y).square_().sum(dtype=torch.float64)
     if not float(total) > 0:
         raise ValueError("the held-out rows give no output to compare with")
@@ -1588,9 +1639,10 @@ def _batch_key(weight: torch.Tensor, quant_args: dict, codes: dict):
     keep = int(quant_args.get("fitq_keep", code.default_keep))
     device = torch.device(quant_args["devices"][0])
     k, n = weight.shape
-    if code is PLAIN8 or device.type != "cuda" or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128 or n % 128:
-        return None
-    return code.code_id, keep, k, n, str(device)
+    if (code is PLAIN8 or device.type != "cuda" or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128 or n % 128
+            or "rotation" not in quant_args):
+        return None              # alone: quantize_fitq refuses a matrix without its rotation
+    return code.code_id, keep, k, n, tuple(quant_args["rotation"]), str(device)
 
 
 def _ldlq_many(code, weights: list, Ls: list, keep: int):
@@ -1633,7 +1685,7 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
         entries[index] = None
         out[index] = quantize_fitq(weight, H_data, args, return_weight_q, verbose, codes=codes)
         del weight, H_data, args
-    for (code_id, keep, k, n, device), members in groups.items():
+    for (code_id, keep, k, n, _rotation, device), members in groups.items():
         code = CODES_BY_ID[code_id]
         budget = max_batch_bytes
         if budget is None:
@@ -1677,8 +1729,9 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
 
 
 @torch.no_grad()
-def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, seed: int = 787, sigma: float = 0.025,
-                        device="cuda:0", keep: int | None = None, codes: dict = FITQP_CODES):
+def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rotation: dict | tuple,
+                        seed: int = 787, sigma: float = 0.025, device="cuda:0", keep: int | None = None,
+                        codes: dict = FITQP_CODES):
     """Per-layer entry point: quantize a layer's projections to packed MC-FITQp tensors.
 
     weights:  {name: native weight [out, in]} (bf16 / fp16 / fp32); in must be a multiple of 128.
@@ -1686,10 +1739,12 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, seed
               may share one mapping object.
     bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
               4 -> fitq_t4, 6 -> fitq_t6, 8 -> fitq_plain8).
+    rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.
     codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `SYAV_CODES`).
     suh holds signs alone. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
-    suffixes are trellis, suh, svh, fitq, fitq_srow, exactly as an MCG / MUL1 tensor set plus the row scale."""
+    suffixes are trellis, suh, svh, fitq, fitq_srow: an MCG / MUL1 tensor set plus the row scale, with sign records
+    [width / R, R] that carry their rotation block width."""
     target = torch.device(device)
     packed, metrics = {}, {}
     for name, weight in weights.items():
@@ -1705,7 +1760,8 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, seed
                   "finalized": False, "single_use": True}
         code = code_for_width(K, codes)
         args = {"K": width_key(K), "seed": int(seed), "sigma_reg": float(sigma), "devices": [target],
-                "codebook": "fitq", "fitq_keep": int(code.default_keep if keep is None else keep)}
+                "codebook": "fitq", "fitq_keep": int(code.default_keep if keep is None else keep),
+                "rotation": tuple(rotation[name] if isinstance(rotation, dict) else rotation)}
         _, _, out = quantize_fitq(working, H_data, args, codes=codes)
         for suffix, tensor in out.items():
             packed[f"{name}.{suffix}"] = tensor.detach().cpu()

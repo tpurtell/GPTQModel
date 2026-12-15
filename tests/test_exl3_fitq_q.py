@@ -345,7 +345,7 @@ def test_q_codes_quantize_store_and_decode_cpu(table, bits, cid):
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(7600 + cid, n=128, rows=1024)
-    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32}
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 32}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
     # The FITQ quantizer body on the CPU (quantize_exl3's dispatch needs a CUDA stream): the codebook's own table
     # (FITQp) or the Q2 table.
@@ -371,18 +371,20 @@ def test_meta_storage_names_shared_width_code_by_declared_name():
 
     stored = {
         "p.trellis": {"shape": [8, 8, 32], "torch_dtype": "int16"},
-        "p.suh": {"shape": [128], "torch_dtype": "float16"},
-        "p.svh": {"shape": [128], "torch_dtype": "float16"},
+        "p.suh": {"shape": [1, 128], "torch_dtype": "float16"},
+        "p.svh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
         "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
     }
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         for declared in ("fitq_q3k2", "fitq_q2k2", "fitq_t2"):
             shell = cls(in_features=128, out_features=128, name="p",
-                        tensor_storage={"stored_tensors": stored, "codebook": declared})
+                        tensor_storage={"stored_tensors": stored, "codebook": declared,
+                                        "rotation": {"input": 128, "output": 128}})
             entry = shell.tensor_storage_entry()
             assert entry["codebook"] == declared and entry["bits_per_weight"] == 2
-        shell = cls(in_features=128, out_features=128, name="p", tensor_storage={"stored_tensors": stored})
+        shell = cls(in_features=128, out_features=128, name="p",
+                    tensor_storage={"stored_tensors": stored, "rotation": {"input": 128, "output": 128}})
         with pytest.raises(ValueError, match="cannot name the code"):
             shell.tensor_storage_entry()
 
@@ -402,9 +404,9 @@ def test_cuda_q_codes_quantize_projection_and_many(bits: int, cid: int):
     h0 = {"H": (x0.T @ x0).contiguous(), "count": 512, "finalized": False}
     h1 = {"H": (x1.T @ x1).contiguous(), "count": 512, "finalized": False}
 
-    p0, m0, e0 = glm5_core.quantize_projection(w0, h0, bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128)
-    p1, m1, e1 = glm5_core.quantize_projection(w1, h1, bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128)
-    many = glm5_core.quantize_projections([(w0, h0), (w1, h1)], bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128)
+    p0, m0, e0 = glm5_core.quantize_projection(w0, h0, bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128, rotation=(128, 128))
+    p1, m1, e1 = glm5_core.quantize_projection(w1, h1, bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128, rotation=(128, 128))
+    many = glm5_core.quantize_projections([(w0, h0), (w1, h1)], bits=bits, seed=787, sigma=0.025, device="cuda:0", codebook=cb_name, fitq_keep=128, rotation=(128, 128))
 
     assert int(p0["fitq"].item()) == cid and e0["bits"] == bits
     assert m0["hessian_metric_status"] == "ok" and 0.0 < m0["hessian_weighted_relative_error"] < 0.25

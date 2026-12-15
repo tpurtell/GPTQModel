@@ -408,7 +408,8 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     H = base["H"]
     p = {"weight": weight, "G": H.double() - base["reg"] * torch.eye(k, dtype=torch.float64)}
     new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
-                                                base["reg"], torch.ones(1, n, device=device), decode)
+                                                base["reg"], torch.ones(1, n, device=device), decode,
+                                                rotation_out=128)
     new, decoded = new.cpu(), decoded.cpu()
     before, after = _fitq_oracle(p, codes, srow), _fitq_oracle(p, codes, new)
     num = (codes.double() * (p["G"] @ weight.double())).sum(0)
@@ -421,7 +422,7 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     kept = ~changed & (expected != srow)                    # rounding the minimizer did not help these columns
     assert bool((_fitq_oracle(p, codes, expected)[kept] >= before[kept] * (1 - 1e-9)).all())
     assert torch.equal(decoded, decode(trellis, new))
-    again = F.refit_row_scales(weight, trellis, new, H, base["reg"], torch.ones(1, n), decode)
+    again = F.refit_row_scales(weight, trellis, new, H, base["reg"], torch.ones(1, n), decode, rotation_out=128)
     assert again[2] == 0 and again[1] is None and torch.equal(again[0], new)
 
 
@@ -440,13 +441,14 @@ def test_fitq_refit_is_judged_on_the_delivered_outputs(code):
         weight = (codes * 0.01 + 0.3 * 0.01 * codes.std() * torch.randn(k, n, generator=g)).float()
         sv = torch.ones(1, n)
         sv[:, 1:] = 0                                                       # one delivered output
-        new, decoded, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], sv, decode)
+        new, decoded, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], sv, decode,
+                                                    rotation_out=128)
 
         def delivered(scale):
             X = ((weight.double() - codes.double() * scale.double()) @ _rotation(n)) * (sv != 0)
             return float((X * (G @ X)).sum())
         per_column, _, columns = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], torch.ones(1, n),
-                                                     decode)
+                                                     decode, rotation_out=128)
         if accepted:
             kept += 1
             assert accepted == columns and torch.equal(new, per_column) and decoded is not None
@@ -469,11 +471,11 @@ def _row_case(n=384, dead=40, seed=3):
 
 
 def test_fitq_refit_does_not_depend_on_the_chunk_size(monkeypatch):
-    whole = F.refit_row_scales(*_row_case(), ROW_DECODE)
+    whole = F.refit_row_scales(*_row_case(), ROW_DECODE, rotation_out=128)
     seen, rotate = [], Q.blockwise_preapply_had_r_
     monkeypatch.setattr(F, "_REFIT_CHUNK_ELEMENTS", 1)
     monkeypatch.setattr(Q, "blockwise_preapply_had_r_", lambda x, size: (seen.append(x.shape[1]), rotate(x, size))[1])
-    chunked = F.refit_row_scales(*_row_case(), ROW_DECODE)
+    chunked = F.refit_row_scales(*_row_case(), ROW_DECODE, rotation_out=128)
     assert set(seen) == {128} and len(seen) == 6               # two matrices per rotation block, never the whole width
     assert chunked[2] == whole[2] > 0 and torch.equal(chunked[0], whole[0]) and torch.equal(chunked[1], whole[1])
 
@@ -481,7 +483,7 @@ def test_fitq_refit_does_not_depend_on_the_chunk_size(monkeypatch):
 def test_fitq_refit_counts_against_the_serialized_scale():
     """Row scales that are not FP16 yet: the baseline is their cast, so a column whose cast is kept is not accepted."""
     weight, trellis, srow, H, reg, sv = _row_case(dead=0)
-    new, _, accepted = F.refit_row_scales(weight, trellis, srow, H, reg, sv, ROW_DECODE)
+    new, _, accepted = F.refit_row_scales(weight, trellis, srow, H, reg, sv, ROW_DECODE, rotation_out=128)
     assert accepted == int((new != F.fp16_round(srow)).sum())
 
 
@@ -507,7 +509,8 @@ def test_the_fitq_refit_moves_no_scale_outside_its_factor_range():
     srow = torch.full((n,), 2.0 ** -7)
     weight = (codes * best * srow).float()
     G = base["H"].double() - base["reg"] * torch.eye(128, dtype=torch.float64)
-    new, _, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], torch.ones(1, n), ROW_DECODE)
+    new, _, accepted = F.refit_row_scales(weight, trellis, srow, base["H"], base["reg"], torch.ones(1, n), ROW_DECODE,
+                                          rotation_out=128)
     factor = (new / srow).reshape(-1, 4)
     assert accepted == n
     for column, expected in enumerate((0.8, 0.9, 1.1, 1.25)):
@@ -539,7 +542,7 @@ def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypat
     weight = torch.randn(k, n, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)][:, None]
 
     def encode():
-        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8}
+        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 8}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
         _, _, packed = F.quantize_fitq(weight.clone(), H, args, False, codes=FITQ_TABLES[table])
         return packed, args["error_metrics"]
@@ -571,7 +574,7 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
     raw = {"H": (acts.T @ acts).float(), "count": 2048}
 
     def encode():
-        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 16,
+        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 16,
                 "fitq_input_scales": True}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
         _, _, packed = F.quantize_fitq(weight.clone(), H, args, False)
@@ -623,7 +626,7 @@ def test_fitq_refit_never_takes_a_step_below_zero(negative, accepted):
     reg = 0.25
     H = torch.diag(G + reg)
     new, decoded, kept = F.refit_row_scales(weight, None, torch.ones(n), H, reg, torch.ones(1, n),
-                                            decode=lambda trellis, srow: codes * srow.float())
+                                            decode=lambda trellis, srow: codes * srow.float(), rotation_out=128)
     assert kept == accepted and (decoded is None) == (not accepted)
     if accepted:
         assert torch.equal(new, torch.full((n,), 1.2).half().float())
@@ -643,7 +646,7 @@ def _quantize(weight, raw, codebook, bits, table="fitqp", **options):
     """One matrix through quantize_exl3 (every codebook, the markerless 3INST included), or for a FITQ table other
     than the codebook's own through fitq.quantize_fitq(codes=...): (packed, metrics)."""
     args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": [torch.device("cuda:0")], "codebook": codebook,
-            "apply_out_scales": None, **options}
+            "apply_out_scales": None, **({"rotation": (128, 128)} if codebook == "fitq" else {}), **options}
     H_data = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
     if table == "fitqp":
         _, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=False)
@@ -662,7 +665,8 @@ def _decode(packed, codebook):
         codes = torch.empty(packed["suh"].numel(), packed["svh"].numel(), dtype=torch.float16, device="cuda")
         Q.ext.reconstruct(codes, trellis, trellis.shape[-1] // 16, codebook == "mcg", codebook == "mul1")
     left, right = (_rotation(size).cuda() for size in codes.shape)
-    return packed["suh"].cuda().double()[:, None] * (left @ codes.double() @ right) * packed["svh"].cuda().double()
+    suh, svh = (packed[key].cuda().double().flatten() for key in ("suh", "svh"))
+    return suh[:, None] * (left @ codes.double() @ right) * svh
 
 
 def _relative_error(restored, weight, raw):

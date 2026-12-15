@@ -216,9 +216,11 @@ class ExllamaV3Linear(nn.Module):
         if (inputs != self.in_features or outputs not in (self.out_features, padded_outputs)
                 or outputs < self.out_features):
             raise ValueError(f"EXL3 module `{self.name}` storage differs from logical dimensions")
+        # FITQ sign records are [width / R, R] (they carry the rotation block width R); the classic ones are flat.
+        flat = stored_codebook(self).marker_suffix != "fitq"
         for suffix, expected in (("suh", inputs), ("svh", outputs)):
             scale = getattr(self, suffix, None)
-            if scale is not None and tuple(scale.shape) != (expected,):
+            if scale is not None and (scale.numel() != expected or scale.ndim != (1 if flat else 2)):
                 raise ValueError(f"EXL3 module `{self.name}` has invalid {suffix} geometry")
         return inputs, outputs
 
@@ -245,11 +247,12 @@ class ExllamaV3Linear(nn.Module):
         Metadata export may explicitly allow meta buffers; runtime validation may not."""
         if stored_codebook(self).marker_suffix != "fitq":
             return None
-        from ..exllamav3.modules.quant.exl3_lib.fitq import validate_fitq_tensors
+        from ..exllamav3.modules.quant.exl3_lib.fitq import storage_rotation, validate_fitq_tensors
 
         tensors = {key: getattr(self, key, None) for key in self._exl3_buffer_names}
         return validate_fitq_tensors(tensors, name=self.name, allow_meta=allow_meta,
-                                     declared=self.tensor_storage.get("codebook"))
+                                     declared=self.tensor_storage.get("codebook"),
+                                     rotation=storage_rotation(self.tensor_storage))
 
     def _ensure_inner(self) -> "LinearEXL3":
         trellis = getattr(self, "trellis", None)
@@ -409,6 +412,9 @@ class ExllamaV3Linear(nn.Module):
             entry["mul1_multiplier"] = mul1_multiplier
 
         if fitq_code is not None:
+            from ..exllamav3.modules.quant.exl3_lib.fitq import fitq_rotation, rotation_record
+
             entry["codebook"] = fitq_code.name
+            entry["rotation"] = rotation_record(fitq_rotation({"suh": self.suh, "svh": self.svh}))
 
         return entry

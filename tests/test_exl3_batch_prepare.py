@@ -173,7 +173,7 @@ def test_fitq_uses_batched_private_factors(scales):
     extra = {} if scales == "unit" else dict(fitq_input_scales=True)
 
     def arguments():
-        return [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True, **extra) for _ in inputs]
+        return [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True, rotation=(128, 128), **extra) for _ in inputs]
     code = fitq.code_for_width(3)
     captures, args = [_capture(torch.eye(128)) for _ in inputs], arguments()
     states = [fitq._fitq_prepare(w.clone(), d, a, code, defer_factor=True) for w, d, a in zip(inputs, captures, args)]
@@ -265,12 +265,12 @@ def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
 
     # Admit the Torch CPU encoder to the same chunk path as the native CUDA encoder.
     if device == "cpu":
-        monkeypatch.setattr(fitq, "_batch_key", lambda w, a, codes: (4, 2, 128, 128, "cpu"))
+        monkeypatch.setattr(fitq, "_batch_key", lambda w, a, codes: (4, 2, 128, 128, (128, 128), "cpu"))
     gen = torch.Generator().manual_seed(53)
     weights = torch.randn(2, 128, 128, generator=gen).to(device)
     captures = [_capture(torch.eye(128, device=device)) for _ in weights]
     captures[1]["H"][0, 0] = -1
-    args = [dict(K=4, devices=[device], seed=7, batch_ldl=True, fitq_keep=2) for _ in captures]
+    args = [dict(K=4, devices=[device], seed=7, batch_ldl=True, fitq_keep=2, rotation=(128, 128)) for _ in captures]
     results = fitq.quantize_fitq_many(list(zip(weights, captures, args)), max_batch_bytes=1 << 22)
     for index, (_, _, packed) in enumerate(results):
         assert args[index]["q_fallback"] == bool(index)

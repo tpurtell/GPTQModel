@@ -277,7 +277,7 @@ ROUND_TRIP_BARS = {2: (5e-2, 3.5e-1), 2.5: (2.5e-2, 1.6e-1), 3: (1.2e-2, 9e-2)}
 @pytest.mark.parametrize("bits", [2, 2.5, 3])
 def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     W, raw = _synthetic(n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, device="cpu", keep=64, codes=SYAV)
+    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, rotation=(128, 128), device="cpu", keep=64, codes=SYAV)
     assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tensors["trellis"].shape == (8, 8, 16 * bits) and tensors["trellis"].dtype == torch.int16
@@ -358,7 +358,7 @@ def test_registry_widths_and_validation():
     assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
     assert fitq.marker(2.5) == ("fitq", 25) and fitq.tile_width(2.5) == 40
     W, raw = _synthetic(seed=3, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, device="cpu", keep=16, codes=SYAV)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, rotation=(128, 128), device="cpu", keep=16, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert F.validate_fitq_tensors(tensors) is SYAV[2]
     # the same 32-int16 tiles under a Q marker are a Q code: the marker, not the width, names the code
@@ -391,7 +391,7 @@ def test_t2p5_end_to_end_through_the_core_and_module_readers():
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(seed=5, n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, device="cpu", keep=32)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, rotation=(128, 128), device="cpu", keep=32)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == 25
     assert metrics["p"]["codebook"] == "fitq_t2p5" and metrics["p"]["fitq_keep"] == 32
@@ -602,7 +602,7 @@ def test_cuda_ldlq_kernel_equals_torch_rule_and_lockstep(bits):
         assert torch.equal(q, q1) and torch.equal(trellis, t1) and torch.equal(srow, s1)
         assert torch.equal(q, q2) and torch.equal(trellis, t2) and torch.equal(srow, s2)
     W, raw = _synthetic(n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, device="cuda:0", keep=64, codes=SYAV)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, rotation=(128, 128), device="cuda:0", keep=64, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert F.validate_fitq_tensors(tensors) is SYAV[bits]
     assert metrics["p"]["hessian_weighted_relative_error"] < ROUND_TRIP_BARS[bits][0]

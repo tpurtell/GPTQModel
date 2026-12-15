@@ -52,6 +52,10 @@ class Codebook:
     marker_suffix: str | None = None
     #: Suffixes of the other tensors this codebook adds to a packed set.
     extra_suffixes: tuple[str, ...] = ()
+    #: Whether each matrix states its rotation: ``quant_args["rotation"]`` (the input and output Hadamard block
+    #: widths) is required, and the sign records are ``[width / R, R]``, carrying the block width. False: the
+    #: classic layout, flat ``[width]`` signs that imply 128 x 128 (no rotation argument taken).
+    states_rotation: bool = False
 
     def supports(self, bits: int) -> bool:
         """Whether this codebook can encode ``bits`` bits per weight."""

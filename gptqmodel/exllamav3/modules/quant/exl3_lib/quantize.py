@@ -28,7 +28,8 @@ from .host_memory import exl3_host_reservation
 from .refit import PLAIN_PREFIX, plain_scales_requested, refit_exl3_scales, scale_refit_iterations
 
 
-# Constant
+# The classic EXL3 layout (MCG / MUL1 / 3INST) rotates in 128 x 128 Hadamard blocks: its packed tensors imply it. FITQ
+# states its rotation per matrix instead (``quant_args["rotation"]``, ``rotation_of``).
 had_k, had_n = 128, 128
 
 EXL3_HESSIAN_NUMERICAL_CONTRACT = "signed-block-hadamard-congruence-fp64-v1"
@@ -487,27 +488,85 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
     return quantized_tiles, quantized_idx
 
 
+# Every rotation is a Sylvester Hadamard block of a power-of-two width R >= 128. Sylvester's construction gives
+# H_R = H_(R/128) kron H_128, so one block is applied as the H128 rotation of each 128-wide slice (exactly the classic
+# arithmetic) followed by an (R/128)-point mix across those slices: O(128 + R/128) per value instead of the O(R) of a
+# dense R x R product, and at R = 128 no mix at all, so the 128 rotation stays byte-identical. A kernel can apply it
+# the same way (its H128 stage, then the cross-slice butterfly).
+ROTATION_BASE = 128
+
+
+def rotation_width(width: int, rotation) -> int:
+    """A rotation block width checked against the axis it rotates: a power of two, at least 128, dividing ``width``."""
+    if (isinstance(rotation, bool) or not isinstance(rotation, int) or rotation < ROTATION_BASE
+            or rotation & (rotation - 1) or width % rotation):
+        raise ValueError(f"a Hadamard rotation block is a power of two >= {ROTATION_BASE} that divides the rotated "
+                         f"width {width}, not {rotation!r}")
+    return rotation
+
+
+def rotation_of(quant_args: dict, k: int, n: int | None = None) -> tuple[int, int | None]:
+    """The (input, output) rotation block widths of one [k, n] matrix: ``quant_args["rotation"]`` when the caller
+    states it (FITQ always does), else the classic H128 x H128 (``had_k``, ``had_n``). ``n`` None checks the input
+    width only (the Hessian's congruence)."""
+    rotation = quant_args.get("rotation", (had_k, had_n))
+    if not isinstance(rotation, (tuple, list)) or len(rotation) != 2:
+        raise ValueError(f"rotation is an (input, output) pair of block widths, not {rotation!r}")
+    return rotation_width(k, rotation[0]), None if n is None else rotation_width(n, rotation[1])
+
+
+def _mix_slices_(x: torch.Tensor, had_dim: int, *, right: bool) -> None:
+    """The cross-slice stage of an R-wide rotation, in place, after the H128 stage (``had_dim`` = R)."""
+    m = rotation_width(x.shape[1] if right else x.shape[0], had_dim) // ROTATION_BASE
+    if m == 1:
+        return
+    k, n = x.shape
+    mix = get_hadamard_dt(m, x.device, x.dtype, 1 / math.sqrt(m))
+    # H_m is symmetric, so the left and the right product are the same mix over the slice index.
+    view = x.view(k * (n // had_dim), m, ROTATION_BASE) if right else x.view(k // had_dim, m, ROTATION_BASE * n)
+    view.copy_(torch.matmul(mix, view))
+
+
 def preapply_had_l(x: torch.Tensor, had_dim):
     k, n = x.shape
+    rotation_width(k, had_dim)
     x_dtype = x.dtype
     x = x.to(torch.float)
-    had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x = (had @ x.view(-1, had_dim, n)).view(k, n)
+    had = get_hadamard_dt(ROTATION_BASE, x.device, x.dtype, 1 / math.sqrt(ROTATION_BASE))
+    x = (had @ x.view(-1, ROTATION_BASE, n)).view(k, n)
+    _mix_slices_(x, had_dim, right=False)
     x = x.to(x_dtype)
     return x
 
 
 def preapply_had_r(x: torch.Tensor, had_dim):
     k, n = x.shape
+    rotation_width(n, had_dim)
     x_dtype = x.dtype
     x = x.to(torch.float)
-    had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x = (x.view(k, -1, had_dim) @ had).view(k, n)
+    had = get_hadamard_dt(ROTATION_BASE, x.device, x.dtype, 1 / math.sqrt(ROTATION_BASE))
+    x = (x.view(k, -1, ROTATION_BASE) @ had).view(k, n)
+    _mix_slices_(x, had_dim, right=True)
     x = x.to(x_dtype)
     return x
 
 
 def blockwise_preapply_had_l_(x: torch.Tensor, had_dim):
+    k, n = x.shape
+    rotation_width(k, had_dim)
+    _blockwise_had128_l_(x)
+    _mix_slices_(x, had_dim, right=False)
+
+
+def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
+    k, n = x.shape
+    rotation_width(n, had_dim)
+    _blockwise_had128_r_(x)
+    _mix_slices_(x, had_dim, right=True)
+
+
+def _blockwise_had128_l_(x: torch.Tensor):
+    had_dim = ROTATION_BASE
     k, n = x.shape
     assert k % had_dim == 0
     assert x.dtype in (torch.float32, torch.float64)
@@ -528,7 +587,8 @@ def blockwise_preapply_had_l_(x: torch.Tensor, had_dim):
         x[start:end, :] = block_transformed
 
 
-def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
+def _blockwise_had128_r_(x: torch.Tensor):
+    had_dim = ROTATION_BASE
     k, n = x.shape
     assert n % had_dim == 0
     assert x.dtype in (torch.float32, torch.float64)
@@ -1042,8 +1102,9 @@ def regularize_and_transform_hessian_(
     # ``diagonal()`` is a view, so this avoids the index tensors and the
     # gather/scatter pair that advanced indexing performs.
     transformed.diagonal().add_(regularization)
-    blockwise_preapply_had_r_(transformed, had_k)
-    blockwise_preapply_had_l_(transformed, had_k)
+    rotation, _ = rotation_of(quant_args, H.shape[0])
+    blockwise_preapply_had_r_(transformed, rotation)
+    blockwise_preapply_had_l_(transformed, rotation)
     restore_hessian_symmetry_(transformed, quant_args)
     if quant_args["hessian_symmetry_restoration"] != EXL3_HESSIAN_SYMMETRY_CONTRACT:
         raise RuntimeError("EXL3 FP64 Hessian symmetry contract was not recorded")
@@ -1130,9 +1191,16 @@ def _batch_congruence(captures, scales, arguments):
     H.mul_(su.mT).mul_(su)
     H.diagonal(dim1=-2, dim2=-1).add_(addends[:, None])
     batch, n, _ = H.shape
-    had = get_hadamard_dt(had_k, H.device, H.dtype, 1 / math.sqrt(had_k))
-    H = (H.view(-1, had_k) @ had).view(-1, had_k, n)
-    H = (had @ H).view(batch, n, n)
+    rotations = {rotation_of(args, n)[0] for args in arguments}
+    if len(rotations) != 1:
+        raise ValueError(f"one batched Hessian congruence takes one input rotation, not {sorted(rotations)}")
+    rotation, = rotations
+    had = get_hadamard_dt(ROTATION_BASE, H.device, H.dtype, 1 / math.sqrt(ROTATION_BASE))
+    H = (H.view(-1, ROTATION_BASE) @ had).view(batch, n, n)
+    # The same order as the one-matrix congruence: the right rotation whole, then the left.
+    _mix_slices_(H.view(batch * n, n), rotation, right=True)
+    H = (had @ H.view(-1, ROTATION_BASE, n)).view(batch, n, n)
+    _mix_slices_(H.view(batch * n, n), rotation, right=False)      # blocks of rows never cross two matrices
     corrections = _symmetrize_(H)
     for args, correction, addend in zip(arguments, corrections.tolist(), addends.tolist()):
         _record_symmetry(args, H.dtype, correction)
@@ -1173,7 +1241,7 @@ def _prefactor_private(captures, scales, arguments):
         return
     for i, (H, L) in zip(eligible, pairs):
         captures[i].update(H=H, L=L, finalized=True, su_scale=None, q_fallback=L is None,
-                           _cached_q_fallback=L is None)
+                           _cached_q_fallback=L is None, rotation=rotation_of(arguments[i], H.shape[0])[0])
 
 
 def _normalize_su_for_hessian(
@@ -1322,8 +1390,13 @@ def finalize_capture_H(
     with _capture_H_lock(H_data):
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
         raw_q_fallback = bool(H_data.get("raw_q_fallback", H_data["q_fallback"]))
+        rotation, _ = rotation_of(quant_args, H_data["H"].shape[0])
 
         if H_data["finalized"]:
+            # A capture finalized without a record predates stated rotations: it was conjugated at H128.
+            if H_data.get("rotation", had_k) != rotation:
+                raise ValueError(f"this Hessian was finalized for a {H_data.get('rotation', had_k)}-wide input "
+                                 f"rotation, not {rotation}")
             cached_q_fallback = bool(H_data.get("_cached_q_fallback", H_data["q_fallback"]))
             cached_scale = H_data.get("su_scale")
 
@@ -1432,6 +1505,7 @@ def finalize_capture_H(
             H_data["_hessian_meta"] = _snapshot_hessian_meta(quant_args)
 
         H_data["finalized"] = True
+        H_data["rotation"] = rotation
         H_data["raw_q_fallback"] = raw_q_fallback
         H_data["_cached_q_fallback"] = q_fallback
         # Keep raw capture fallback isolated from projection-specific effective-energy
@@ -2519,6 +2593,9 @@ def _prepare_trellis_chunk(entries, pb=None, verbose=False, swap_to_device=None,
 
 def _rotate_trellis(weight, H_data, quant_args, pb, *, verbose, swap_to_device):
     codebook = codebook_for_quant_args(quant_args)
+    if "rotation" in quant_args:
+        raise ValueError(f"EXL3 codebook `{codebook.name}` stores no rotation record: its layout implies the "
+                         "128 x 128 rotation, so it takes no rotation argument")
 
     assert weight.dtype == torch.float
     tiles_k = weight.shape[0] // 16

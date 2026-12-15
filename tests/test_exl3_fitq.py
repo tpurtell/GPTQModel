@@ -230,7 +230,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     W, raw = _synthetic()
     keep = 1024 if device != "cpu" else 256
-    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, device=device, keep=keep)
+    packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, rotation=(128, 128), device=device, keep=keep)
     assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
@@ -254,7 +254,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
 
 def _packed(bits, seed=3):
     W, raw = _synthetic(seed=seed, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, device="cpu", keep=64)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, bits, rotation=(128, 128), device="cpu", keep=64)
     return {k.split(".", 1)[1]: v for k, v in packed.items()}
 
 
@@ -282,19 +282,21 @@ def test_fitq_storage_entry_meta_shell(bits):
     # not fabricated materialized quantized values.
     stored_tensors = {
         "p.trellis": {"shape": [8, 8, F.FITQP_CODES[bits].tile_width], "torch_dtype": "int16"},
-        "p.suh": {"shape": [128], "torch_dtype": "float16"},
-        "p.svh": {"shape": [128], "torch_dtype": "float16"},
+        "p.suh": {"shape": [1, 128], "torch_dtype": "float16"},
+        "p.svh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
         "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
     }
-    # The storage map names the code (32- and 48-int16 tiles are shared by SyAv and Q codes).
+    # The storage map names the code (32- and 48-int16 tiles are shared by SyAv and Q codes) and the rotation.
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         layer = cls(in_features=128, out_features=128, name="p",
-                    tensor_storage={"stored_tensors": stored_tensors, "codebook": F.FITQP_CODES[bits].name})
+                    tensor_storage={"stored_tensors": stored_tensors, "codebook": F.FITQP_CODES[bits].name,
+                                    "rotation": {"input": 128, "output": 128}})
         entry = layer.tensor_storage_entry()
         assert entry["stored_tensors"] == stored_tensors
         assert entry["bits_per_weight"] == bits
         assert entry["codebook"] == F.FITQP_CODES[bits].name
+        assert entry["rotation"] == {"input": 128, "output": 128}
         with pytest.raises(ValueError, match="not materialized"):
             F.validate_fitq_tensors(dict(layer.named_buffers()))
         # Every metadata part is still subject to dtype and shape checks.
@@ -398,7 +400,10 @@ def _malformed():
         "suh nan": edit("suh", poke(0, float("nan"))),
         "suh inf": edit("suh", poke(0, float("inf"))),
         "suh dtype": edit("suh", lambda x: x.float()),
-        "suh shape": edit("suh", lambda x: x[:-16]),
+        "suh shape": edit("suh", lambda x: x[:, :-16]),
+        "suh flat": edit("suh", lambda x: x.flatten()),
+        "suh block 64": edit("suh", lambda x: x.reshape(-1, 64)),
+        "svh flat": edit("svh", lambda x: x.flatten()),
         "svh scale": edit("svh", poke(0, 2.0)),
         "svh dtype": edit("svh", lambda x: x.float()),
         "trellis dtype": edit("trellis", lambda x: x.to(torch.int32)),
@@ -446,7 +451,7 @@ def test_native_linear_wide_forward_checks_the_declared_code():
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
 
     W, raw = _synthetic(seed=3, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, device="cpu", keep=8, codes=F.SYAV_CODES)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, rotation=(128, 128), device="cpu", keep=8, codes=F.SYAV_CODES)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert F.validate_fitq_tensors(tensors) is F.T3
     native = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
@@ -461,7 +466,7 @@ def test_torch_linear_revalidates_when_the_declared_code_changes():
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
 
     W, raw = _synthetic(seed=3, n=128, rows=1024)
-    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, device="cpu", keep=8, codes=F.SYAV_CODES)
+    packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 3, rotation=(128, 128), device="cpu", keep=8, codes=F.SYAV_CODES)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     assert layer._validate_fitq() is F.T3                                  # cached
@@ -481,7 +486,7 @@ def test_input_scales_are_a_bool_option_and_never_reach_the_encode_as_nan():
 
 @pytest.mark.parametrize("option", ["refit_scales", "plain_scales"])
 def test_fitq_refuses_the_refit_options_of_the_other_codebooks(option):
-    args = {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8, option: 1}
+    args = {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 8, option: 1}
     H = {"H": torch.eye(128), "count": 64, "finalized": False, "single_use": True}
     with pytest.raises(ValueError, match="FITQ always refits"):
         F.quantize_fitq(torch.randn(128, 128), H, args, False)
@@ -493,7 +498,7 @@ def test_fitq_refuses_a_hessian_finalized_with_another_matrix_suh():
     g = torch.Generator().manual_seed(4)
     A, B = (torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[:, None] for _ in range(2))
     X = torch.randn(512, 128, generator=g)
-    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 8,
+    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 8,
                     "fitq_input_scales": True}
     H = {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}
     F.quantize_fitq(A.clone(), H, args(), False)
@@ -518,7 +523,7 @@ def test_fitq_is_a_registry_codebook():
     from gptqmodel.quantization.config import EXL3Config
 
     fitq = cb.get_codebook("fitq")
-    assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq"}) is fitq
+    assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq", "rotation": (128, 128)}) is fitq
     assert (fitq.marker_suffix, fitq.extra_suffixes) == ("fitq", ("fitq_srow",))
     assert [bits for bits in range(10) if fitq.supports(bits)] == [2, 3, 4, 6, 8] and not fitq.supports(True)
     assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_q3k2", "fitq_q3k3", "fitq_t4", "fitq_t6", "fitq_plain8"]
@@ -528,7 +533,7 @@ def test_fitq_is_a_registry_codebook():
         written = _packed(bits)["fitq"]
         assert marker.dtype == written.dtype and marker.shape == written.shape and int(marker) == int(written)
     with pytest.raises(ValueError, match="does not support K=5"):
-        quantize_exl3(torch.zeros(128, 128), {}, {"K": 5, "devices": ["cpu"], "codebook": "fitq"}, False)
+        quantize_exl3(torch.zeros(128, 128), {}, {"K": 5, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128)}, False)
     with pytest.raises(ValueError, match="must name a codebook"):
         cb.codebook_for_quant_args({"K": 4, "fitq": True})
 
@@ -822,7 +827,7 @@ def test_normalized_input_scales_are_unit_rms_fp16_with_live_floor():
 
 def _quantize_with(W, raw, bits, **extra):
     # The FITQ quantizer body on the CPU (quantize_exl3's dispatch needs a CUDA stream).
-    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 32,
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 32,
             **extra}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
     _, _, packed = F.quantize_fitq(W.T.contiguous(), H, args, False)
@@ -841,7 +846,7 @@ def test_suh_holds_signs_alone_unless_input_scales_are_asked_for(bits):
     assert bool((signs["suh"].abs() == 1).all())
     assert (sign_metrics["fitq_input_scales"], own_metrics["fitq_input_scales"]) == (False, True)
     assert torch.equal(own["suh"].float().sign(), signs["suh"].float())
-    assert torch.equal(own["suh"].float().abs(), F._normalized_input_scales(F.input_scales(W.T)))
+    assert torch.equal(own["suh"].float().abs().flatten(), F._normalized_input_scales(F.input_scales(W.T)))
     H = (raw["H"] / raw["count"]).double()
     for packed, metrics in ((signs, sign_metrics), (own, own_metrics)):
         dW = reconstruct_exl3_tensors(packed, device="cpu").T.double() - W.double()
@@ -860,7 +865,7 @@ def test_held_out_errors_match_a_row_by_row_oracle(bits, scales):
     W, inputs = W[:200], W.shape[1]                                            # stored with 256 outputs
     working = torch.zeros(inputs, 256)
     working[:, :200] = W.T
-    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "fitq_keep": 16,
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 16,
             "fitq_input_scales": scales}
     H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
     _, _, packed = F.quantize_fitq(working, H, args, False)
@@ -873,16 +878,17 @@ def test_held_out_errors_match_a_row_by_row_oracle(bits, scales):
     hadamard /= math.sqrt(128)
     wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], F.code_for_width(bits)).double()
     dense = reconstruct_exl3_tensors(packed, device="cpu").double()
+    suh, svh = packed["suh"].double().flatten(), packed["svh"].double().flatten()
     num, num8, den = 0.0, 0.0, 0.0
     for row in rows.double():
         want = W.double() @ row
         got = torch.zeros(256, dtype=torch.float64)
         for block in range(inputs // 128):
             part = slice(128 * block, 128 * block + 128)
-            v = hadamard @ (row[part] * packed["suh"][part].double())
+            v = hadamard @ (row[part] * suh[part])
             scale = v.abs().max() / 127
             got += (torch.round(v / scale) * scale) @ wr[part]
-        got = torch.cat([hadamard @ got[:128], hadamard @ got[128:]]) * packed["svh"].double()
+        got = torch.cat([hadamard @ got[:128], hadamard @ got[128:]]) * svh
         num += float(((row @ dense)[:200] - want).square().sum())
         num8 += float((got[:200] - want).square().sum())
         den += float(want.square().sum())
@@ -920,8 +926,9 @@ def test_the_projection_entry_checks_the_fitq_options():
     raw = {"H": torch.eye(128), "count": 8, "finalized": False}
 
     def stage(codebook="fitq", **options):
+        rotation = {"rotation": (128, 128)} if codebook == "fitq" else {}
         return glm5_core._projection_inputs(weight, raw, bits=4, seed=1, sigma=.025, device="cpu", codebook=codebook,
-                                            apply_out_scales=None, fitq_keep=None, **options)[2]
+                                            apply_out_scales=None, fitq_keep=None, **rotation, **options)[2]
     for bad in (dict(fitq_input_scales=torch.ones(128)), dict(fitq_input_scales=1),
                 dict(codebook="mul1", fitq_input_scales=True)):
         with pytest.raises(ValueError, match="fitq_input_scales is a bool"):
