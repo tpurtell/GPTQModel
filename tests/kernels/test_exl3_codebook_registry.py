@@ -407,7 +407,10 @@ def write_goldens() -> None:
     from safetensors.torch import save_file
 
     from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize
+    from gptqmodel.utils.tf32 import TF32_OFF, cuda_matmul_uses_tf32
 
+    if cuda_matmul_uses_tf32():
+        raise ValueError(f"goldens need IEEE FP32 products, as the encoders do: {TF32_OFF}")
     cases, tensors = {}, {}
     for codebook, bits in CASES:
         packed, record = run_case(quantize, codebook, bits, quant_args_for(codebook, bits, torch.device("cuda:0")))
@@ -418,6 +421,14 @@ def write_goldens() -> None:
     save_file(tensors, str(tensor_path))
     json_path.write_text(json.dumps({"host_class": host_class(), "cases": cases}, indent=2, sort_keys=True) + "\n")
     print(f"wrote {json_path} and {tensor_path}")
+
+
+def test_write_goldens_refuses_tf32(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys.modules[__name__], "GOLDEN_DIR", tmp_path)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    with pytest.raises(ValueError, match="turn TF32 off"):
+        write_goldens()
+    assert not any(tmp_path.iterdir())
 
 
 if __name__ == "__main__":
