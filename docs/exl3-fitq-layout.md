@@ -10,15 +10,16 @@ normative for the quantizer in this repository and for any engine that reads its
 One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`), reads and writes these tensors:
 
 - It reads every code above by its marker (section 2.1), whichever code table wrote it.
-- It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_t6` at 6
-  and `fitq_plain8` at 8; `suh` can carry input-channel scales (section 5).
-- The Q2 codes (`fitq_q2k2`, `fitq_q2k3`), the second 6-bit code `fitq_q4k6` and the SyAv `fitq_t2` / `fitq_t3` are
-  written only through `fitq.quantize_fitq(..., codes=Q2_CODES / Q4_CODES / SYAV_CODES)`; earlier versions wrote SyAv
-  at 2 and 3 bits.
+- It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_t4` at 4, `fitq_q4k6`
+  at 6 and `fitq_plain8` at 8; `suh` can carry input-channel scales (section 5).
+- The Q2 codes (`fitq_q2k2`, `fitq_q2k3`), the first 6-bit code `fitq_t6` and the SyAv `fitq_t2` / `fitq_t3` are
+  written only through `fitq.quantize_fitq(..., codes=Q2_CODES / T6_CODES / SYAV_CODES)`. Earlier versions wrote SyAv
+  at 2 and 3 bits and `fitq_t6` at 6; the decoder here still reads both by their marker.
 
 FITQ is the code family of <https://github.com/Morrowmake/fitq> (Apache-2.0; spec `FORMAT.md`, CC BY 4.0). Only its
 code math is used here: the value functions (`FORMAT.md` §6.2, §6.3), the value arithmetic (§6.7) and `plain8`
-(§5.2).
+(§5.2). The definition of `fitq_q4k6` (its value function, `3*c + 4*f`, centre and unit) is FITQ's too, under the same
+license.
 FITQ's `.fitq` container, its row-major tile order and its large input Hadamard blocks are **not** used.
 
 ## 1. What stays the same as an MCG / MUL1 EXL3 tensor
@@ -80,16 +81,16 @@ its **code id**:
 | `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 | `fitq` |
 | `fitq_t3` | 3 | 12 | 48 | 24 | 3 | `codes=SYAV_CODES` |
 | `fitq_t4` | 4 | - | 64 | 32 | 4 | `fitq` |
-| `fitq_t6` | 6 | - | 96 | 48 | 6 | `fitq` |
-| `fitq_q4k6` | 6 | - | 96 | 48 | 1046 | `codes=Q4_CODES` |
+| `fitq_t6` | 6 | - | 96 | 48 | 6 | `codes=T6_CODES` |
+| `fitq_q4k6` | 6 | - | 96 | 48 | 1046 | `fitq` |
 | `fitq_plain8` | 8 | - | 128 | 64 | 8 | `fitq` |
 
 - The SyAv and split code ids are `K` for an integer rate and `10*K` otherwise (`fitq_t2p5`: 25). The Q code ids
   are `1000 + 10*v + K` for value function Qv (sections 3.5 and, for `fitq_q4k6`, 3.2). No two codes share an id.
 - **Tile widths are shared**: 32 int16 is `fitq_t2`, `fitq_q2k2` or `fitq_q3k2`; 48 is `fitq_t3`, `fitq_q2k3` or
-  `fitq_q3k3`; 96 is `fitq_t6` or `fitq_q4k6`. A reader maps the marker to the code with this table and checks `trellis.shape[-1] == 16*K`; it
-  must never derive the code from the width. Metadata without a materialized marker names the code by its
-  `tensor_storage` code name. A width of 40 is legal only with marker 25, and marker 25 only with width 40.
+  `fitq_q3k3`; 96 is `fitq_t6` or `fitq_q4k6`. A reader maps the marker to the code with this table and checks
+  `trellis.shape[-1] == 16*K`; it must never derive the code from the width. Metadata without a materialized marker
+  names the code by its `tensor_storage` code name. A width of 40 is legal only with marker 25, and marker 25 only with width 40.
 - Metadata carries the rate as a number: a `fitq_t2p5` module's `tensor_storage` entry has `"codebook":
   "fitq_t2p5"` and `bits` 2.5, and a checkpoint whose routed experts are `fitq_t2p5` declares `bits` 2.5.
 - An engine that keys widths by an integer (decoder tiers, kernel tables, package names) uses the code id; tile

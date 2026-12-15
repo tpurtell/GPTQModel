@@ -11,9 +11,12 @@
 # fitq/format/specs/{t2,t2p5,t3}/spec.py. The CUDA encoders are the vendored
 # gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6, q4k6), fitq_split_beam.cu (Q codes) and fitq_syav.cu (SyAv).
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, t6 and plain8. `suh` holds
+# The 6-bit code q4k6 is FITQ's as well (same project and license): its value function, value arithmetic 3 c + 4 f, centre
+# and unit.
+#
+# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, q4k6 and plain8. `suh` holds
 # signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
-# scores an encode on held-out rows. The SyAv, Q2 and Q4 tables encode through `codes`.
+# scores an encode on held-out rows. The SyAv, Q2 and t6 tables encode through `codes`.
 #
 # Each matrix states its rotation: the caller passes the input and output Hadamard block widths
 # (`quant_args["rotation"]`, powers of two >= 128 dividing the width), and the sign records carry them as their row
@@ -119,10 +122,10 @@ Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
 CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, T4, T6, Q4K6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
-# Q4_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 4: T4, 6: T6, 8: PLAIN8}
+# T6_CODES encode through `codes=`.
+FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 4: T4, 6: Q4K6, 8: PLAIN8}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
-Q4_CODES = {6: Q4K6}
+T6_CODES = {6: T6}
 SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
 TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values())
 
@@ -135,7 +138,7 @@ def width_key(bits) -> int | float:
 
 
 def code_for_width(bits, codes: dict = FITQP_CODES):
-    """The code a table (`FITQP_CODES`, `Q2_CODES`, `Q4_CODES`, `SYAV_CODES`) encodes at width `bits`."""
+    """The code a table (`FITQP_CODES`, `Q2_CODES`, `T6_CODES`, `SYAV_CODES`) encodes at width `bits`."""
     key = width_key(bits)
     if key not in codes:
         raise ValueError(f"this FITQ codebook encodes K in {sorted(codes)}, not K={bits}")
@@ -1549,7 +1552,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
                 dividing in and out); optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
     codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
-           6 -> t6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), Q4_CODES (6 -> q4k6) or SYAV_CODES (2 -> t2,
+           6 -> q4k6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), T6_CODES (6 -> t6) or SYAV_CODES (2 -> t2,
            2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
     Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
@@ -1716,10 +1719,10 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rota
     hessians: {name: raw Hessian mapping {"H": fp32 XTX [in, in], "count": rows}} (not mutated); several names
               may share one mapping object.
     bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
-              4 -> fitq_t4, 6 -> fitq_t6, 8 -> fitq_plain8).
+              4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
     rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.
-    codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `Q4_CODES`, `SYAV_CODES`).
+    codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `T6_CODES`, `SYAV_CODES`).
     suh holds signs alone. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
     suffixes are trellis, suh, svh, fitq, fitq_srow: an MCG / MUL1 tensor set plus the row scale, with sign records
     [width / R, R] that carry their rotation block width."""

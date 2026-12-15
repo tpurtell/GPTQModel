@@ -326,7 +326,7 @@ def test_code_ids_and_tile_widths():
     width is ever truncated (2.5 is t2p5, not t2). 32-, 48- and 96-int16 tiles are shared by several codes, so only
     the marker names their code."""
     assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1046]
-    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 4: 4, 6: 6, 8: 8}
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 4: 4, 6: 1046, 8: 8}
     assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 4: 64, 6: 96, 8: 128}
     assert {b: c.code_id for b, c in F.Q2_CODES.items()} == {2: 1022, 3: 1023}
     assert F.TILE_WIDTHS == {32, 40, 48, 64, 96, 128}
@@ -341,10 +341,10 @@ def test_code_ids_and_tile_widths():
 
 
 def test_the_syav_table_is_width_keyed_like_every_code_table():
-    """`codes=SYAV_CODES` is documented beside FITQP_CODES, Q2_CODES and Q4_CODES: all are keyed by MC width."""
+    """`codes=SYAV_CODES` is documented beside FITQP_CODES, Q2_CODES and T6_CODES: all are keyed by MC width."""
     assert F.SYAV_CODES == {2: F.T2, 2.5: F.T2P5, 3: F.T3}
     assert [F.code_for_width(bits, F.SYAV_CODES).name for bits in (2, 2.5, 3)] == ["fitq_t2", "fitq_t2p5", "fitq_t3"]
-    for table in (F.FITQP_CODES, F.Q2_CODES, F.Q4_CODES, F.SYAV_CODES):
+    for table in (F.FITQP_CODES, F.Q2_CODES, F.T6_CODES, F.SYAV_CODES):
         assert all(F.code_for_width(bits, table) is code for bits, code in table.items())
 
 

@@ -29,6 +29,8 @@ K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 
 # FITQ FORMAT.md 6.8 (stream = xorshift32 from 0x12345678; unit bits; s_row bits 0x3555).
+# The Q3 split codes of these vectors and goldens; at 6 bits the codebook writes fitq_q4k6 (test_exl3_fitq_q4k6.py).
+SPLIT_CODES = {4: F.T4, 6: F.T6}
 SPEC_VECTORS = {
     4: dict(unit=0x3DF62ACF, total=7444, check=0x000E8E63,
             q64=[32, 31, 20, 36, 16, 31, 45, 43, 21, 28, 22, 14, 34, 26, 31, 39,
@@ -80,7 +82,7 @@ def _spec_decode_tile(T, bits):
 
 @pytest.mark.parametrize("bits", [4, 6])
 def test_decode_matches_fitq_spec_vectors(bits):
-    vec, code = SPEC_VECTORS[bits], F.FITQP_CODES[bits]
+    vec, code = SPEC_VECTORS[bits], SPLIT_CODES[bits]
     words = torch.tensor(_xorshift(8 * bits), dtype=torch.int64)
     q = F.decode_fitq_words(words, code).tolist()
     assert q[:64] == vec["q64"]
@@ -96,7 +98,7 @@ def test_decode_matches_fitq_spec_vectors(bits):
 
 @pytest.mark.parametrize("bits", [4, 6])
 def test_mc_tile_layout_matches_spec_decoder(bits):
-    code = F.FITQP_CODES[bits]
+    code = SPLIT_CODES[bits]
     gold = GOLD["decode"][code.name]
     tile = _arr(gold["tile_int16_b64"], np.int16)
     assert tile.numel() == 16 * bits
@@ -151,7 +153,7 @@ def test_tile_order_is_tensor_core_perm():
 @pytest.mark.parametrize("bits", [4, 6])
 @pytest.mark.parametrize("keep", [64, 1024])
 def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
-    code = F.FITQP_CODES[bits]
+    code = SPLIT_CODES[bits]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4))
     gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
     states = F.encode_tiles(X, code, keep)
@@ -167,7 +169,7 @@ def test_cpu_encoder_matches_fitq_reference_kernel(bits, keep):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_encoder_fast_equals_reference_and_golden(bits):
-    code = F.FITQP_CODES[bits]
+    code = SPLIT_CODES[bits]
     X = _arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda()
     for keep in (64, 1024):
         gold = _arr(GOLD["encode"][f"{code.name}_keep{keep}"], np.int64, (-1, 64))
@@ -529,7 +531,7 @@ def test_fitq_is_a_registry_codebook():
     assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq", "rotation": (128, 128)}) is fitq
     assert (fitq.marker_suffix, fitq.extra_suffixes) == ("fitq", ("fitq_srow",))
     assert [bits for bits in range(10) if fitq.supports(bits)] == [2, 3, 4, 6, 8] and not fitq.supports(True)
-    assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_q3k2", "fitq_q3k3", "fitq_t4", "fitq_t6", "fitq_plain8"]
+    assert [fitq.code(bits) for bits in (2, 3, 4, 6, 8)] == ["fitq_q3k2", "fitq_q3k3", "fitq_t4", "fitq_q4k6", "fitq_plain8"]
     assert EXL3Config(bits=6, codebook="fitq").codebook == "fitq"
     for bits in (4, 6, 8):
         marker = fitq.marker_tensors(bits)["fitq"]
@@ -602,7 +604,7 @@ def test_encode_tiles_batch_contract_cpu():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
-    code = F.FITQP_CODES[bits]
+    code = SPLIT_CODES[bits]
     g = torch.Generator().manual_seed(20261208 + bits)
     # Cover small (B <= sm_count), medium, and persistent-CTA (B > nres) batches plus tie-heavy tiles.
     X = torch.cat([
@@ -636,7 +638,7 @@ def test_cuda_encode_tiles_batch_and_fused_ldlq_exact(bits):
 @pytest.mark.parametrize("bits", [4, 6])
 def test_cuda_persistent_ldlq_exact(bits):
     """Exercise persistent-CTA dynamic tile work-stealing in fused LDLQ (B > nres on both SM121 and SM120)."""
-    code = F.FITQP_CODES[bits]
+    code = SPLIT_CODES[bits]
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
     # On 48-SM SM121 nres=96 and on 188-SM SM120 nres=376; B >= max(512, 2*sm_count + 64) forces persistent=1.
     B = max(512, sm_count * 2 + 64)

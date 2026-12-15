@@ -114,7 +114,7 @@ def test_ref_matches_shipped_t4_and_t6_cpu():
     X = torch.randn(4, 64, 4, generator=g)
     X[0] = 0.0
     for bits in (4, 6):
-        shipped = F.FITQP_CODES[bits]
+        shipped = {4: F.T4, 6: F.T6}[bits]
         exp_code = S.QCode(
             "q3", shipped.f_bits, shipped.unit, delta=shipped.delta, centre=shipped.centre, sc=shipped.sc,
         )
@@ -175,7 +175,7 @@ def test_cuda_matches_shipped_t4_and_t6():
     X = torch.randn(20, 64, 4, generator=g).cuda()
     X[0] = 0.0
     for bits in (4, 6):
-        shipped = F.FITQP_CODES[bits]
+        shipped = {4: F.T4, 6: F.T6}[bits]
         exp_code = S.QCode(
             "q3", shipped.f_bits, shipped.unit, delta=shipped.delta, centre=shipped.centre, sc=shipped.sc,
         )

@@ -135,7 +135,7 @@ def test_the_reference_decoder_inverts_the_encoder_rotation(monkeypatch, rotatio
 
 
 @pytest.mark.parametrize("rotation", ROTATIONS)
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
 def test_a_wide_encode_round_trips_through_the_reference_decoder(rotation, bits):
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
 
@@ -153,7 +153,46 @@ def test_a_wide_encode_round_trips_through_the_reference_decoder(rotation, bits)
     dW = (decoded.double() - weight.double()).T
     rel = float(((dW @ H) * dW).sum() / ((weight.double().T @ H) * weight.double().T).sum())
     assert rel == pytest.approx(args["error_metrics"]["hessian_weighted_relative_error"], rel=2e-2)
-    assert rel < {4: 3e-2, 8: 1e-3}[bits]
+    assert rel < {2: 0.2, 3: 6e-2, 4: 3e-2, 6: 3e-3, 8: 1e-3}[bits]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("inputs", [512, 2048, 4096])
+@pytest.mark.parametrize("bits,code", [(2, F.Q3K2), (3, F.Q3K3), (4, F.T4), (6, F.Q4K6), (6, F.T6), (8, F.PLAIN8)],
+                         ids=lambda value: getattr(value, "name", None))
+def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits, code):
+    """The projection API at the code's own beam with the input rotated over its whole width: the stored tensors decode
+    to ``diag(suh) H_in Wr H_out diag(svh)`` with dense FP64 rotations, with the error the quantizer reports."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+    from gptqmodel.utils import glm5_core
+
+    outputs, stored, rotation = 200, 256, (inputs, 128)
+    native = _weight(outputs, inputs, seed=31)
+    H = _covariance(inputs, seed=32, rows=2 * inputs)
+    raw = {"H": (H * 2 * inputs).cuda(), "count": 2 * inputs, "finalized": False}
+    if code is F.T6:
+        working = torch.zeros(inputs, stored)
+        working[:, :outputs] = native.T
+        args = {"K": 6, "seed": 787, "sigma_reg": 0.025, "devices": [torch.device("cuda:0")], "codebook": "fitq",
+                "rotation": rotation}
+        _, _, packed = F.quantize_fitq(working.cuda(), dict(raw, single_use=True), args, False, codes=F.T6_CODES)
+        packed, metrics = {key: value.cpu() for key, value in packed.items()}, args["error_metrics"]
+    else:
+        options = dict(bits=bits, device="cuda:0", codebook="fitq", rotation=rotation)
+        packed, metrics, _ = glm5_core.quantize_projection(native.cuda(), raw, **options)
+        for batched, *_ in glm5_core.quantize_projections([(native.cuda(), raw)] * 2, **options):
+            assert all(torch.equal(batched[key], value) for key, value in packed.items())
+    assert F.validate_fitq_tensors(packed, rotation=rotation) is code and int(packed["fitq"]) == code.code_id
+    assert packed["suh"].shape == (1, inputs) and bool((packed["suh"].abs() == 1).all())
+    wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], code).double()
+    want = blocks(inputs, inputs) @ wr @ blocks(stored, 128)
+    want = want * packed["suh"].double().reshape(-1, 1) * packed["svh"].double().reshape(1, -1)
+    decoded = reconstruct_exl3_tensors(packed, device="cuda:0").cpu().double()
+    torch.testing.assert_close(decoded, want, rtol=0, atol=2e-6)
+    dW = want[:, :outputs].T - native.double()
+    rel = float(((dW @ H.double()) * dW).sum() / ((native.double() @ H.double()) * native.double()).sum())
+    assert rel == pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
+    assert rel < {2: 0.15, 3: 4e-2, 4: 2e-2, 6: 2e-3, 8: 5e-4}[bits]
 
 
 def test_the_width_changes_the_codes_not_the_sign_streams():

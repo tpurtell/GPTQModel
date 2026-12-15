@@ -119,7 +119,7 @@ def test_rotated_matrix_value_arithmetic():
 
 def test_the_marker_names_the_code_not_the_width():
     trellis, _, srow, _ = _golden_tiles()
-    tensors = {"trellis": trellis, "suh": torch.ones(128, dtype=torch.float16), "svh": torch.ones(128, dtype=torch.float16),
+    tensors = {"trellis": trellis, "suh": torch.ones(1, 128, dtype=torch.float16), "svh": torch.ones(1, 128, dtype=torch.float16),
                "fitq": torch.tensor(1046, dtype=torch.int32), "fitq_srow": srow}
     assert F.validate_fitq_tensors(tensors) is F.Q4K6
     assert F.validate_fitq_tensors(tensors, declared="fitq_q4k6") is F.Q4K6
@@ -138,21 +138,27 @@ def test_the_marker_names_the_code_not_the_width():
 
 
 def test_published_t6_metadata_names_its_code():
-    """Storage records copied from the K6 views of published packages: they name fitq_t6, so metadata alone still reads as
-    t6 now that q4k6 shares the 96-int16 tile. The stored marker decides once it is materialized."""
+    """Storage records copied from the K6 views of published packages name fitq_t6, not the code the codebook writes at 6
+    bits now. They state no rotation, so they are refused as they are; with the widths of their flat sign records (128)
+    they read as t6, and the stored marker decides once it is materialized."""
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
 
     packages = json.loads((Path(__file__).parent / "data" / "fitq" / "published_t6_storage.json").read_text())
     assert len(packages) == 3
     for package in packages.values():
-        for name, record in package["tensor_storage"].items():
-            shapes = {k.removeprefix(name + "."): v["shape"] for k, v in record["stored_tensors"].items()}
+        for name, published in package["tensor_storage"].items():
+            (inputs,), (outputs,) = (published["stored_tensors"][f"{name}.{key}"]["shape"] for key in ("suh", "svh"))
+            stored = {key: dict(value) for key, value in published["stored_tensors"].items()}
+            stored[f"{name}.suh"]["shape"], stored[f"{name}.svh"]["shape"] = [inputs // 128, 128], [outputs // 128, 128]
+            record = dict(published, stored_tensors=stored, rotation={"input": 128, "output": 128})
             for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
-                shell = cls(in_features=shapes["suh"][0], out_features=shapes["svh"][0], name=name, tensor_storage=record)
+                with pytest.raises(ValueError, match="states its rotation"):
+                    cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=published).tensor_storage_entry()
+                shell = cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=record)
                 entry = shell.tensor_storage_entry()
                 assert (entry["codebook"], entry["bits_per_weight"]) == ("fitq_t6", 6)
-                assert entry["stored_tensors"] == record["stored_tensors"]
+                assert entry["stored_tensors"] == stored
                 shell.fitq = torch.tensor(6, dtype=torch.int32)
                 assert shell.tensor_storage_entry()["codebook"] == "fitq_t6"
                 shell.fitq = torch.tensor(1046, dtype=torch.int32)
@@ -160,11 +166,11 @@ def test_published_t6_metadata_names_its_code():
                     shell.tensor_storage_entry()
 
 
-def test_the_code_is_chosen_by_its_table_only():
-    assert F.Q4_CODES == {6: F.Q4K6} and F.FITQP_CODES[6] is F.T6
-    assert F.code_for_width(6) is F.T6 and F.code_for_width(6, F.Q4_CODES) is F.Q4K6
+def test_the_codebook_writes_q4k6_and_t6_needs_its_table():
+    assert F.FITQP_CODES[6] is F.Q4K6 and F.T6_CODES == {6: F.T6}
+    assert F.code_for_width(6) is F.Q4K6 and F.code_for_width(6, F.T6_CODES) is F.T6
     with pytest.raises(ValueError):
-        F.code_for_width(4, F.Q4_CODES)
+        F.code_for_width(4, F.T6_CODES)
 
 
 def _plain_beam_pass(x, start, end, keep):
@@ -363,7 +369,7 @@ def test_cuda_quantize_stores_and_decodes():
     W = torch.randn(192, 256, generator=g) * 0.05
     x = torch.randn(1024, 256, generator=g)
     raw = {"H": x.T @ x, "count": 1024}
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 6, device="cuda:0", codes=F.Q4_CODES)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 6, rotation=(128, 128), device="cuda:0")
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert F.validate_fitq_tensors(tensors) is CODE and int(tensors["fitq"]) == 1046
     assert metrics["p"]["codebook"] == "fitq_q4k6" and metrics["p"]["hessian_metric_status"] == "ok"

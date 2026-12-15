@@ -27,7 +27,8 @@ import torch
 GOLDEN_DIR = Path(__file__).resolve().parent.parent / "data" / "exl3_codebooks"
 
 # (codebook, bits). Two LDLQ spans (in = 256) so the cross-span feedback runs.
-CASES = [("3inst", 4), ("mcg", 4), ("mcg", 6), ("mul1", 4), ("mul1", 6), ("fitq", 4), ("fitq", 6), ("fitq", 8)]
+CASES = [("3inst", 4), ("mcg", 4), ("mcg", 6), ("mul1", 4), ("mul1", 6), ("fitq", 4), ("fitq", 6), ("fitq", 8),
+         ("fitq_t6", 6)]                              # through its code table: the codebook writes fitq_q4k6 at 6 bits
 IN_FEATURES, OUT_FEATURES, HESSIAN_ROWS = 256, 128, 1024
 
 
@@ -44,7 +45,7 @@ def build_case(codebook: str, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
     """A fixed weight ``[in, out]`` and raw Hessian ``X^T X`` with correlated,
     unevenly scaled inputs, built on the CPU so every host sees the same bytes."""
 
-    generator = torch.Generator().manual_seed(449_000 + 97 * bits + sum(codebook.encode()))
+    generator = torch.Generator().manual_seed(449_000 + 97 * bits + sum(codebook.removesuffix("_t6").encode()))
     weight = torch.randn((IN_FEATURES, OUT_FEATURES), generator=generator, dtype=torch.float32) * 0.05
     mix = torch.randn((IN_FEATURES, IN_FEATURES), generator=generator, dtype=torch.float32)
     mix = torch.eye(IN_FEATURES) + 0.15 * mix
@@ -60,8 +61,8 @@ def quant_args_for(codebook: str, bits: int, device: torch.device) -> dict:
         "apply_out_scales": None,
         "sigma_reg": 0.025,
         "seed": 787,
-        "codebook": codebook,
-        **({"rotation": (128, 128)} if codebook == "fitq" else {}),
+        "codebook": codebook.removesuffix("_t6"),
+        **({"rotation": (128, 128)} if codebook.startswith("fitq") else {}),
     }
 
 
@@ -76,7 +77,12 @@ def run_case(quantize, codebook: str, bits: int, quant_args: dict):
     device = torch.device("cuda:0")
     weight, hessian = build_case(codebook, bits)
     h_data = {"H": hessian.to(device), "count": HESSIAN_ROWS, "finalized": False}
-    weight_q, _, packed = quantize.quantize_exl3(weight.to(device), h_data, quant_args, True)
+    if codebook == "fitq_t6":
+        from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq
+
+        weight_q, _, packed = fitq.quantize_fitq(weight.to(device), h_data, quant_args, True, codes=fitq.T6_CODES)
+    else:
+        weight_q, _, packed = quantize.quantize_exl3(weight.to(device), h_data, quant_args, True)
     packed = {name: tensor.detach().cpu().contiguous() for name, tensor in packed.items()}
     decoded = quantize.reconstruct_exl3_tensors(packed, device=device, dtype=torch.float16)
     whole = hashlib.sha256()
@@ -119,8 +125,8 @@ def test_builtin_codebooks_and_markers():
     assert cb.get_codebook("3inst").marker(4) is None
     assert cb.get_codebook("mcg").marker(4) == ("mcg", 0xCBAC1FED)
     assert cb.get_codebook("mul1").marker(6) == ("mul1", 0x83DCD12D)
-    assert cb.get_codebook("fitq").marker(6) == ("fitq", 6)
-    assert [cb.get_codebook("fitq").code(bits) for bits in (4, 6, 8)] == ["fitq_t4", "fitq_t6", "fitq_plain8"]
+    assert cb.get_codebook("fitq").marker(6) == ("fitq", 1046)
+    assert [cb.get_codebook("fitq").code(bits) for bits in (4, 6, 8)] == ["fitq_t4", "fitq_q4k6", "fitq_plain8"]
     for name in ("3inst", "mcg", "mul1"):
         codebook = cb.get_codebook(name)
         assert codebook.code(4) == name
@@ -369,7 +375,7 @@ def test_packed_bytes_match_pre_registry_goldens(codebook, bits):
     quant_args = quant_args_for(codebook, bits, torch.device("cuda:0"))
     packed, record = run_case(quantize, codebook, bits, quant_args)
 
-    extra = {"3inst": [], "mcg": ["mcg"], "mul1": ["mul1"], "fitq": ["fitq", "fitq_srow"]}[codebook]
+    extra = {"3inst": [], "mcg": ["mcg"], "mul1": ["mul1"], "fitq": ["fitq", "fitq_srow"]}[codebook.removesuffix("_t6")]
     assert list(packed) == ["suh", "svh", "trellis", *extra]
     for name, tensor in packed.items():
         reference = golden_tensors[f"{case_id(codebook, bits)}.{name}"]
