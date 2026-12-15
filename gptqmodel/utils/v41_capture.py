@@ -7,6 +7,8 @@ steps. Gate and up share one Hessian because their input tensors are identical.
 
 import torch
 
+from .tf32 import TF32_OFF, cuda_matmul_uses_tf32
+
 
 class V41Capture:
     def __init__(self, block, expert_ids, *, device, chunk_rows=1024, phase="both"):
@@ -68,8 +70,8 @@ class V41Capture:
             raise RuntimeError("failed capture cannot be reused")
         if self.handles:
             raise RuntimeError("capture is already attached")
-        if self.device.type == "cuda" and torch.backends.cuda.matmul.allow_tf32:
-            raise ValueError("raw FP32 Hessian capture requires TF32 disabled before workers start")
+        if self.device.type == "cuda" and cuda_matmul_uses_tf32():
+            raise ValueError(f"raw FP32 Hessian capture requires IEEE FP32 matmul before workers start: {TF32_OFF}")
         try:
             self.handles.append(self.block.mlp.experts.register_forward_pre_hook(self._routes))
             for index in self.expert_ids:
@@ -95,8 +97,8 @@ class V41Capture:
         """
         if self.handles or self.failed:
             raise RuntimeError("direct capture must be detached and healthy")
-        if self.device.type == "cuda" and torch.backends.cuda.matmul.allow_tf32:
-            raise ValueError("direct capture requires TF32 disabled")
+        if self.device.type == "cuda" and cuda_matmul_uses_tf32():
+            raise ValueError(f"direct capture requires IEEE FP32 matmul: {TF32_OFF}")
         try:
             batch.validate()
             self._routes(None, (batch.hidden, batch.indices, batch.weights))

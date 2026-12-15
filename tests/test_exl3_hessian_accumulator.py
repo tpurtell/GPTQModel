@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent FP64 matrix oracles, reduction boundaries and storage ties."""
-import importlib.util
-from pathlib import Path
-
 import pytest
 import torch
 
+from gptqmodel.utils import exl3_hessian as module
 
-spec = importlib.util.spec_from_file_location(
-    "exl3_hessian_under_test",
-    Path(__file__).parents[1] / "gptqmodel/utils/exl3_hessian.py",
-)
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+
 Accumulator = module.BoundedHessianAccumulator
 
 

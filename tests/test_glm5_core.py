@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU ownership, native replay and independent accumulated-matrix oracles."""
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +102,28 @@ def test_quantizer_rejects_fallback_or_invalid_metric(monkeypatch,key,value):
 def test_quantizer_rejects_unreviewed_parameters(options):
     with pytest.raises(ValueError):
         core.quantize_projection(torch.ones(576,128),{"H": torch.eye(128),"count": 4,"finalized": False},device="cpu",**options)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_quantizer_refuses_tf32_products(monkeypatch, batched):
+    """Refused before anything reaches the GPU, so this needs none."""
+    item=(torch.randn(128,128),{"H":torch.eye(128),"count":128,"finalized":False})
+    def run():
+        return core.quantize_projections([item,item],codebook="fitq") if batched else core.quantize_projection(*item,codebook="fitq")
+    monkeypatch.setattr(torch.backends.cuda.matmul,"allow_tf32",True)
+    with pytest.raises(ValueError,match="turn TF32 off"):
+        run()
+
+
+def test_quantizer_refuses_the_tf32_override_of_nvidia_images(tmp_path):
+    """The override acts when torch starts: a process of its own, with an environment of its own."""
+    code=("import torch\nfrom gptqmodel.utils import glm5_core as core\n"
+          "try: core.quantize_projection(torch.randn(128,128),{'H':torch.eye(128),'count':128,'finalized':False},codebook='fitq')\n"
+          "except ValueError as error: print('refused:',error)\n")
+    environment={"PATH":os.defpath,"HOME":str(tmp_path),"PYTHONPATH":str(Path(core.__file__).parents[2]),
+                 "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE":"1"}
+    done=subprocess.run([sys.executable,"-c",code],env=environment,cwd=tmp_path,capture_output=True,text=True,timeout=300)
+    assert done.returncode==0 and "refused: quantization products require IEEE FP32" in done.stdout,done.stdout+done.stderr
 
 
 def test_raw_hessian_matches_fp64_and_existing_normalized_2i_floor():
