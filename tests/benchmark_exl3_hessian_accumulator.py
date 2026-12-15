@@ -14,18 +14,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
 import torch
 
-spec = importlib.util.spec_from_file_location(
-    "exl3_hessian_bench", Path(__file__).parents[1] / "gptqmodel/utils/exl3_hessian.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gptqmodel.utils import exl3_hessian as module  # noqa: E402
+
 Accumulator = module.BoundedHessianAccumulator
 
 CORPUS_ROWS = 1_842_467

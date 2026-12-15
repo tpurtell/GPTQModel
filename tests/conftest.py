@@ -13,7 +13,7 @@ import torch
 #os.environ.setdefault("LOGBAR_PROGRESS_OUTPUT_INTERVAL", "10")
 
 # NVIDIA's PyTorch images start with TF32 on. The quantizers need IEEE FP32 products, and so do the tests that compare
-# their results bit for bit.
+# their results bit for bit. `allow_tf32 = False` works from every state, also where reading it raises.
 torch.backends.cuda.matmul.allow_tf32 = False
 
 # Keep unit tests deterministic across CI runs.

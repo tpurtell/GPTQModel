@@ -33,6 +33,8 @@ import warnings
 
 import torch
 
+from .tf32 import TF32_OFF, cuda_matmul_uses_tf32
+
 try:
     import triton
     import triton.language as tl
@@ -242,9 +244,13 @@ class BoundedHessianAccumulator:
         # bad observation and retry, so validate before touching their sum.
         if not len(rows) or (not self.fail_stop and not bool(torch.isfinite(rows).all())):
             raise ValueError("Hessian observations must be nonempty and finite")
-        if self.device.type == "cuda" and (torch.backends.cuda.matmul.allow_tf32
-                or os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"):
-            raise ValueError("Hessian products require IEEE FP32 matmul with TF32 disabled")
+        if self.device.type == "cuda":
+            if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
+                raise ValueError("Hessian products require IEEE FP32 matmul and are refused while "
+                                 "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1 is set, whatever the PyTorch setting: start the "
+                                 "process without it")
+            if cuda_matmul_uses_tf32():
+                raise ValueError(f"Hessian products require IEEE FP32 matmul: {TF32_OFF}")
         if self._trusted is None and not self._fusable(rows):
             # The sum is still zero: take the exact path from the start.
             self._trusted = frozenset()

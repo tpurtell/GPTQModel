@@ -19,6 +19,7 @@ from ..exllamav3.modules.quant.exl3_lib.refit import PLAIN_PREFIX
 from .exl3_router_candidates import bind_sigmoid_grouped_router_recovery, learned_router_ranked_choices
 from .kimi_k3_core_format import marked_codebook, reconstruct_core_projection, validate_core_tensors
 from .kimi_k3_core_stream import DenseRawHessian, capture_linear_input
+from .tf32 import TF32_OFF, cuda_matmul_uses_tf32
 
 
 _HESSIAN_CONTRACT = "signed-block-hadamard-congruence-fp64-v1"
@@ -77,9 +78,9 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
     working = torch.zeros((inputs, stored_outputs), device=weight.device, dtype=torch.float32)
     working[:, :outputs].copy_(weight.T)
     target = torch.device(device)
-    if target.type == "cuda" and torch.backends.cuda.matmul.allow_tf32:
-        raise ValueError("quantization products require IEEE FP32 matmul: turn TF32 off (NVIDIA's PyTorch images turn it "
-                         "on with TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1)")
+    if target.type == "cuda" and cuda_matmul_uses_tf32():
+        raise ValueError(f"quantization products require IEEE FP32 matmul: {TF32_OFF} (NVIDIA's PyTorch images turn it on "
+                         "with TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1)")
     raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "codebook": codebook, "apply_out_scales": apply_out_scales}
     if fitq_keep is not None:
