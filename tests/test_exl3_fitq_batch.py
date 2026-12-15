@@ -194,7 +194,7 @@ def test_quantize_projections_consumes_items_in_bounded_chunks(monkeypatch):
         calls.append((len(entries), len(pulled)))
         return real(entries, **kwargs)
     monkeypatch.setattr(Q, "quantize_exl3_many", recording)
-    batched = glm5_core.quantize_projections(lazy(), bits=4, device="cuda:0", codebook="fitq", max_batch=2)
+    batched = glm5_core.quantize_projections(lazy(), bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128), max_batch=2)
     assert calls == [(2, 2), (2, 4)]                       # never more than one chunk pulled ahead; the tail runs alone
     for a, b in zip(alone, batched):
         _same(a, b)
@@ -229,9 +229,9 @@ def test_routed_experts_store_the_same_signs_and_input_scales_batch_like_one_at_
     for bits in (2, 4):
         for scales in (False, True):
             alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
-                                                   fitq_input_scales=scales) for w, r in items]
+                                                   rotation=(128, 128), fitq_input_scales=scales) for w, r in items]
             batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
-                                                     fitq_input_scales=scales)
+                                                     rotation=(128, 128), fitq_input_scales=scales)
             for a, b in zip(alone, batched):
                 _same(a, b)
             suh = [packed["suh"] for packed, _, _ in alone]

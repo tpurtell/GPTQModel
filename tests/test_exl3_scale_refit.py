@@ -716,11 +716,13 @@ def test_every_fitq_package_is_refitted_by_default(bits, table, monkeypatch):
 
 
 @cuda
-@pytest.mark.parametrize("codebook,bits", [("mcg", 4), ("mul1", 4), ("fitq", 4), ("fitq", 3), ("fitq", 2.5),
-                                           ("fitq", 2), ("mul1", 2)])
-def test_batched_refit_equals_one_matrix_at_a_time(codebook, bits):
-    items = [_projection(seed) for seed in range(3)]
-    options = {} if codebook == "fitq" else {"refit_scales": 2}
+@pytest.mark.parametrize("codebook,bits,rotation", [
+    *((codebook, bits, None) for codebook, bits in (("mcg", 4), ("mul1", 4), ("mul1", 2))),
+    *(("fitq", bits, rotation) for bits in (4, 3, 2.5, 2) for rotation in ((128, 128), (2048, 128)))])
+def test_batched_refit_equals_one_matrix_at_a_time(codebook, bits, rotation):
+    inputs = max(256, rotation[0]) if rotation else 256
+    items = [_projection(seed, inputs=inputs, rows=max(2048, 2 * inputs)) for seed in range(3)]
+    options = {"rotation": rotation} if codebook == "fitq" else {"refit_scales": 2}
     batched = glm5_core.quantize_projections(items, bits=bits, codebook=codebook, **options)
     for (weight, raw), (packed, metrics, _) in zip(items, batched):
         alone, alone_metrics, _ = glm5_core.quantize_projection(weight, raw, bits=bits, codebook=codebook, **options)
