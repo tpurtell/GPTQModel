@@ -12,6 +12,10 @@ import torch
 #os.environ.setdefault("LOGBAR_ANIMATION", "0")
 #os.environ.setdefault("LOGBAR_PROGRESS_OUTPUT_INTERVAL", "10")
 
+# NVIDIA's PyTorch images start with TF32 on. The quantizers need IEEE FP32 products, and so do the tests that compare
+# their results bit for bit.
+torch.backends.cuda.matmul.allow_tf32 = False
+
 # Keep unit tests deterministic across CI runs.
 torch.manual_seed(787)
 random.seed(787)
