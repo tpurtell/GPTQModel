@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU execution/ownership contracts and independent FP64 covariance oracles."""
+import importlib.machinery
 import importlib.util
 import json
 import sys
@@ -13,11 +14,23 @@ from safetensors.torch import save_file
 from torch import nn
 
 
-_root = Path(__file__).parents[1] / "gptqmodel/utils"
-_package = ModuleType("_k31_utils_under_test")
-_package.__path__ = [str(_root)]
-sys.modules[_package.__name__] = _package
-_spec = importlib.util.spec_from_file_location(_package.__name__ + ".kimi_k31", _root / "kimi_k31.py")
+def _register_package(name: str, path: Path) -> ModuleType:
+    """Register an isolated namespace package so relative imports bypass gptqmodel.__init__."""
+    package = ModuleType(name)
+    package.__path__ = [str(path)]
+    package.__package__ = name
+    spec = importlib.machinery.ModuleSpec(name, loader=None, is_package=True)
+    spec.submodule_search_locations = package.__path__
+    package.__spec__ = spec
+    sys.modules[name] = package
+    return package
+
+
+_pkg_root = Path(__file__).parents[1] / "gptqmodel"
+_package = _register_package("_k31_gptqmodel_under_test", _pkg_root)
+_utils = _register_package(f"{_package.__name__}.utils", _pkg_root / "utils")
+_package.utils = _utils
+_spec = importlib.util.spec_from_file_location(f"{_utils.__name__}.kimi_k31", _pkg_root / "utils/kimi_k31.py")
 k31 = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = k31
 _spec.loader.exec_module(k31)
