@@ -61,6 +61,7 @@ def quant_args_for(codebook: str, bits: int, device: torch.device) -> dict:
         "sigma_reg": 0.025,
         "seed": 787,
         "codebook": codebook,
+        **({"rotation": (128, 128)} if codebook == "fitq" else {}),
     }
 
 

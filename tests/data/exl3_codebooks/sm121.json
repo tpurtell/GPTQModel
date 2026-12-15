@@ -54,13 +54,15 @@
           "dtype": "torch.float16",
           "sha256": "5d20169609e1f10b119750a61f31284b670dffc16a1d548577e783a60c8c625d",
           "shape": [
-            256
+            2,
+            128
           ]
         },
         "svh": {
           "dtype": "torch.float16",
           "sha256": "2f4a64792454304625427c29a48473c0f0a1d8002cfea567d4e4966b5f52d9cb",
           "shape": [
+            1,
             128
           ]
         },
@@ -98,13 +100,15 @@
           "dtype": "torch.float16",
           "sha256": "71fc5c1e288975bae7e86dc881297bbd80c3abb83846ec052fff0da752170c71",
           "shape": [
-            256
+            2,
+            128
           ]
         },
         "svh": {
           "dtype": "torch.float16",
           "sha256": "2f4a64792454304625427c29a48473c0f0a1d8002cfea567d4e4966b5f52d9cb",
           "shape": [
+            1,
             128
           ]
         },
@@ -142,13 +146,15 @@
           "dtype": "torch.float16",
           "sha256": "ce8d4f6f2bdf244e00c66073cdbc35e45cdfbbef1966697de85a3b0acc10ede9",
           "shape": [
-            256
+            2,
+            128
           ]
         },
         "svh": {
           "dtype": "torch.float16",
           "sha256": "2f4a64792454304625427c29a48473c0f0a1d8002cfea567d4e4966b5f52d9cb",
           "shape": [
+            1,
             128
           ]
         },
