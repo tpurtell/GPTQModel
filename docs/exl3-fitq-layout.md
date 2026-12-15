@@ -280,8 +280,7 @@ not part of this format.
 - `fitq_srow` for `t2` / `t2p5` / `t3` / `t4` / `t6`: `fp16(RMS over the input features of each output column of Wr)`, taken before any
   LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`. After the LDLQ
   every trellis code gets a closed-form refit on the fixed codes (`refit_row_scales`): the factor is limited to 0.8 to
-  1.25, a column takes it only where it lowers the weighted error, and a matrix with fewer than 2,048 calibration rows
-  keeps the scales it was encoded with.
+  1.25 (a guard that rarely acts), and a column takes it only where it lowers the weighted error.
 - `fitq_srow` for `plain8`: `fp16(absmax / 127)` per output column of `Wr` (same floor), then FITQ's closed-form
   Hessian-weighted refit `s = fp16((q H w) / (q H q))` on the fixed codes, kept only where it does not raise the
   weighted error.

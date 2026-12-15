@@ -1206,7 +1206,6 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 _REFIT_CHUNK_ELEMENTS = 1 << 24      # elements per column chunk of the refit's FP64 work matrices
 _HELD_OUT_CHUNK_ELEMENTS = 1 << 27   # elements per chunk of the held-out output matrices
 REFIT_FACTOR = (0.8, 1.25)           # the refit moves no row scale by a factor outside this range
-REFIT_MIN_ROWS = 2048                # a matrix calibrated on fewer rows keeps the scales of its encode
 
 
 @torch.no_grad()
@@ -1223,8 +1222,9 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     column's error to a value not below zero (G can be slightly indefinite after its FP32 storage), evaluated in
     FP64 as a difference from the current scale. suh (input signs times input scales) and svh are left untouched.
 
-    The factor minimizer / s is limited to REFIT_FACTOR before the rounding; the error is a convex quadratic in the
-    scale, so a limited step still lowers it.
+    The factor minimizer / s is limited to REFIT_FACTOR before the rounding, a cheap guard: on Qwen4-35B-A3B it acted
+    on 4 of 1.18 million columns (#836). The error is a convex quadratic in the scale, so a limited step still lowers
+    it.
 
     The columns are independent only while every output is delivered. A padded or dead output (a zero in sv) drops
     its error after the output rotation, which couples the columns, so there the new scales are kept only when
@@ -1295,15 +1295,12 @@ def hessian_error(E, weight, H, reg: float):
     return "undamped_cancellation", num, den, None
 
 
-def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, rows: int, decode, plain8=False):
-    """The row-scale refit of one encoded matrix, the last step of every FITQ code: (srow, weight_q, metrics).
-    ``rows`` is the matrix's calibration row count."""
+def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, decode, plain8=False):
+    """The row-scale refit of one encoded matrix, the last step of every FITQ code: (srow, weight_q, metrics)."""
     if plain8:
         return srow, weight_q, {"status": "plain8_refits_in_ldlq"}
     if H is None:
         return srow, weight_q, {"status": "skipped_fallback"}
-    if rows < REFIT_MIN_ROWS:
-        return srow, weight_q, {"status": "skipped_few_rows"}
     srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode)
     return srow, weight_q if refit_q is None else refit_q, {"status": "ok" if accepted else "no_improvement",
                                                            "accepted_columns": accepted}
@@ -1457,7 +1454,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     # One refit for every FITQ code (Q codes included), decoded by the code itself; it changes only fitq_srow, never
     # suh. plain8 refits its scales inside ldlq_plain8.
     srow, weight_q, refit_metrics = _refit_finished(
-        weight, weight_q, trellis, srow, H, sv, reg=reg, rows=count, plain8=code is PLAIN8,
+        weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8,
         decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
 
     E = weight - weight_q

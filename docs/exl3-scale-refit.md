@@ -21,8 +21,8 @@ flowchart TD
     I -- "either kept, rounds left" --> F
     I -- "neither kept, or N rounds done" --> P2["pack the best FP16 scales"]
     E -- OutOfMemoryError --> O["keep scales; record out_of_memory"]
-    F0["_fitq_finish<br/>codes fixed"] --> R{"2,048 calibration rows or more,<br/>Hessian built?"}
-    R -- no --> K["keep scales; record skipped_few_rows<br/>or skipped_fallback"]
+    F0["_fitq_finish<br/>codes fixed"] --> R{"Hessian built?"}
+    R -- no --> K["keep scales; record skipped_fallback"]
     R -- "yes, every trellis code" --> J["fitq.refit_row_scales: closed form, factor 0.8 to 1.25,<br/>FP16 cast, per-column accept"]
     J --> P3["pack fitq_srow"]
     R -- "plain8" --> K8["unchanged: ldlq_plain8 already refits"]
@@ -56,9 +56,9 @@ LDLQ Hessian with its diagonal regularizer removed.
 
 The refit changes only `fitq_srow`: `suh` and `svh` are left as the encode stored them. Each entry takes its closed-form
 minimum, limited to 0.8 to 1.25 times the old scale and rounded to FP16, if that strictly lowers its column's error to a
-value not below zero. The columns are independent, so one pass is enough. Padded or dead outputs couple the columns, so
-for such a matrix the new scales are kept only if they also strictly lower the error of the delivered outputs. A matrix
-with fewer than 2,048 calibration rows keeps its scales. Every FITQ code goes through the one finish step,
+value not below zero. The limits are a cheap guard; on Qwen4-35B-A3B they acted on 4 of 1.18 million columns (#836).
+The columns are independent, so one pass is enough. Padded or dead outputs couple the columns, so
+for such a matrix the new scales are kept only if they also strictly lower the error of the delivered outputs. Every FITQ code goes through the one finish step,
 `fitq._fitq_finish`, after every LDLQ variant, so batched and single-matrix calls agree; plain8 refits inside its own
 LDLQ. FITQ refuses `refit_scales` and `plain_scales`.
 

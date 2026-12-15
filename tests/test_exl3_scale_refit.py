@@ -485,9 +485,14 @@ def test_fitq_refit_counts_against_the_serialized_scale():
     assert accepted == int((new != F.fp16_round(srow)).sum())
 
 
-def _finish_refit(case, rows=F.REFIT_MIN_ROWS, **options):
+def _no_refit(monkeypatch):
+    """Hold the refit off: every column keeps the scale the encode chose."""
+    monkeypatch.setattr(F, "refit_row_scales", lambda weight, trellis, srow, *args: (srow, None, 0))
+
+
+def _finish_refit(case, **options):
     weight, trellis, srow, H, reg, sv = case
-    return F._refit_finished(weight, ROW_DECODE(trellis, srow.half()), trellis, srow, H, sv, reg=reg, rows=rows,
+    return F._refit_finished(weight, ROW_DECODE(trellis, srow.half()), trellis, srow, H, sv, reg=reg,
                              decode=ROW_DECODE, **options)
 
 
@@ -511,10 +516,8 @@ def test_the_fitq_refit_moves_no_scale_outside_its_factor_range():
     assert bool((_fitq_oracle(p, codes, new) < _fitq_oracle(p, codes, srow)).all())
 
 
-def test_a_matrix_with_few_calibration_rows_keeps_its_row_scales():
+def test_the_fitq_finish_refits_and_decodes_at_the_new_scales():
     case = _row_case(dead=0)
-    srow, _, metrics = _finish_refit(case, rows=F.REFIT_MIN_ROWS - 1)
-    assert srow is case[2] and metrics == {"status": "skipped_few_rows"}
     srow, weight_q, metrics = _finish_refit(case)
     assert metrics["status"] == "ok" and metrics["accepted_columns"] > 0 and not torch.equal(srow, case[2])
     assert torch.equal(weight_q, ROW_DECODE(case[1], srow))
@@ -530,7 +533,7 @@ def test_the_fitq_finish_reports_why_it_kept_the_scales():
 def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypatch):
     """One finish step for every code: against the same encode with the refit held off, only fitq_srow changes."""
     g = torch.Generator().manual_seed(int(10 * bits))
-    k, n, rows = 128, 128, 2 * F.REFIT_MIN_ROWS
+    k, n, rows = 128, 128, 4096
     acts = torch.randn(rows, k, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)]
     raw = {"H": acts.T @ acts, "count": rows}
     weight = torch.randn(k, n, generator=g) * torch.logspace(-1, 0.5, k)[torch.randperm(k, generator=g)][:, None]
@@ -542,7 +545,7 @@ def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypat
         return packed, args["error_metrics"]
     code = F.code_for_width(bits, FITQ_TABLES[table])
     new, metrics = encode()
-    monkeypatch.setattr(F, "REFIT_MIN_ROWS", rows + 1)
+    _no_refit(monkeypatch)
     old, old_metrics = encode()
     assert new.keys() == old.keys() == {"suh", "svh", "trellis", "fitq", "fitq_srow"}
     assert all(torch.equal(new[key], old[key]) for key in old if key != "fitq_srow")
@@ -580,11 +583,11 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
         delta = W - dense
         return float(torch.trace(delta.T @ C @ delta) / torch.trace(W.T @ C @ W))
     new, metrics = encode()
-    monkeypatch.setattr(F, "REFIT_MIN_ROWS", 4096)
+    _no_refit(monkeypatch)
     old, old_metrics = encode()
     spread = new["suh"].float().abs()
     assert float(spread.max() / spread.min()) > 50                              # strongly non-unit suh
-    assert metrics["scale_refit"]["status"] == "ok" and old_metrics["scale_refit"]["status"] == "skipped_few_rows"
+    assert metrics["scale_refit"]["status"] == "ok" and old_metrics["scale_refit"]["status"] == "no_improvement"
     assert oracle(new) < oracle(old)
     assert metrics["hessian_weighted_relative_error"] == pytest.approx(oracle(new), rel=1e-3)
     assert old_metrics["hessian_weighted_relative_error"] == pytest.approx(oracle(old), rel=1e-3)
@@ -701,7 +704,7 @@ def _refit_lowers_the_error(weight, raw, codebook, pair, metrics, scales):
 def test_every_fitq_package_is_refitted_by_default(bits, table, monkeypatch):
     weight, raw = _projection(int(10 * bits))
     packed, metrics = _quantize(weight, raw, "fitq", bits, table)
-    monkeypatch.setattr(F, "REFIT_MIN_ROWS", raw["count"] + 1)
+    _no_refit(monkeypatch)
     without, _ = _quantize(weight, raw, "fitq", bits, table)
     _refit_lowers_the_error(weight, raw, "fitq", (without, packed), metrics, {"fitq_srow"})
     assert F.validate_fitq_tensors(packed) is F.code_for_width(bits, FITQ_TABLES[table])
@@ -729,7 +732,7 @@ def test_refit_never_raises_the_error_of_a_padded_matrix(codebook, bits, monkeyp
     padded = torch.zeros(256, 256, dtype=weight.dtype, device="cuda")
     padded[:200] = weight
     refit, _ = _quantize(padded, raw, codebook, bits, **({} if codebook == "fitq" else {"refit_scales": 3}))
-    monkeypatch.setattr(F, "REFIT_MIN_ROWS", raw["count"] + 1)
+    _no_refit(monkeypatch)
     plain, _ = _quantize(padded, raw, codebook, bits)
     before, after = (_relative_error(_decode(x, codebook)[:, :200], weight, raw) for x in (plain, refit))
     assert after <= before and torch.equal(refit["trellis"], plain["trellis"])
