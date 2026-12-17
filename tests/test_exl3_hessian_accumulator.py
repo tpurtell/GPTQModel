@@ -197,6 +197,52 @@ def test_fused_kernel_is_bit_identical_to_cublas_products(ieee_fp32, width, dtyp
 
 
 @cuda
+def test_a_deferred_status_changes_no_byte_and_is_read_once(ieee_fp32, monkeypatch):
+    chunks = [_rows(count, 2048, torch.bfloat16, seed=count) for count in (2048, 2048, 133, 1024, 1)]
+    deferred = Accumulator(2048, device="cuda", fail_stop=True, kernel="fused", defer_status=True)
+    direct = Accumulator(2048, device="cuda", fail_stop=True, kernel="fused")
+    for chunk in chunks:
+        assert deferred.add(chunk) == direct.add(chunk)
+    assert deferred.count == direct.count and torch.equal(_bits(deferred), _bits(direct))
+    trusted = module._trusted_rows(2048, torch.device("cuda", 0), 128)
+    with monkeypatch.context() as patch:
+        original, transfers = torch.Tensor.item, []
+        patch.setattr(torch.Tensor, "item", lambda tensor: (transfers.append(1), original(tensor))[1])
+        state = Accumulator(2048, device="cuda:0", fail_stop=True, kernel="fused", defer_status=True)
+        for _ in range(3):
+            state.add(chunks[0])
+        assert transfers == []
+        state.snapshot()
+        assert len(transfers) == 1
+    assert 128 in trusted
+
+
+@cuda
+def test_a_deferred_status_lets_no_nonfinite_hessian_out(ieee_fp32):
+    state = Accumulator(2048, device="cuda", fail_stop=True, kernel="fused", defer_status=True)
+    rows = _rows(256, 2048, torch.float32, seed=3)
+    bad = rows.clone()
+    bad[150, 2] = float("nan")
+    for chunk in (rows, bad, rows):
+        state.add(chunk)
+    with pytest.raises(ValueError, match="nonfinite FP32"):
+        state.snapshot()
+    with pytest.raises(RuntimeError, match="failed partial"):
+        state.add(rows)
+
+
+def test_a_deferred_status_needs_fail_stop_and_leaves_the_exact_path_as_it_is():
+    with pytest.raises(ValueError, match="deferred status"):
+        Accumulator(8, device="cpu", defer_status=True)
+    state = Accumulator(8, device="cpu", fail_stop=True, defer_status=True)
+    reference, x = Accumulator(8, device="cpu", fail_stop=True), torch.randn(301, 8)
+    state.add(x), reference.add(x)
+    assert torch.equal(state.snapshot(), reference.snapshot())
+    with pytest.raises(ValueError, match="nonfinite FP32"):
+        state.add(torch.full((2, 8), float("nan")))
+
+
+@cuda
 def test_fused_snapshot_is_symmetric_and_zero_rows_match(ieee_fp32):
     assert torch.equal(Accumulator(2048, device="cuda", kernel="fused").snapshot(),
                        Accumulator(2048, device="cuda", kernel="torch").snapshot())
