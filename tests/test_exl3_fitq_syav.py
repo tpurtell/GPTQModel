@@ -325,11 +325,11 @@ def test_code_ids_and_tile_widths():
     """docs/exl3-fitq-layout.md 2.1: the marker is the code id, each code has its own 16 * rate int16 tile, and no
     width is ever truncated (2.5 is t2p5, not t2). 32-, 48- and 96-int16 tiles are shared by several codes, so only
     the marker names their code."""
-    assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1046]
-    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 4: 4, 6: 1046, 8: 8}
-    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 4: 64, 6: 96, 8: 128}
+    assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1046, 10235]
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 3.5: 10235, 4: 4, 6: 1046, 8: 8}
+    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 6: 96, 8: 128}
     assert {b: c.code_id for b, c in F.Q2_CODES.items()} == {2: 1022, 3: 1023}
-    assert F.TILE_WIDTHS == {32, 40, 48, 64, 96, 128}
+    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 96, 128}
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
     assert F.code_for_width(2.5).name == "fitq_t2p5" and F.code_of_id(25) is SYAV[2.5]
     assert F.code_for_width(2, F.Q2_CODES) is F.Q2K2

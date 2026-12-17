@@ -28,6 +28,7 @@ import time
 import torch
 
 from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
+from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_q
 from gptqmodel.utils.glm5_core import quantize_projections
 
 
@@ -45,7 +46,7 @@ def hessian(width, generator, rows=4096):
     factors = torch.randn(width, 64, generator=generator)
     x = torch.randn(rows, 64, generator=generator) @ factors.T + torch.randn(rows, width, generator=generator) * 2.0
     x *= torch.exp(torch.randn(width, generator=generator) * 0.5)
-    return {"H": x.T @ x, "count": rows}
+    return {"H": x.T @ x, "count": rows, "finalized": False}
 
 
 def weight(outputs, inputs, generator):
@@ -128,11 +129,13 @@ def main():
           checksum([x] + [t for _, items in stages for w, h in items for t in (w, h["H"])]), flush=True)
     rows = []
     for bits in a.bits:
+        bits = int(bits) if bits == int(bits) else bits
         code = F.code_for_width(bits)
         for keep in a.keep or [code.default_keep]:
             row = {"code": code.name, "bits": bits, "keep": keep}
-            states = F.encode_tiles(x.to(device), code, keep)
-            q = F.qbytes_to_values(F.states_to_qbytes(states, code), code)
+            tiles = fitq_q if isinstance(code, fitq_q.QCode) else F
+            states = tiles.encode_tiles(x.to(device), code, keep)
+            q = tiles.qbytes_to_values(tiles.states_to_qbytes(states, code), code)
             mse = float((x.to(device) - q).double().square().mean())
             row |= {"gaussian_mse": mse, "gaussian_db_above_bound": 10 * math.log10(mse * 4.0 ** bits), "gaussian_sum": checksum([states])}
             encode_group(stages, bits, keep, device)                     # first use: allocations
