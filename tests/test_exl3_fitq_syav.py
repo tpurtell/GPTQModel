@@ -335,7 +335,7 @@ def test_code_ids_and_tile_widths():
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
     assert F.code_for_width(2.5).name == "fitq_t2p5" and F.code_of_id(25) is SYAV[2.5]
     assert F.code_for_width(2, F.Q2_CODES) is F.Q2K2
-    for bad in (2.4, 5, 25, True, "2.5", None):
+    for bad in (2.4, 7, 25, True, "2.5", None):
         with pytest.raises(ValueError):
             F.code_for_width(bad)
     with pytest.raises(ValueError):
@@ -355,7 +355,7 @@ def test_registry_widths_and_validation():
 
     fitq = cb.get_codebook("fitq")
     assert fitq.supports(2) and fitq.supports(2.5) and fitq.supports(3)
-    assert not fitq.supports(5) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
+    assert not fitq.supports(7) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
     assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_t2p5", "fitq_q3k3")
     assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
     assert fitq.marker(2.5) == ("fitq", 25) and fitq.tile_width(2.5) == 40
@@ -367,7 +367,7 @@ def test_registry_widths_and_validation():
     assert F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(1032, dtype=torch.int32))) is F.Q3K2
     with pytest.raises(ValueError, match="has 48-int16 tiles, not 32"):
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(3, dtype=torch.int32)))
-    # a 40-int16 (t2p5) tile needs marker 25, and marker 25 needs a 40-int16 tile
+    # 40-int16 tiles need the marker of a 2.5-bit code, and marker 25 needs 40-int16 tiles
     bad = dict(tensors, trellis=torch.zeros(8, 8, 40, dtype=torch.int16))
     with pytest.raises(ValueError, match="has 32-int16 tiles, not 40"):
         F.validate_fitq_tensors(bad)
@@ -376,7 +376,7 @@ def test_registry_widths_and_validation():
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(25, dtype=torch.int32)))
     with pytest.raises(ValueError, match="not a FITQ code id"):
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(5, dtype=torch.int32)))
-    for width in (16, 36, 44, 80):
+    for width in (16, 36, 44, 112):
         with pytest.raises(ValueError, match="trellis"):
             F.validate_fitq_tensors(dict(tensors, trellis=torch.zeros(8, 8, width, dtype=torch.int16)))
         with pytest.raises(ValueError):
