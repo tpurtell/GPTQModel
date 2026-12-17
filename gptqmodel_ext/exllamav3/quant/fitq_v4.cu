@@ -669,7 +669,7 @@ struct LayV4 {
 
   // Global pool words (u32) per CTA:
   //   bt[62*K] + buf_raw[2*BUF_RAW] + buf_uniq[2*BUF_UNIQ] + tie_tmp[2*HT_N] + tie_out[HT_N]
-  static constexpr int64_t pool_words_per_blk(int K) {
+  static __host__ __device__ constexpr int64_t pool_words_per_blk(int K) {
     return (int64_t)62 * (int64_t)K + (int64_t)(2 * BUF_RAW + 2 * BUF_UNIQ + 3 * HT_N + 64);
   }
 

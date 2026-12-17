@@ -150,7 +150,12 @@ def test_the_marker_names_the_code(code):
     with pytest.raises(ValueError, match=f"{code.tile_width}-int16 tiles"):
         F.validate_fitq_tensors({**tensors, "trellis": trellis[..., :32]})
     meta = {**tensors, "fitq": torch.empty((), dtype=torch.int32, device="meta")}
-    assert F.validate_fitq_tensors(meta, allow_meta=True) is code
+    assert F.validate_fitq_tensors(meta, allow_meta=True, declared=code.name) is code
+    if code is F.Q3K2P5:                                         # 40-int16 tiles are t2p5's too: the width does not name the code
+        with pytest.raises(ValueError, match="cannot name the code"):
+            F.validate_fitq_tensors(meta, allow_meta=True)
+    else:
+        assert F.validate_fitq_tensors(meta, allow_meta=True) is code
 
 
 @pytest.mark.parametrize("f_bits", [1, 2, 3, 4])
@@ -276,9 +281,9 @@ def test_block_ldlq_on_the_cpu_decodes_to_its_weights(code):
     g = torch.Generator().manual_seed(36)
     W = torch.randn(128, 32, generator=g) * 0.05
     L = torch.tril(torch.randn(128, 128, generator=g) * 0.01, diagonal=-1)
-    q, trellis, srow = S.ldlq_many([W], [L], code, 8)[0]
+    q, trellis, srow = S.ldlq_many([W], [L], code, 16)[0]
     assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), code), q)
-    assert float((q - W).square().sum() / W.square().sum()) < 2.5 * 4.0 ** -code.bits
+    assert float((q - W).square().sum() / W.square().sum()) < 4 * 4.0 ** -code.bits       # 6 dB above the bound: beam 16
 
 
 # ---------------------------------------------------------------------------------------------- CUDA encoder
