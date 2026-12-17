@@ -7,7 +7,7 @@ native format exists:
 
 - ``mul1``: ``1.5``, ``2.5``, and ``3.5`` bpw (``24`` / ``40`` / ``56`` int16
   per 16x16 tile, alternating ``KA`` / ``KA+1`` steps with ``MASK = 0xAAAA``).
-- ``fitq``: ``2.5`` (``fitq_t2p5``, ``40`` int16 per tile), ``3.5``
+- ``fitq``: ``2.5`` (``fitq_q3k2p5``, ``40`` int16 per tile), ``3.5``
   (``fitq_q2k3p5``, ``56``), ``4.5`` (``fitq_q3k4p5``, ``72``) and ``5.5`` bpw (``fitq_q3k5p5``, ``88``).
 
 All other fractional widths (e.g. ``2.25``, ``4.5``) and unsupported codebooks

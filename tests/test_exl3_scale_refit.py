@@ -26,11 +26,10 @@ CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4,
 # Every FITQ trellis code (plain8 refits inside its LDLQ): the codebook's own FITQp table and the Q2 / SyAv codes.
 FITQ_CODES = [code for code in F.CODES_BY_ID.values() if code is not F.PLAIN8]
 # The FITQ packages with a trellis code that the shipped quantizer writes: (bits, code table). The `fitq` codebook writes FITQp;
-# the q3k2p5, Q2, SyAv and t6 tables encode through fitq.quantize_fitq(codes=...).
-FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES, "syav": F.SYAV_CODES, "t6": F.T6_CODES,
-               "q3k2p5": F.Q3K2P5_CODES}
+# the Q2, SyAv and t6 tables encode through fitq.quantize_fitq(codes=...).
+FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES, "syav": F.SYAV_CODES, "t6": F.T6_CODES}
 FITQ_PACKAGES = ([(bits, "fitqp") for bits in (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)]
-                 + [(bits, table) for table in ("q2", "syav") for bits in (2, 3)] + [(6, "t6"), (2.5, "q3k2p5")])
+                 + [(bits, table) for table in ("q2", "syav") for bits in (2, 3)] + [(6, "t6"), (2.5, "syav")])
 
 
 def _fitq_decoder(code):

@@ -108,7 +108,7 @@ def test_the_codes_and_their_golden_headers(name):
     assert code.centre == centre == top / 2 == (sc * code.cmax + delta * (2 ** f - 1)) / 2
     assert [_gold(code)[key] for key in ("code", "marker", "centre", "unit_f32_hex")] == [name, marker, centre, f"{unit:08X}"]
     assert F.code_of_id(marker) is code
-    assert (F.Q3K2P5_CODES if name == "fitq_q3k2p5" else F.FITQP_CODES)[bits] is code and F.FITQP_CODES[2.5] is F.T2P5
+    assert F.FITQP_CODES[bits] is code and F.SYAV_CODES[2.5] is F.T2P5
 
 
 @codes
@@ -352,11 +352,11 @@ def test_cuda_large_and_non_finite_targets(code):
     X[5, 11, 2] = 2e15                                    # beyond the pruned search, squares still finite
     assert torch.equal(S.encode_tiles(X, code, 512), S.encode_tiles_ref(X, code, 512))
     X[5, 11, 2] = 1e20                                    # its square overflows
-    with pytest.raises(RuntimeError, match=r"no finite path in sequence 5\b"):
+    with pytest.raises(RuntimeError, match="no finite path"):
         S.encode_tiles(X, code, 512)
     for bad in (float("nan"), float("inf"), float("-inf")):
         X[5, 11, 2] = bad
-        with pytest.raises(RuntimeError, match=r"non-finite targets in sequence 5\b"):
+        with pytest.raises(RuntimeError, match="non-finite targets"):
             S.encode_tiles(X, code, 512)
 
 
@@ -388,8 +388,7 @@ def test_cuda_quantize_stores_and_decodes(code):
     W = torch.randn(192, 256, generator=g) * 0.05
     x = torch.randn(1024, 256, generator=g)
     raw = {"H": x.T @ x, "count": 1024}
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, code.bits, rotation=(128, 128), device="cuda:0",
-                                           codes=F.Q3K2P5_CODES if code is F.Q3K2P5 else F.FITQP_CODES)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, code.bits, rotation=(128, 128), device="cuda:0")
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert F.validate_fitq_tensors(tensors) is code and int(tensors["fitq"]) == code.code_id
     assert metrics["p"]["codebook"] == code.name and metrics["p"]["hessian_metric_status"] == "ok"

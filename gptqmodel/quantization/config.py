@@ -1046,7 +1046,7 @@ def _normalize_exl3_bits(
     (``K`` in ``1..8``). ``mul1`` additionally supports half-rate widths
     ``{1.5, 2.5, 3.5}`` (``16 * K`` uint16 words per tile, alternating
     ``KA``/``KA+1`` steps with ``MASK = 0xAAAA``), and ``fitq`` supports ``2.5``
-    (``fitq_t2p5``), ``3.5`` (``fitq_q2k3p5``), ``4.5`` (``fitq_q3k4p5``) and ``5.5`` (``fitq_q3k5p5``). All other fractional widths or codebook combinations are
+    (``fitq_q3k2p5``), ``3.5`` (``fitq_q2k3p5``), ``4.5`` (``fitq_q3k4p5``) and ``5.5`` (``fitq_q3k5p5``). All other fractional widths or codebook combinations are
     rejected rather than silently quantized narrower. A fractional *average* is
     expressed with per-module ``dynamic`` widths.
     """

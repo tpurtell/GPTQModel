@@ -16,7 +16,7 @@
 # The 6-bit code q4k6 and the 3.5-bit code q2k3p5 are FITQ's as well (same project and license): their value functions,
 # value arithmetic, centres and units.
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, q2k3p5, t4, q4k6 and plain8. `suh` holds
+# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2, 2.5 and 3 bits, q2k3p5, t4, q4k6 and plain8. `suh` holds
 # signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
 # scores an encode on held-out rows. The SyAv, Q2 and t6 tables encode through `codes`.
 #
@@ -134,10 +134,8 @@ CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q
                                              Q3K5P5, T6, Q4K6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
 # T6_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
+FITQP_CODES = {2: Q3K2, 2.5: Q3K2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
                8: PLAIN8}
-# 2.5 bits with the Q3 value function; the `fitq` codebook writes t2p5 at this width.
-Q3K2P5_CODES = {2.5: Q3K2P5}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
 T6_CODES = {6: T6}
 SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
@@ -1582,7 +1580,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     quant_args: K, seed, sigma_reg, devices, rotation ((input, output) Hadamard block widths: powers of two >= 128
                 dividing in and out); optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
-    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
+    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> q3k2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
            6 -> q4k6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), T6_CODES (6 -> t6) or SYAV_CODES (2 -> t2,
            2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
@@ -1751,7 +1749,7 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rota
     weights:  {name: native weight [out, in]} (bf16 / fp16 / fp32); in must be a multiple of 128.
     hessians: {name: raw Hessian mapping {"H": fp32 XTX [in, in], "count": rows}} (not mutated); several names
               may share one mapping object.
-    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
+    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_q3k2p5, 3 -> fitq_q3k3,
               3.5 -> fitq_q2k3p5, 4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
     rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.

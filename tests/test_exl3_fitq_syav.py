@@ -323,17 +323,17 @@ def test_lockstep_ldlq_equals_one_matrix_at_a_time():
 
 def test_code_ids_and_tile_widths():
     """docs/exl3-fitq-layout.md 2.1: the marker is the code id, each code has its own 16 * rate int16 tile, and no
-    width is ever truncated (2.5 is t2p5, not t2). 32-, 40-, 48- and 96-int16 tiles are shared by several codes, so only
+    width is ever truncated (2.5 is q3k2p5, not q3k2). 32-, 40-, 48- and 96-int16 tiles are shared by several codes, so only
     the marker names their code."""
     assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1035, 1046, 10235, 10325, 10345, 10355]
-    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 3.5: 10235, 4: 4, 4.5: 10345, 5: 1035,
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 10325, 3: 1033, 3.5: 10235, 4: 4, 4.5: 10345, 5: 1035,
                                                                      5.5: 10355, 6: 1046, 8: 8}
     assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 4.5: 72, 5: 80, 5.5: 88,
                                                                        6: 96, 8: 128}
     assert {b: c.code_id for b, c in F.Q2_CODES.items()} == {2: 1022, 3: 1023}
     assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 72, 80, 88, 96, 128}
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
-    assert F.code_for_width(2.5).name == "fitq_t2p5" and F.code_of_id(25) is SYAV[2.5]
+    assert F.code_for_width(2.5).name == "fitq_q3k2p5" and F.code_of_id(25) is SYAV[2.5]
     assert F.code_for_width(2, F.Q2_CODES) is F.Q2K2
     for bad in (2.4, 7, 25, True, "2.5", None):
         with pytest.raises(ValueError):

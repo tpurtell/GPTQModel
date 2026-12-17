@@ -10,10 +10,10 @@ This is the exact storage and decode contract for the FITQ codes of the EXL3 qua
 One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`), reads and writes these tensors:
 
 - It reads every code above by its marker (section 2.1), whichever code table wrote it.
-- It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_t2p5` at 2.5, `fitq_q3k3` at 3, `fitq_q2k3p5` at 3.5, `fitq_t4` at 4,
+- It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_q3k2p5` at 2.5, `fitq_q3k3` at 3, `fitq_q2k3p5` at 3.5, `fitq_t4` at 4,
   `fitq_q3k4p5` at 4.5, `fitq_q3k5` at 5, `fitq_q3k5p5` at 5.5, `fitq_q4k6` at 6 and `fitq_plain8` at 8; `suh` can carry input-channel scales (section 5).
-- The 2.5-bit Q code `fitq_q3k2p5`, the Q2 codes (`fitq_q2k2`, `fitq_q2k3`), the first 6-bit code `fitq_t6` and the SyAv `fitq_t2` / `fitq_t3` are
-  written only through `fitq.quantize_fitq(..., codes=Q3K2P5_CODES / Q2_CODES / T6_CODES / SYAV_CODES)`. Earlier versions wrote SyAv
+- The Q2 codes (`fitq_q2k2`, `fitq_q2k3`), the first 6-bit code `fitq_t6` and the SyAv `fitq_t2` / `fitq_t2p5` / `fitq_t3` are
+  written only through `fitq.quantize_fitq(..., codes=Q2_CODES / T6_CODES / SYAV_CODES)`. Earlier versions wrote SyAv
   at 2 and 3 bits and `fitq_t6` at 6; the decoder here still reads both by their marker.
 
 FITQ is the code family of <https://github.com/Morrowmake/fitq> (Apache-2.0; spec `FORMAT.md`, CC BY 4.0). Only its
@@ -76,14 +76,14 @@ its **code id**:
 | `fitq_q2k2` | 2 | - | 32 | 16 | 1022 | `codes=Q2_CODES` |
 | `fitq_q2k3` | 3 | - | 48 | 24 | 1023 | `codes=Q2_CODES` |
 | `fitq_q3k2` | 2 | - | 32 | 16 | 1032 | `fitq` |
-| `fitq_q3k2p5` | 2.5 | 10 | 40 | 20 | 10325 | `codes=Q3K2P5_CODES` |
+| `fitq_q3k2p5` | 2.5 | 10 | 40 | 20 | 10325 | `fitq` |
 | `fitq_q3k3` | 3 | - | 48 | 24 | 1033 | `fitq` |
 | `fitq_q2k3p5` | 3.5 | 6 | 56 | 28 | 10235 | `fitq` |
 | `fitq_q3k4p5` | 4.5 | 10 | 72 | 36 | 10345 | `fitq` |
 | `fitq_q3k5` | 5 | 8 | 80 | 40 | 1035 | `fitq` |
 | `fitq_q3k5p5` | 5.5 | 6 | 88 | 44 | 10355 | `fitq` |
 | `fitq_t2` | 2 | 8 | 32 | 16 | 2 | `codes=SYAV_CODES` |
-| `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 | `fitq` |
+| `fitq_t2p5` | 2.5 | 10 | 40 | 20 | 25 | `codes=SYAV_CODES` |
 | `fitq_t3` | 3 | 12 | 48 | 24 | 3 | `codes=SYAV_CODES` |
 | `fitq_t4` | 4 | - | 64 | 32 | 4 | `fitq` |
 | `fitq_t6` | 6 | - | 96 | 48 | 6 | `codes=T6_CODES` |

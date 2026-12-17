@@ -39,7 +39,7 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         raise ValueError("unsupported EXL3 codebook")
     if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
-    # FITQ also takes 2.5 (t2p5), 3.5 (q2k3p5), 4.5 (q3k4p5) and 5.5 (q3k5p5), MUL1 half-rate 1.5 / 2.5 / 3.5.
+    # FITQ also takes 2.5 (q3k2p5), 3.5 (q2k3p5), 4.5 (q3k4p5) and 5.5 (q3k5p5), MUL1 half-rate 1.5 / 2.5 / 3.5.
     fractional = (
         (codebook == "fitq" and isinstance(bits, float) and bits in (2.5, 3.5, 4.5, 5.5))
         or (codebook == "mul1" and isinstance(bits, float) and bits in (1.5, 2.5, 3.5))
