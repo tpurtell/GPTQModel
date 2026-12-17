@@ -356,9 +356,9 @@ def test_registry_widths_and_validation():
     fitq = cb.get_codebook("fitq")
     assert fitq.supports(2) and fitq.supports(2.5) and fitq.supports(3)
     assert not fitq.supports(7) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
-    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_t2p5", "fitq_q3k3")
-    assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
-    assert fitq.marker(2.5) == ("fitq", 25) and fitq.tile_width(2.5) == 40
+    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_q3k2p5", "fitq_q3k3")
+    assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 10325
+    assert fitq.marker(2.5) == ("fitq", 10325) and fitq.tile_width(2.5) == 40
     W, raw = _synthetic(seed=3, n=128, rows=1024)
     packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, rotation=(128, 128), device="cpu", keep=16, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
@@ -384,29 +384,31 @@ def test_registry_widths_and_validation():
     assert F.decode_tiles(torch.zeros(1, 1, 40, dtype=torch.int16), SYAV[2.5]).tolist() == [[[0] * 256]]
 
 
-def test_t2p5_end_to_end_through_the_core_and_module_readers():
-    """A quantized t2p5 projection: 40-int16 tiles, marker 25, and every reader in this repository (the core-tensor
-    validator, the reference reconstruction, the torch module and its tensor-storage entry) takes it."""
+@pytest.mark.parametrize("codes,name,marker", [(None, "fitq_q3k2p5", 10325), (SYAV, "fitq_t2p5", 25)])
+def test_2p5_bits_end_to_end_through_the_core_and_module_readers(codes, name, marker):
+    """A 2.5-bit projection of either code: 40-int16 tiles, told apart by the marker, and every reader in this repository
+    (the core-tensor validator, the reference reconstruction, the torch module and its tensor-storage entry) takes it."""
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(seed=5, n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, rotation=(128, 128), device="cpu", keep=32)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, rotation=(128, 128), device="cpu", keep=32,
+                                            **({} if codes is None else {"codes": codes}))
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
-    assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == 25
-    assert metrics["p"]["codebook"] == "fitq_t2p5" and metrics["p"]["fitq_keep"] == 32
+    assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == marker
+    assert metrics["p"]["codebook"] == name and metrics["p"]["fitq_keep"] == 32
     evidence = validate_core_tensors(tensors, [128, 128], codebook="fitq")
     assert evidence["bits"] == 2.5
     ref = reconstruct_exl3_tensors(tensors, device="cpu")
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         layer = cls.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
         entry = layer.tensor_storage_entry()
-        assert entry["codebook"] == "fitq_t2p5" and entry["bits_per_weight"] == 2.5
+        assert entry["codebook"] == name and entry["bits_per_weight"] == 2.5
         shell = cls(in_features=128, out_features=128, name="p", tensor_storage=entry)
         assert shell.tensor_storage_entry() == entry
-    # the Torch backend runs t2p5 (review 2235): its geometry check takes the 40-int16 FITQ tile
+    # the Torch backend runs 2.5 bits (review 2235): its geometry check takes the 40-int16 FITQ tile
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     assert layer._stored_features() == (128, 128)
     assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
