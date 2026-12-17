@@ -194,6 +194,8 @@ def syav_words_all(x: torch.Tensor) -> torch.Tensor:
 def states_to_qbytes(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
     """u8 values [..., n, 4] of encoder states: SyAv: the 32-bit state; split trellis: low 32 bits = coarse state,
     bits 32..47 = four fine nibbles."""
+    if isinstance(code, StreamCode):
+        return fitq_stream.states_to_qbytes(states, code).to(torch.uint8)
     if isinstance(code, SyavCode):
         r = syav_words_all(states.to(torch.int64) & M32)
         return torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1).to(torch.uint8)
@@ -702,7 +704,10 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
     use the fused class-list beam kernel up to keep 2048 and the vendored pmsplit kernel otherwise (`reference`
     selects its unpruned reference pass); CPU tensors use the torch implementation of the same rule. SyAv codes
-    (t2, t2p5, t3) use FITQ's SyAv rule (`_encode_syav`: the vendored syav_fused kernel on CUDA, else torch)."""
+    (t2, t2p5, t3) use FITQ's SyAv rule (`_encode_syav`: the vendored syav_fused kernel on CUDA, else torch), the
+    stream-order codes `fitq_stream.encode_tiles`."""
+    if isinstance(code, StreamCode):
+        return fitq_stream.encode_tiles(X, code, keep, reference=reference)
     if not isinstance(code, (SplitCode, SyavCode)):
         raise TypeError(f"FITQ encoder expects a SplitCode or SyavCode, got {type(code).__name__}")
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):

@@ -289,9 +289,9 @@ def test_cuda_block_ldlq_equals_the_reference_and_its_batch():
             assert torch.equal(trellis, trellis_ref) and torch.equal(srow, srow_ref)
             assert torch.equal(q.view(torch.int32), q_ref.view(torch.int32))
             assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), CODE).view(torch.int32), q.view(torch.int32))
-    Ws[1][40, 3] = float("nan")
+    Ls[0][200, 3] = float("nan")                                 # the weights are checked before; this reaches the targets
     with pytest.raises(RuntimeError, match="non-finite targets in block LDLQ"):
-        S.ldlq_many([Ws[1]], [None], CODE, 256)
+        S.ldlq_many([Ws[0]], [Ls[0]], CODE, 256)
 
 
 @cuda
