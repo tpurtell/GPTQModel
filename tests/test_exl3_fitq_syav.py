@@ -304,7 +304,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
 def test_default_keep_is_fitqs_default_effort():
     assert [SYAV[b].default_keep for b in (2, 2.5, 3)] == [2048, 512, 128]
     assert (F.T4.default_keep, F.T6.default_keep) == (1024, 1024)
-    assert all(code.default_keep == 2048 for code in (F.Q2K2, F.Q2K3, F.Q3K2, F.Q3K3))
+    assert all(code.default_keep == 1024 for code in (F.Q2K2, F.Q2K3, F.Q3K2, F.Q3K3))
 
 
 def test_lockstep_ldlq_equals_one_matrix_at_a_time():

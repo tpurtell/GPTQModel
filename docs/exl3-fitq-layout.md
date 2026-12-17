@@ -63,7 +63,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 - A tensor carries exactly one of `.mcg`, `.mul1`, `.fitq` (none = 3INST).
 - Config marker: the per-module `tensor_storage` entry carries `"codebook":` the code name (`"fitq_q3k2"`,
   `"fitq_t4"`, ...), and the quantize config uses `codebook: "fitq"` (the FITQp code follows from the
-  module's bit width, `bits` 2.5 for `fitq_t2p5`, 3.5 for `fitq_q2k3p5`; the width is never truncated to an integer).
+  module's bit width, `bits` 2.5 for `fitq_q3k2p5`, 3.5 for `fitq_q2k3p5`; the width is never truncated to an integer).
 - `fitq_srow` cannot be folded into `svh`: `svh` applies after the output Hadamard, `fitq_srow` before it.
 
 ### 2.1 Code ids and non-integer widths
@@ -385,10 +385,10 @@ not part of this format.
   FITQ's split-trellis beam Viterbi (vendored `pmsplit.cu`, Apache-2.0; `keep` = 1024 by default, tail-biting in
   two passes).
 - Rounding for the Q codes: the same block LDLQ; the tile encoder is the split-trellis beam Viterbi with the Q
-  value function (`fitq_split_beam.cu`; `keep` = 2048 by default, tail-biting in two passes).
+  value function (`fitq_split_beam.cu`; `keep` = 1024 by default, tail-biting in two passes).
 - Rounding for `q2k3p5`: the same block LDLQ; the tile encoder is FITQ's fused beam Viterbi for this code
   (`fitq_q2_l24.cu`; `keep` = 1024 by default, tail-biting in two passes), with the torch reference search in `fitq_stream.py`.
-- Rounding for `q3k5`: as for the Q codes, with `keep` = 1024 by default.
+- Rounding for `q3k5`: as for the Q codes.
 - Rounding for `q3k2p5` / `q3k4p5` / `q3k5p5`: the same block LDLQ; the tile encoder is FITQ's fused encoder of the codes with 4
   values per step (`fitq_v4.cu`; `keep` = 1024 by default, tail-biting in two passes). A step looks at no more than the 4096
   transitions with the smallest cost, and pass 2 only at symbols that still lead into its end group.
