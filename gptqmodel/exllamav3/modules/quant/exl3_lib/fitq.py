@@ -123,14 +123,21 @@ Q3K2 = QCode("q3", 0, _f32_from_bits(0x3E080380), delta=0, centre=22.5, code_id=
 Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=1033, name="fitq_q3k3")
 # The stream-order split codes (docs/exl3-fitq-layout.md section 3.6): marker 10v and the width's digits without the point.
 Q2K3P5 = StreamCode("fitq_q2k3p5", 3.5, "q2", 24, 6, 2, 1, 4, 21.0, 0x3E14F4B8, 10235)
+Q3K2P5 = StreamCode("fitq_q3k2p5", 2.5, "q3", 32, 10, 0, 1, 0, 22.5, 0x3E05617A, 10325)
+Q3K4P5 = StreamCode("fitq_q3k4p5", 4.5, "q3", 32, 10, 2, 1, 4, 28.5, 0x3DFCE181, 10345)
+Q3K5P5 = StreamCode("fitq_q3k5p5", 5.5, "q3", 24, 6, 4, 3, 4, 97.5, 0x3D1DDC2B, 10355)
 Q3K5 = StreamCode("fitq_q3k5", 5, "q3", 32, 8, 3, 4, 7, 114.5, 0x3D073D59, 1035)
 
 # Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1). A width's tile size is shared by
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
-CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q2K3P5, T4, Q3K5, T6, Q4K6, PLAIN8)}
+CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q3K2P5, Q2K3P5, T4, Q3K4P5, Q3K5,
+                                             Q3K5P5, T6, Q4K6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
 # T6_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 5: Q3K5, 6: Q4K6, 8: PLAIN8}
+FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
+               8: PLAIN8}
+# 2.5 bits with the Q3 value function; the `fitq` codebook writes t2p5 at this width.
+Q3K2P5_CODES = {2.5: Q3K2P5}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
 T6_CODES = {6: T6}
 SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}

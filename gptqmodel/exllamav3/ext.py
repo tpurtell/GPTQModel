@@ -99,6 +99,7 @@ def _source_files() -> list[str]:
         "quant/fitq_plain8.cu",
         "quant/fitq_syav.cu",
         "quant/fitq_q2_l24.cu",
+        "quant/fitq_v4.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
         "quant/quantize.cu",
@@ -187,6 +188,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_syav_encode_tiles",
         "fitq_q2_l24_encode_tiles",
         "fitq_q2_l24_encode_ldlq_block",
+        "fitq_v4_encode_tiles",
         "fitq_plain8_block",
         "bc_linear_exl3_run",
     ),
@@ -559,6 +561,14 @@ class _ExllamaV3TorchOpsFacade:
         _runtime_op("fitq_q2_l24_encode_ldlq_block")(
             b_w, comp, srow, b_q_out, diff_out, states_out, status_acc, int(f_bits), int(sc), int(delta), int(K),
             float(centre), float(unit))
+
+    def fitq_v4_encode_tiles(self, X: torch.Tensor, L: int, kS: int, f_bits: int, sc: int, delta: int, K: int,
+                             centre: float, unit: float, exact: bool = False):
+        """Tail-biting encode with a Q3 split code of 10 coarse bits per step or a 24-bit window (see quant/fitq_v4.cuh):
+        returns (states, status)."""
+        states, status = _runtime_op("fitq_v4_encode_tiles")(
+            X, int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit), bool(exact))
+        return states, status
 
     def fitq_plain8_block(
         self,
