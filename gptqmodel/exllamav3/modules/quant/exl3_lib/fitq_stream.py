@@ -2,7 +2,7 @@
 #
 # The code math here (coarse value functions, fine words, value arithmetic, the two-pass tail-biting beam rule) is from
 # the FITQ project by Morrowmake (Apache-2.0, Copyright 2026 Morrowmake).
-"""FITQ split-trellis codes stored in stream order: `fitq_q2k3p5` (3.5 bits). Reference decode, pack, search and block
+"""FITQ split-trellis codes stored in stream order: `fitq_q2k3p5` (3.5 bits) and `fitq_q3k5` (5 bits). Reference decode, pack, search and block
 LDLQ; the codes are fixed instances in `fitq.py`, the layout is docs/exl3-fitq-layout.md section 3.6.
 
   - A step is 4 values. The coarse stream gives each step `kS` new bits; its state is the last `L` stream bits. Each value
@@ -21,6 +21,7 @@ from .fitq_q import CMAX, M32, _bits_of, _err_tables_ref, _float_of, _step_err_r
 
 _BEAM_MAX_KEEP = 2048
 DEFAULT_KEEP = 1024
+CMAX_QMODE = {"q2": 2, "q3": 3}                   # the kernels' number of a value function
 _FINE_WORDS = {0: 0, 1: 8, 2: 16, 3: 24, 4: 32}   # u32 words of 64 steps, by fine bits per value
 
 
@@ -245,7 +246,14 @@ def encode_tiles_ref(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP
 
 
 # --------------------------------------------------------------------------------------------- CUDA encoder
-_has_kernel = lambda code: (code.coarse, code.L, code.kS) == ("q2", 24, 6)
+def _kernel(code: StreamCode) -> str | None:
+    """The fused CUDA encoder of a code: `q2_l24` (fitq_q2_l24.cu, with its own exact retry), `split` (fitq_split_beam.cu, which
+    hands unsettled tiles back) or None."""
+    return {("q2", 24, 6): "q2_l24", ("q3", 32, 8): "split"}.get((code.coarse, code.L, code.kS))
+
+
+def _split_args(code: StreamCode, keep: int) -> tuple:
+    return (CMAX_QMODE[code.coarse], code.f_bits, code.sc, code.delta, int(keep), fitq_q._STD_FV_CPU, code.centre, code.unit)
 
 
 def _raise_for(status: int, where: str):
@@ -261,11 +269,20 @@ def _raise_for(status: int, where: str):
 def encode_tiles(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP, *, reference: bool = False,
                  exact: bool = False) -> torch.Tensor:
     """Tail-biting encode of targets X [B, 64, 4] -> states [B, 64]: the fused CUDA kernel for CUDA tensors and beams up to
-    2048, bit-identical to the reference search, which runs everything else. `exact` runs the kernel's unpruned retry
-    path on every tile."""
+    2048, bit-identical to the reference search, which runs everything else. `exact` runs the unpruned search on every tile
+    (the kernel's own retry path where it has one)."""
     _check_targets(X, keep)
-    if reference or not X.is_cuda or keep > _BEAM_MAX_KEEP or not _has_kernel(code) or X.shape[0] == 0:
+    kernel = _kernel(code)
+    if reference or not X.is_cuda or keep > _BEAM_MAX_KEEP or kernel is None or X.shape[0] == 0:
         return encode_tiles_ref(X, code, keep)
+    if kernel == "split":
+        if exact:
+            return encode_tiles_ref(X, code, keep)
+        X = X.contiguous()
+        states, retry = fitq_q._ext().fitq_split_encode_tiles(X, *_split_args(code, keep))
+        if retry.numel():
+            states[retry] = encode_tiles_ref(X[retry].contiguous(), code, keep)
+        return states
     states, status = fitq_q._ext().fitq_q2_l24_encode_tiles(X.contiguous(), code.f_bits, code.sc, code.delta, int(keep),
                                                             code.centre, code.unit, exact)
     bad = status != 0
@@ -292,7 +309,8 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     if any(tuple(w.shape) != (k, n) or w.device != device for w in weights) or k % 16 or n % 16:
         raise ValueError("block LDLQ needs 16-aligned matrices of one geometry and device")
     tn, buf_k = n // 16, 128 if k % 128 == 0 else 16
-    fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and _has_kernel(code)
+    kernel = _kernel(code)
+    fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and kernel is not None
     srows = [fitq._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
     scales = torch.cat(srows)
     feedback = any(L is not None for L in Ls)
@@ -318,7 +336,10 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
             w_cat = span[:, bi:bj].transpose(0, 1).reshape(16, count * n)
             c_cat = comp.transpose(0, 1).reshape(16, count * n)
-            if fused:
+            if fused and kernel == "split":
+                fitq_q._ext().fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
+                                                           *_split_args(code, keep))
+            elif fused:
                 fitq_q._ext().fitq_q2_l24_encode_ldlq_block(
                     w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
                     code.centre, code.unit)
@@ -338,7 +359,10 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
             for m, L in enumerate(Ls):
                 if L is not None:
                     prod[m][:i].addmm_(L[i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)
-    _raise_for(int(status.item()), "block LDLQ")
+    flags = int(status.item())
+    if fused and kernel == "split" and flags & 3 == 2:                    # a tile its pruned search did not settle
+        return ldlq_many(weights, Ls, code, keep, pb, reference=True)
+    _raise_for(flags, "block LDLQ")
     if not fused and not bool(torch.isfinite(quant).all()):
         _raise_for(4, "block LDLQ")
     return [(quant[m].clone() if count > 1 else quant[m], fitq._words_to_trellis(states_to_words(states[m], code)),
