@@ -869,7 +869,7 @@ calibration_dataset = load_dataset(
 ).select(range(1024))["text"]
 
 qcfg = EXL3Config(
-    bits=4.0,        # integer 1..8 (plus half-rate 1.5/2.5/3.5 on mul1, 2.5 and 3.5 on fitq)
+    bits=4.0,        # integer 1..8 (plus half-rate 1.5/2.5/3.5 on mul1, 2.5/3.5/4.5/5.5 on fitq)
     head_bits=6.0,   # optional higher bitrate for attention heads / sensitive tensors
     codebook="mcg",  # one of: mcg, mul1, 3inst, fitq
 )
