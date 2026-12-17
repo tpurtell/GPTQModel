@@ -260,7 +260,7 @@ def _packed(bits, seed=3):
     return {k.split(".", 1)[1]: v for k, v in packed.items()}
 
 
-@pytest.mark.parametrize("bits", [2, 2.5, 3, 3.5, 4, 6, 8])
+@pytest.mark.parametrize("bits", [2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 8])
 def test_torch_linear_decodes_fitq(bits):
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
@@ -275,7 +275,7 @@ def test_torch_linear_decodes_fitq(bits):
     assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
 
 
-@pytest.mark.parametrize("bits", [2, 2.5, 3, 3.5, 4, 6, 8])
+@pytest.mark.parametrize("bits", [2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 8])
 def test_fitq_storage_entry_meta_shell(bits):
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear

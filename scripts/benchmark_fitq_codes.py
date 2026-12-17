@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Encode time and error of the FITQ codes on fixed inputs.
 
-    python scripts/benchmark_fitq_codes.py [--bits 3 3.5 4] [--keep 2048] [--workers 1 2] [--json FILE]
+    python scripts/benchmark_fitq_codes.py [--bits 3 3.5 4 6 8] [--keep 2048] [--shapes expert core] [--workers 1 2] [--json FILE]
 
 Three parts per code, each with a checksum of the packed output, so that two builds can be compared byte for byte:
 
   - `gaussian`: the mean squared error of the tile encoder on a fixed set of Gaussian tiles of unit variance, in dB above the
     rate-distortion bound 2^(-2K);
-  - `projections`: one 16-expert group in the shapes of a routed expert (two projections [512, 2048] that share a Hessian,
-    then one [2048, 512]) through `quantize_projections` in batches of 32, as the encoder tool does it. `--workers` encode
-    streams run groups at the same time. Time per matrix is wall time over all matrices, the median of `--repeats` runs;
+  - `projections`, the median wall time of `--repeats` runs per matrix and per million weights, in one or both shapes:
+    `expert` is a 16-expert group in the shapes of a routed expert (two projections [512, 2048] that share a Hessian, then
+    one [2048, 512]) through `quantize_projections` in batches of 32, as the encoder tool does it, with `--workers` encode
+    streams that run groups at the same time;
+    `core` is the core of one linear-attention layer (attention [8192, 2048], [4096, 2048] and [2048, 4096], the shared
+    expert's three), one `quantize_projection` after the other on one stream.
+    Without `--shapes`, 6 and 8 bits run `core` and the lower widths `expert`;
   - `error`: the Hessian-weighted relative error, mean over the matrices.
 
 The inputs come from CPU generators with fixed seeds: weights with a spread of row and column scales, Hessians of correlated
@@ -70,10 +74,25 @@ def group(experts, device):
     return [((2048, 128), first), ((128, 128), second)]
 
 
+def core(device):
+    """The same list for the core of one linear-attention layer; every stage is one matrix."""
+    g = torch.Generator().manual_seed(788)
+    attention, gate, out, down = (hessian(width, g, 2 * width) for width in (2048, 2048, 4096, 512))
+    for h in (attention, gate, out, down):
+        h["H"] = h["H"].to(device)
+    return [(rotation, [(weight(outputs, h["H"].shape[0], g).to(device), h)]) for outputs, h, rotation in (
+        (8192, attention, (2048, 128)), (4096, attention, (2048, 128)), (2048, out, (128, 128)),
+        (512, gate, (2048, 128)), (512, gate, (2048, 128)), (2048, down, (128, 128)))]
+
+
 def encode_group(stages, bits, keep, device):
+    if keep is None:                                                     # plain8 has no beam
+        keep = {}
+    else:
+        keep = {"fitq_keep": keep}
     out = []
     for rotation, items in stages:
-        out += quantize_projections(items, bits=bits, codebook="fitq", device=device, rotation=rotation, fitq_keep=keep, max_batch=32)
+        out += quantize_projections(items, bits=bits, codebook="fitq", device=device, rotation=rotation, max_batch=32, **keep)
     return out
 
 
@@ -108,8 +127,9 @@ def run(stages, bits, keep, device, workers, groups):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bits", type=float, nargs="+", default=[3, 3.5, 4])
+    ap.add_argument("--bits", type=float, nargs="+", default=[3, 3.5, 4, 6, 8])
     ap.add_argument("--keep", type=int, nargs="+", help="beam widths; each code's default without it")
+    ap.add_argument("--shapes", nargs="+", choices=["expert", "core"])
     ap.add_argument("--workers", type=int, nargs="+", default=[1, 2])
     ap.add_argument("--experts", type=int, default=16)
     ap.add_argument("--groups", type=int, default=4, help="groups per timed run")
@@ -122,31 +142,40 @@ def main():
     if fraction:
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
 
-    stages = group(a.experts, device)
-    matrices = sum(len(items) for _, items in stages)
+    default = lambda bits: ["core" if bits >= 6 else "expert"]
+    wanted = {shape for bits in a.bits for shape in a.shapes or default(bits)}
+    sets = {shape: group(a.experts, device) if shape == "expert" else core(device) for shape in sorted(wanted)}
     x = torch.randn(a.tiles, 64, 4, generator=torch.Generator().manual_seed(35))
     print("device", torch.cuda.get_device_name(0), "torch", torch.__version__, "inputs",
-          checksum([x] + [t for _, items in stages for w, h in items for t in (w, h["H"])]), flush=True)
+          {"tiles": checksum([x])} | {shape: checksum([t for _, items in stages for w, h in items for t in (w, h["H"])])
+                                      for shape, stages in sets.items()}, flush=True)
     rows = []
     for bits in a.bits:
         bits = int(bits) if bits == int(bits) else bits
         code = F.code_for_width(bits)
-        for keep in a.keep or [code.default_keep]:
+        beams = [None] if code is F.PLAIN8 else a.keep or [code.default_keep]
+        for keep in beams:
             row = {"code": code.name, "bits": bits, "keep": keep}
-            tiles = fitq_q if isinstance(code, fitq_q.QCode) else F
-            states = tiles.encode_tiles(x.to(device), code, keep)
-            q = tiles.qbytes_to_values(tiles.states_to_qbytes(states, code), code)
-            mse = float((x.to(device) - q).double().square().mean())
-            row |= {"gaussian_mse": mse, "gaussian_db_above_bound": 10 * math.log10(mse * 4.0 ** bits), "gaussian_sum": checksum([states])}
-            encode_group(stages, bits, keep, device)                     # first use: allocations
-            for workers in a.workers:
-                runs = [run(stages, bits, keep, device, workers, a.groups) for _ in range(a.repeats)]
-                row[f"ms_per_matrix_w{workers}"] = statistics.median(s for s, _ in runs) / (a.groups * matrices) * 1e3
-                out = runs[-1][1]
-                found = {checksum([packed[name] for packed, _, _ in result for name in SUFFIXES]) for _, result in runs}
-                if len(found) != 1 or row.setdefault("packed_sum", next(iter(found))) not in found:
-                    sys.exit(f"{code.name}: runs differ: {found} {row['packed_sum']}")
-            row["hessian_relative_error"] = statistics.fmean(m["hessian_weighted_relative_error"] for _, m, _ in out)
+            if keep is not None:
+                tiles = fitq_q if isinstance(code, fitq_q.QCode) else F
+                states = tiles.encode_tiles(x.to(device), code, keep)
+                q = tiles.qbytes_to_values(tiles.states_to_qbytes(states, code), code)
+                mse = float((x.to(device) - q).double().square().mean())
+                row |= {"gaussian_mse": mse, "gaussian_db_above_bound": 10 * math.log10(mse * 4.0 ** bits), "gaussian_sum": checksum([states])}
+            for shape in a.shapes or default(bits):
+                stages = sets[shape]
+                matrices, weights = sum(len(items) for _, items in stages), sum(w.numel() for _, items in stages for w, _ in items)
+                found = row[shape] = {"matrices": matrices, "mweights": weights / 1e6}
+                encode_group(stages, bits, keep, device)                 # first use: allocations
+                for workers in a.workers if shape == "expert" else [1]:
+                    groups = a.groups if shape == "expert" else 1
+                    runs = [run(stages, bits, keep, device, workers, groups) for _ in range(a.repeats)]
+                    seconds = statistics.median(s for s, _ in runs) / groups
+                    found[f"ms_per_matrix_w{workers}"], found[f"ms_per_mweight_w{workers}"] = seconds / matrices * 1e3, seconds / weights * 1e9
+                    sums = {checksum([packed[name] for packed, _, _ in result for name in SUFFIXES]) for _, result in runs}
+                    if len(sums) != 1 or found.setdefault("packed_sum", next(iter(sums))) not in sums:
+                        sys.exit(f"{code.name} {shape}: runs differ: {sums} {found['packed_sum']}")
+                found["hessian_relative_error"] = statistics.fmean(m["hessian_weighted_relative_error"] for _, m, _ in runs[-1][1])
             rows.append(row)
             print(json.dumps(row), flush=True)
     if a.json:
