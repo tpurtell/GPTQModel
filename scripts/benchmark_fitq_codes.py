@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Encode time and error of the FITQ codes on fixed inputs.
 
+    python scripts/benchmark_fitq_codes.py --real-experts DIR --workers 1 --groups 1 --json result.json
     python scripts/benchmark_fitq_codes.py [--bits 3 3.5 4 6 8] [--keep 2048] [--shapes expert core] [--workers 1 2] [--json FILE]
 
 Three parts per code, each with a checksum of the packed output, so that two builds can be compared byte for byte:
@@ -16,7 +17,11 @@ Three parts per code, each with a checksum of the packed output, so that two bui
     Without `--shapes`, 6 and 8 bits run `core` and the lower widths `expert`;
   - `error`: the Hessian-weighted relative error, mean over the matrices.
 
-The inputs come from CPU generators with fixed seeds: weights with a spread of row and column scales, Hessians of correlated
+By default all FITQp widths run. With --real-experts, use the layer 20 Qwen4-35B-A3B capture (origin.json and
+layer20-experts.safetensors). The frozen beam panel contains rare, median and frequent experts and their raw Hessians.
+Every width including plain8 uses this same panel. Only the Gaussian tile test still uses generated data.
+
+Otherwise the inputs come from CPU generators with fixed seeds: weights with a spread of row and column scales, Hessians of correlated
 activations. They are the same on every machine with the same torch version (their checksum is printed too).
 """
 import argparse
@@ -28,6 +33,7 @@ import statistics
 import sys
 import threading
 import time
+from pathlib import Path
 
 import torch
 
@@ -74,6 +80,34 @@ def group(experts, device):
     return [((2048, 128), first), ((128, 128), second)]
 
 
+def real_group(root, device):
+    from safetensors import safe_open
+
+    capture = root / "layer20-experts.safetensors"
+    origin = json.loads((root / "origin.json").read_text())
+    with capture.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest != origin["files"][capture.name]:
+        raise ValueError(f"capture checksum mismatch: {capture}")
+    layer = origin["layers"]["20"]
+    experts = layer["chosen"]["beam"]
+    stages, names = [], []
+    with safe_open(str(capture), framework="pt", device="cpu") as data:
+        for stage in ("gate_proj+up_proj", "down_proj"):
+            items = []
+            parts = stage.split("+")
+            rotation = tuple(origin["rotation"][parts[0]])
+            for expert in experts:
+                key = f"{expert}.{stage}"
+                raw = dict(layer["raw"][key], H=data.get_tensor(key + ".H").to(device))
+                for part in parts:
+                    name = f"{expert}.{part}"
+                    names.append(name)
+                    items.append((data.get_tensor(name + ".weight").to(device), raw))
+            stages.append((rotation, items))
+    return stages, names
+
+
 def core(device):
     """The same list for the core of one linear-attention layer; every stage is one matrix."""
     g = torch.Generator().manual_seed(788)
@@ -97,12 +131,13 @@ def encode_group(stages, bits, keep, device):
 
 
 def run(stages, bits, keep, device, workers, groups):
-    """Seconds for `groups` groups on `workers` streams, and the first group's result."""
+    """Seconds for `groups` groups on `workers` streams, and every group's result."""
     results, errors, todo = [None] * groups, [], list(range(groups))
     lock = threading.Lock()
 
     def work():
         try:
+            torch.cuda.set_device(device)
             with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream(device)):
                 while True:
                     with lock:
@@ -122,16 +157,18 @@ def run(stages, bits, keep, device, workers, groups):
     seconds = time.perf_counter() - start
     if errors:
         raise errors[0]
-    return seconds, results[0]
+    return seconds, results
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bits", type=float, nargs="+", default=[3, 3.5, 4, 6, 8])
+    ap.add_argument("--bits", type=float, nargs="+", default=sorted(F.FITQP_CODES))
     ap.add_argument("--keep", type=int, nargs="+", help="beam widths; each code's default without it")
     ap.add_argument("--shapes", nargs="+", choices=["expert", "core"])
     ap.add_argument("--workers", type=int, nargs="+", default=[1, 2])
-    ap.add_argument("--experts", type=int, default=16)
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--experts", type=int, default=16)
+    source.add_argument("--real-experts", type=Path, help="Qwen4 layer 20 capture directory (expert shape only)")
     ap.add_argument("--groups", type=int, default=4, help="groups per timed run")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--tiles", type=int, default=4096)
@@ -143,12 +180,22 @@ def main():
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
 
     default = lambda bits: ["core" if bits >= 6 else "expert"]
-    wanted = {shape for bits in a.bits for shape in a.shapes or default(bits)}
-    sets = {shape: group(a.experts, device) if shape == "expert" else core(device) for shape in sorted(wanted)}
+    if min(a.groups, a.repeats, a.experts, a.tiles, *a.workers) < 1:
+        ap.error("counts must be positive")
+    if a.real_experts:
+        if a.shapes and a.shapes != ["expert"]:
+            ap.error("--real-experts requires the expert shape")
+        a.shapes = ["expert"]
+        stages, names = real_group(a.real_experts, device)
+        sets = {"expert": stages}
+    else:
+        wanted = {shape for bits in a.bits for shape in a.shapes or default(bits)}
+        sets = {shape: group(a.experts, device) if shape == "expert" else core(device) for shape in sorted(wanted)}
     x = torch.randn(a.tiles, 64, 4, generator=torch.Generator().manual_seed(35))
+    inputs = {shape: checksum([t for _, items in stages for w, h in items for t in (w, h["H"])])
+              for shape, stages in sets.items()}
     print("device", torch.cuda.get_device_name(0), "torch", torch.__version__, "inputs",
-          {"tiles": checksum([x])} | {shape: checksum([t for _, items in stages for w, h in items for t in (w, h["H"])])
-                                      for shape, stages in sets.items()}, flush=True)
+          {"tiles": checksum([x])} | inputs, flush=True)
     rows = []
     for bits in a.bits:
         bits = int(bits) if bits == int(bits) else bits
@@ -165,17 +212,28 @@ def main():
             for shape in a.shapes or default(bits):
                 stages = sets[shape]
                 matrices, weights = sum(len(items) for _, items in stages), sum(w.numel() for _, items in stages for w, _ in items)
-                found = row[shape] = {"matrices": matrices, "mweights": weights / 1e6}
-                encode_group(stages, bits, keep, device)                 # first use: allocations
+                found = row[shape] = {"matrices": matrices, "mweights": weights / 1e6, "input_sum": inputs[shape]}
+                torch.cuda.current_stream(device).synchronize()
                 for workers in a.workers if shape == "expert" else [1]:
                     groups = a.groups if shape == "expert" else 1
-                    runs = [run(stages, bits, keep, device, workers, groups) for _ in range(a.repeats)]
-                    seconds = statistics.median(s for s, _ in runs) / groups
-                    found[f"ms_per_matrix_w{workers}"], found[f"ms_per_mweight_w{workers}"] = seconds / matrices * 1e3, seconds / weights * 1e9
-                    sums = {checksum([packed[name] for packed, _, _ in result for name in SUFFIXES]) for _, result in runs}
-                    if len(sums) != 1 or found.setdefault("packed_sum", next(iter(sums))) not in sums:
-                        sys.exit(f"{code.name} {shape}: runs differ: {sums} {found['packed_sum']}")
-                found["hessian_relative_error"] = statistics.fmean(m["hessian_weighted_relative_error"] for _, m, _ in runs[-1][1])
+                    run(stages, bits, keep, device, workers, groups)  # untimed at this concurrency
+                    times = []
+                    for _ in range(a.repeats):
+                        elapsed, results = run(stages, bits, keep, device, workers, groups)
+                        times.append(elapsed / groups)
+                        for result in results:
+                            if len(result) != matrices:
+                                sys.exit(f"{code.name} {shape}: incomplete group")
+                            digest = checksum([packed[name] for packed, _, _ in result for name in SUFFIXES])
+                            if digest != found.setdefault("packed_sum", digest):
+                                sys.exit(f"{code.name} {shape}: runs differ: {digest} vs {found['packed_sum']}")
+                    seconds = statistics.median(times)
+                    found[f"ms_per_matrix_w{workers}"] = seconds / matrices * 1e3
+                    found[f"ms_per_mweight_w{workers}"] = seconds / weights * 1e9
+                errors = [m["hessian_weighted_relative_error"] for _, m, _ in result]
+                found["hessian_relative_error"] = statistics.fmean(errors)
+                if a.real_experts:
+                    found["matrix_errors"] = dict(zip(names, errors, strict=True))
             rows.append(row)
             print(json.dumps(row), flush=True)
     if a.json:

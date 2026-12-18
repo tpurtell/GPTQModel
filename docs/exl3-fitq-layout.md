@@ -452,3 +452,32 @@ The tile layout and row scales stay unchanged.
 
 Per weight: exactly `K` bits in `trellis` (also where it is no integer), plus 16 bits per output feature for `fitq_srow` (and the unchanged
 `suh` / `svh`). A `fitq_t4` tensor is the same size as a K4 MCG / MUL1 tensor plus `2 * out` bytes.
+
+## Benchmark FITQ encoders
+
+Run `python scripts/benchmark_fitq_codes.py --json results.json` for every width in `FITQP_CODES`.
+To compare the same experts across all widths, add `--real-experts DIR`. Supply a Qwen4-35B-A3B capture
+with `layer20-experts.safetensors` and `origin.json`. The latter names the file digest in `files`,
+the block widths in `rotation`, and the expert IDs and Hessian metadata under
+`layers["20"].chosen.beam` and `layers["20"].raw`. The benchmark reads gate, up and down projections
+for each ID. Match `input_sum`, code and beam across builds before comparing `packed_sum` or wall times.
+
+```mermaid
+flowchart TD
+  A{--real-experts} -->|absent| B[group or core with fixed seeds]
+  A -->|directory| C{real_group verifies SHA-256}
+  C -->|mismatch| F[Stop]
+  C -->|match| D[Weights and raw Hessians]
+  B --> E[run once per worker count to warm up]
+  D --> E
+  E --> G[Timed run calls encode_group on each group]
+  G --> H{All groups complete and checksums equal across runs and workers?}
+  H -->|no| F
+  H -->|yes| I[Median ms per matrix and mean Hessian error]
+  style F fill:#fcc,color:#000
+```
+
+| `scripts/benchmark_fitq_codes.py` at `6891e58b4` | Current behavior |
+| --- | --- |
+| Lines 130–147 select five default widths and generate inputs | All FITQp widths, optional captured inputs |
+| Lines 125 and 169–178 return and compare the first group | Verify every timed group after the timer stops |
