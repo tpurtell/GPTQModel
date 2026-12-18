@@ -16,7 +16,7 @@
 # The 6-bit code q4k6 and the 3.5-bit code q2k3p5 are FITQ's as well (same project and license): their value functions,
 # value arithmetic, centres and units.
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, q2k3p5, t4, q4k6 and plain8. `suh` holds
+# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2, 2.5 and 3 bits, q2k3p5, t4, q4k6 and plain8. `suh` holds
 # signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
 # scores an encode on held-out rows. The SyAv, Q2 and t6 tables encode through `codes`.
 #
@@ -123,13 +123,19 @@ Q3K2 = QCode("q3", 0, _f32_from_bits(0x3E080380), delta=0, centre=22.5, code_id=
 Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=1033, name="fitq_q3k3")
 # The stream-order split codes (docs/exl3-fitq-layout.md section 3.6): marker 10v and the width's digits without the point.
 Q2K3P5 = StreamCode("fitq_q2k3p5", 3.5, "q2", 24, 6, 2, 1, 4, 21.0, 0x3E14F4B8, 10235)
+Q3K2P5 = StreamCode("fitq_q3k2p5", 2.5, "q3", 32, 10, 0, 1, 0, 22.5, 0x3E05617A, 10325)
+Q3K4P5 = StreamCode("fitq_q3k4p5", 4.5, "q3", 32, 10, 2, 1, 4, 28.5, 0x3DFCE181, 10345)
+Q3K5P5 = StreamCode("fitq_q3k5p5", 5.5, "q3", 24, 6, 4, 3, 4, 97.5, 0x3D1DDC2B, 10355)
+Q3K5 = StreamCode("fitq_q3k5", 5, "q3", 32, 8, 3, 4, 7, 114.5, 0x3D073D59, 1035)
 
 # Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1). A width's tile size is shared by
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
-CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q2K3P5, T4, T6, Q4K6, PLAIN8)}
+CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q3K2P5, Q2K3P5, T4, Q3K4P5, Q3K5,
+                                             Q3K5P5, T6, Q4K6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
 # T6_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 6: Q4K6, 8: PLAIN8}
+FITQP_CODES = {2: Q3K2, 2.5: Q3K2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
+               8: PLAIN8}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
 T6_CODES = {6: T6}
 SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
@@ -542,8 +548,8 @@ def _err_tables(X: torch.Tensor, code: SplitCode, fma: bool):
     nf = 1 << code.f_bits
     qv = code.sc * torch.arange(code.cmax + 1, device=dev)[:, None] + code.delta * torch.arange(nf, device=dev)[None]
     lev = qv.to(torch.float32) - code.centre
-    if fma:  # d = fma(-(q - c), unit, x): the product is exact in fp64
-        d = (X.double()[..., None, None] - lev.double() * code.unit).to(torch.float32)
+    if fma:  # d = fma(-(q - c), unit, x)
+        d = fitq_q.fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=dev), X[..., None, None])
     else:
         d = X[..., None, None] - lev * torch.tensor(code.unit, dtype=torch.float32, device=dev)
     e = d * d
@@ -770,19 +776,19 @@ _SYAV_BIG = 1 << 62
 
 
 def _syav_dtab(x: torch.Tensor, code: SyavCode) -> torch.Tensor:
-    """d[..., v, q] = fl32(x_v - (q - centre) * unit) for every byte q: the kernels' fmaf(-(q - c), unit, x) (FORMAT.md
-    6.7 levels; (q - c) * unit is exact in fp64, so one rounding to fp32 as in the fma). x [..., 4] -> [..., 4, 256]."""
-    lev = (torch.arange(256, dtype=torch.float64, device=x.device) - code.centre) * code.unit
-    return (x.double()[..., None] - lev).to(torch.float32)
+    """d[..., v, q] = fl32(x_v - (q - centre) * unit) for every byte q, rounded once: the kernels' fmaf(-(q - c), unit, x)
+    (FORMAT.md 6.7 levels). x [..., 4] -> [..., 4, 256]."""
+    lev = torch.arange(256, dtype=torch.float32, device=x.device) - code.centre
+    return fitq_q.fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=x.device), x[..., None])
 
 
 def _syav_err(r: torch.Tensor, dtab: torch.Tensor) -> torch.Tensor:
     """Squared error of value words r [B, M] against the targets of dtab [B, 4, 256], accumulated as the kernels do:
-    e = fmaf(d0, d0, 0), then e = fmaf(dv, dv, e) for v = 1, 2, 3 (dv * dv is exact in fp64)."""
+    e = fmaf(d0, d0, 0), then e = fmaf(dv, dv, e) for v = 1, 2, 3."""
     e = None
     for v in range(4):
-        d = dtab[:, v].gather(1, (r >> (8 * v)) & 0xFF).double()
-        e = (d * d).to(torch.float32) if e is None else (d * d + e.double()).to(torch.float32)
+        d = dtab[:, v].gather(1, (r >> (8 * v)) & 0xFF)
+        e = d * d if e is None else fitq_q.fma_f32(d, d, e)
     return e
 
 
@@ -1574,7 +1580,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     quant_args: K, seed, sigma_reg, devices, rotation ((input, output) Hadamard block widths: powers of two >= 128
                 dividing in and out); optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
-    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
+    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> q3k2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
            6 -> q4k6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), T6_CODES (6 -> t6) or SYAV_CODES (2 -> t2,
            2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
@@ -1743,7 +1749,7 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rota
     weights:  {name: native weight [out, in]} (bf16 / fp16 / fp32); in must be a multiple of 128.
     hessians: {name: raw Hessian mapping {"H": fp32 XTX [in, in], "count": rows}} (not mutated); several names
               may share one mapping object.
-    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
+    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_q3k2p5, 3 -> fitq_q3k3,
               3.5 -> fitq_q2k3p5, 4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
     rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.

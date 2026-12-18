@@ -304,7 +304,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
 def test_default_keep_is_fitqs_default_effort():
     assert [SYAV[b].default_keep for b in (2, 2.5, 3)] == [2048, 512, 128]
     assert (F.T4.default_keep, F.T6.default_keep) == (1024, 1024)
-    assert all(code.default_keep == 2048 for code in (F.Q2K2, F.Q2K3, F.Q3K2, F.Q3K3))
+    assert all(code.default_keep == 1024 for code in (F.Q2K2, F.Q2K3, F.Q3K2, F.Q3K3))
 
 
 def test_lockstep_ldlq_equals_one_matrix_at_a_time():
@@ -323,17 +323,19 @@ def test_lockstep_ldlq_equals_one_matrix_at_a_time():
 
 def test_code_ids_and_tile_widths():
     """docs/exl3-fitq-layout.md 2.1: the marker is the code id, each code has its own 16 * rate int16 tile, and no
-    width is ever truncated (2.5 is t2p5, not t2). 32-, 48- and 96-int16 tiles are shared by several codes, so only
+    width is ever truncated (2.5 is q3k2p5, not q3k2). 32-, 40-, 48- and 96-int16 tiles are shared by several codes, so only
     the marker names their code."""
-    assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1046, 10235]
-    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 25, 3: 1033, 3.5: 10235, 4: 4, 6: 1046, 8: 8}
-    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 6: 96, 8: 128}
+    assert sorted(F.CODES_BY_ID) == [2, 3, 4, 6, 8, 25, 1022, 1023, 1032, 1033, 1035, 1046, 10235, 10325, 10345, 10355]
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 1032, 2.5: 10325, 3: 1033, 3.5: 10235, 4: 4, 4.5: 10345, 5: 1035,
+                                                                     5.5: 10355, 6: 1046, 8: 8}
+    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 4.5: 72, 5: 80, 5.5: 88,
+                                                                       6: 96, 8: 128}
     assert {b: c.code_id for b, c in F.Q2_CODES.items()} == {2: 1022, 3: 1023}
-    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 96, 128}
+    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 72, 80, 88, 96, 128}
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
-    assert F.code_for_width(2.5).name == "fitq_t2p5" and F.code_of_id(25) is SYAV[2.5]
+    assert F.code_for_width(2.5).name == "fitq_q3k2p5" and F.code_of_id(25) is SYAV[2.5]
     assert F.code_for_width(2, F.Q2_CODES) is F.Q2K2
-    for bad in (2.4, 5, 25, True, "2.5", None):
+    for bad in (2.4, 7, 25, True, "2.5", None):
         with pytest.raises(ValueError):
             F.code_for_width(bad)
     with pytest.raises(ValueError):
@@ -353,10 +355,10 @@ def test_registry_widths_and_validation():
 
     fitq = cb.get_codebook("fitq")
     assert fitq.supports(2) and fitq.supports(2.5) and fitq.supports(3)
-    assert not fitq.supports(5) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
-    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_t2p5", "fitq_q3k3")
-    assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 25
-    assert fitq.marker(2.5) == ("fitq", 25) and fitq.tile_width(2.5) == 40
+    assert not fitq.supports(7) and not fitq.supports(2.4) and not fitq.supports(True) and not fitq.supports("2.5")
+    assert (fitq.code(2), fitq.code(2.5), fitq.code(3)) == ("fitq_q3k2", "fitq_q3k2p5", "fitq_q3k3")
+    assert int(fitq.marker_tensors(3)["fitq"]) == 1033 and int(fitq.marker_tensors(2.5)["fitq"]) == 10325
+    assert fitq.marker(2.5) == ("fitq", 10325) and fitq.tile_width(2.5) == 40
     W, raw = _synthetic(seed=3, n=128, rows=1024)
     packed, _ = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2, rotation=(128, 128), device="cpu", keep=16, codes=SYAV)
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
@@ -365,7 +367,7 @@ def test_registry_widths_and_validation():
     assert F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(1032, dtype=torch.int32))) is F.Q3K2
     with pytest.raises(ValueError, match="has 48-int16 tiles, not 32"):
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(3, dtype=torch.int32)))
-    # a 40-int16 (t2p5) tile needs marker 25, and marker 25 needs a 40-int16 tile
+    # 40-int16 tiles need the marker of a 2.5-bit code, and marker 25 needs 40-int16 tiles
     bad = dict(tensors, trellis=torch.zeros(8, 8, 40, dtype=torch.int16))
     with pytest.raises(ValueError, match="has 32-int16 tiles, not 40"):
         F.validate_fitq_tensors(bad)
@@ -374,7 +376,7 @@ def test_registry_widths_and_validation():
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(25, dtype=torch.int32)))
     with pytest.raises(ValueError, match="not a FITQ code id"):
         F.validate_fitq_tensors(dict(tensors, fitq=torch.tensor(5, dtype=torch.int32)))
-    for width in (16, 36, 44, 80):
+    for width in (16, 36, 44, 112):
         with pytest.raises(ValueError, match="trellis"):
             F.validate_fitq_tensors(dict(tensors, trellis=torch.zeros(8, 8, width, dtype=torch.int16)))
         with pytest.raises(ValueError):
@@ -382,29 +384,31 @@ def test_registry_widths_and_validation():
     assert F.decode_tiles(torch.zeros(1, 1, 40, dtype=torch.int16), SYAV[2.5]).tolist() == [[[0] * 256]]
 
 
-def test_t2p5_end_to_end_through_the_core_and_module_readers():
-    """A quantized t2p5 projection: 40-int16 tiles, marker 25, and every reader in this repository (the core-tensor
-    validator, the reference reconstruction, the torch module and its tensor-storage entry) takes it."""
+@pytest.mark.parametrize("codes,name,marker", [(None, "fitq_q3k2p5", 10325), (SYAV, "fitq_t2p5", 25)])
+def test_2p5_bits_end_to_end_through_the_core_and_module_readers(codes, name, marker):
+    """A 2.5-bit projection of either code: 40-int16 tiles, told apart by the marker, and every reader in this repository
+    (the core-tensor validator, the reference reconstruction, the torch module and its tensor-storage entry) takes it."""
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
     from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
     from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
     from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
 
     W, raw = _synthetic(seed=5, n=128, rows=1024)
-    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, rotation=(128, 128), device="cpu", keep=32)
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": raw}, 2.5, rotation=(128, 128), device="cpu", keep=32,
+                                            **({} if codes is None else {"codes": codes}))
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
-    assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == 25
-    assert metrics["p"]["codebook"] == "fitq_t2p5" and metrics["p"]["fitq_keep"] == 32
+    assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == marker
+    assert metrics["p"]["codebook"] == name and metrics["p"]["fitq_keep"] == 32
     evidence = validate_core_tensors(tensors, [128, 128], codebook="fitq")
     assert evidence["bits"] == 2.5
     ref = reconstruct_exl3_tensors(tensors, device="cpu")
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         layer = cls.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
         entry = layer.tensor_storage_entry()
-        assert entry["codebook"] == "fitq_t2p5" and entry["bits_per_weight"] == 2.5
+        assert entry["codebook"] == name and entry["bits_per_weight"] == 2.5
         shell = cls(in_features=128, out_features=128, name="p", tensor_storage=entry)
         assert shell.tensor_storage_entry() == entry
-    # the Torch backend runs t2p5 (review 2235): its geometry check takes the 40-int16 FITQ tile
+    # the Torch backend runs 2.5 bits (review 2235): its geometry check takes the 40-int16 FITQ tile
     layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
     assert layer._stored_features() == (128, 128)
     assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)

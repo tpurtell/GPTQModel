@@ -7,8 +7,8 @@ native format exists:
 
 - ``mul1``: ``1.5``, ``2.5``, and ``3.5`` bpw (``24`` / ``40`` / ``56`` int16
   per 16x16 tile, alternating ``KA`` / ``KA+1`` steps with ``MASK = 0xAAAA``).
-- ``fitq``: ``2.5`` (``fitq_t2p5``, ``40`` int16 per tile) and ``3.5`` bpw
-  (``fitq_q2k3p5``, ``56`` int16 per tile).
+- ``fitq``: ``2.5`` (``fitq_q3k2p5``, ``40`` int16 per tile), ``3.5``
+  (``fitq_q2k3p5``, ``56``), ``4.5`` (``fitq_q3k4p5``, ``72``) and ``5.5`` bpw (``fitq_q3k5p5``, ``88``).
 
 All other fractional widths (e.g. ``2.25``, ``4.5``) and unsupported codebooks
 stay fail-closed. A fractional *average* is expressed with per-module
@@ -61,11 +61,11 @@ def test_mul1_rejects_unsupported_fractional_bits(bits):
 
 
 def test_fitq_accepts_its_fractional_codes_and_rejects_other_fractional_bits():
-    for bits in (2.5, 3.5):
+    for bits in (2.5, 3.5, 4.5, 5.5):
         qc = EXL3Config(bits=bits, codebook="fitq")
         assert qc.bits == bits
         assert qc.to_dict()["bits"] == bits
-    for bad in (1.5, 2.25, 4.5):
+    for bad in (1.5, 2.25, 6.5):
         with pytest.raises(ValueError, match="not an integer trellis width"):
             EXL3Config(bits=bad, codebook="fitq")
 

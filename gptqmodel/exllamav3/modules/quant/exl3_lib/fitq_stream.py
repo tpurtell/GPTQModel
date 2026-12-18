@@ -2,7 +2,8 @@
 #
 # The code math here (coarse value functions, fine words, value arithmetic, the two-pass tail-biting beam rule) is from
 # the FITQ project by Morrowmake (Apache-2.0, Copyright 2026 Morrowmake).
-"""FITQ split-trellis codes stored in stream order: `fitq_q2k3p5` (3.5 bits). Reference decode, pack, search and block
+"""FITQ split-trellis codes stored in stream order: `fitq_q3k2p5` (2.5 bits), `fitq_q2k3p5`
+(3.5), `fitq_q3k4p5` (4.5), `fitq_q3k5` (5) and `fitq_q3k5p5` (5.5). Reference decode, pack, search and block
 LDLQ; the codes are fixed instances in `fitq.py`, the layout is docs/exl3-fitq-layout.md section 3.6.
 
   - A step is 4 values. The coarse stream gives each step `kS` new bits; its state is the last `L` stream bits. Each value
@@ -20,7 +21,9 @@ from . import fitq_q
 from .fitq_q import CMAX, M32, _bits_of, _err_tables_ref, _float_of, _step_err_ref, coarse_word, coarse_words_all
 
 _BEAM_MAX_KEEP = 2048
+_CAP = 4096                                       # transitions a step of the capped rule looks at
 DEFAULT_KEEP = 1024
+CMAX_QMODE = {"q2": 2, "q3": 3}                   # the kernels' number of a value function
 _FINE_WORDS = {0: 0, 1: 8, 2: 16, 3: 24, 4: 32}   # u32 words of 64 steps, by fine bits per value
 
 
@@ -46,6 +49,7 @@ class StreamCode:
         self.LG = L - kS                                                  # state bits that survive into the next step
         self.maskL, self.maskG = (1 << L) - 1, (1 << self.LG) - 1
         self.coarse_words = 2 * kS                                        # 64 steps * kS bits
+        self.capped = _kernel(self) == "v4"                               # its search rule: `beam_pass_capped_ref`
         self.words = self.coarse_words + _FINE_WORDS[f_bits]
         self.tile_width = 2 * self.words
 
@@ -142,10 +146,10 @@ def beam_pass_ref(X: torch.Tensor, start: torch.Tensor, end: torch.Tensor | None
     successor groups with the smallest (cost, group), a group's cost being the minimum over the kept groups that reach it
     (lowest beam index on ties). With an end group the last LG / kS + 1 steps are closed exhaustively: one free symbol,
     then the end group's. Returns states [B, n]."""
+    if code.capped:
+        return beam_pass_capped_ref(X, start, end, code, keep)
     B, n, _ = X.shape
     dev, K, kS, LG = X.device, int(keep), code.kS, code.LG
-    if LG % kS:
-        raise NotImplementedError(f"{code.name}: closing a ring whose {LG} group bits are not whole steps of {kS}")
     close = LG // kS + 1
     if n < close:
         raise ValueError(f"a beam pass of {code.name} needs at least {close} steps")
@@ -203,18 +207,74 @@ def beam_pass_ref(X: torch.Tensor, start: torch.Tensor, end: torch.Tensor | None
     for t in range(n_loop - 1, -1, -1):
         sym_out[:, t] = h_sym[t][ar, j].to(torch.int64)
         j = h_par[t][ar, j].to(torch.int64)
-    g = start.to(device=dev, dtype=torch.int64) & code.maskG
-    xs = torch.empty(B, n, dtype=torch.int64, device=dev)
+    return _with_fine(sym_out, start, fine, code)
+
+
+def _with_fine(sym: torch.Tensor, start: torch.Tensor, fine: torch.Tensor, code: StreamCode) -> torch.Tensor:
+    """The states [B, n] that the symbols visit from the group `start`, with the best fine value of every lane."""
+    B, n = sym.shape
+    g = start.to(device=sym.device, dtype=torch.int64) & code.maskG
+    xs = torch.empty_like(sym)
     for t in range(n):
-        xs[:, t] = ((g << kS) | sym_out[:, t]) & code.maskL
+        xs[:, t] = ((g << code.kS) | sym[:, t]) & code.maskL
         g = xs[:, t] & code.maskG
     if code.f_bits == 0:
         return xs
     c = coarse_words_all(xs, code.coarse)
-    f = torch.zeros(B, n, dtype=torch.int64, device=dev)
+    f = torch.zeros(B, n, dtype=torch.int64, device=sym.device)
     for v in range(4):
         f |= fine[:, :, v].gather(2, ((c >> (8 * v)) & 0xFF)[..., None]).squeeze(-1) << (4 * v)
     return xs | (f << 32)
+
+
+@torch.no_grad()
+def beam_pass_capped_ref(X: torch.Tensor, start: torch.Tensor, end: torch.Tensor | None, code: StreamCode,
+                         keep: int) -> torch.Tensor:
+    """One beam pass with the rule of the codes whose window is not whole steps, or whose encoder is fitq_v4.cu: a step takes at
+    most the `_CAP` transitions with the smallest (cost, state), keeps the best one per successor group (the smaller state
+    on ties) and of those the `keep` with the smallest (cost, group). With an end group a step takes only the symbols that
+    still lead into it: their low bits are the end group's as soon as the remaining steps cannot set them."""
+    B, n, _ = X.shape
+    dev, K, kS, LG = X.device, int(keep), code.kS, code.LG
+    if not bool(torch.isfinite(X).all()):
+        raise RuntimeError("FITQ stream encoder: non-finite targets")
+    tab, fine = _err_tables_ref(X, code)
+    none = (0x7F800000 << 32) | M32                                 # sorts after every finite cost
+    group = start.to(device=dev, dtype=torch.int64)[:, None] & code.maskG
+    cost = torch.zeros(B, 1, dtype=torch.float32, device=dev)
+    g_end = None if end is None else end.to(device=dev, dtype=torch.int64) & code.maskG
+    h_sym, h_par = [], []
+    for t in range(n):
+        rest = (n - 1 - t) * kS
+        forced = 0 if g_end is None else min(max(LG - rest, 0), kS)
+        syms = (torch.arange(1 << (kS - forced), dtype=torch.int64, device=dev) << forced)[None].expand(B, -1)
+        if forced:
+            syms = syms | ((g_end >> rest) & ((1 << forced) - 1))[:, None]
+        x = ((group[:, :, None] << kS) | syms[:, None]) & code.maskL
+        total = cost[:, :, None] + _step_err_ref(coarse_word(x, t, code.coarse), tab[:, t])
+        count = total.shape[1] * total.shape[2]
+        key = ((_bits_of(total) << 32) | x).reshape(B, count)
+        key, where = torch.topk(key, min(count, _CAP), dim=1, largest=False, sorted=True)
+        u, x = key >> 32, key & M32
+        parent = where // syms.shape[1]
+        # Per group the first of the sorted transitions: smallest cost, then smallest state.
+        order = torch.sort(x & code.maskG, dim=1, stable=True)
+        first = torch.ones_like(order.values, dtype=torch.bool)
+        first[:, 1:] = order.values[:, 1:] != order.values[:, :-1]
+        u, x, parent = (v.gather(1, order.indices) for v in (u, x, parent))
+        rank = torch.where(first & (u < 0x7F800000), (u << 32) | (x & code.maskG), none)
+        rank, best = torch.topk(rank, min(rank.shape[1], K), dim=1, largest=False, sorted=True)
+        cost, group = _float_of(rank >> 32), rank & code.maskG
+        h_sym.append(x.gather(1, best) & ((1 << kS) - 1))
+        h_par.append(parent.gather(1, best))
+    if not bool(torch.isfinite(cost[:, 0]).all()):
+        raise RuntimeError("FITQ stream encoder: no finite path (non-finite or overflowing targets)")
+    j = torch.zeros(B, 1, dtype=torch.int64, device=dev)
+    sym = torch.empty(B, n, dtype=torch.int64, device=dev)
+    for t in range(n - 1, -1, -1):
+        sym[:, t:t + 1] = h_sym[t].gather(1, j)
+        j = h_par[t].gather(1, j)
+    return _with_fine(sym, start, fine, code)
 
 
 def _check_targets(X: torch.Tensor, keep: int):
@@ -245,7 +305,15 @@ def encode_tiles_ref(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP
 
 
 # --------------------------------------------------------------------------------------------- CUDA encoder
-_has_kernel = lambda code: (code.coarse, code.L, code.kS) == ("q2", 24, 6)
+def _kernel(code: StreamCode) -> str | None:
+    """The fused CUDA encoder of a code: `q2_l24` (fitq_q2_l24.cu, with its own exact retry), `split` (fitq_split_beam.cu, which
+    hands unsettled tiles back), `v4` (fitq_v4.cu, tiles only, with its own exact kernel) or None."""
+    return {("q2", 24, 6): "q2_l24", ("q3", 32, 8): "split", ("q3", 32, 10): "v4", ("q3", 24, 6): "v4"}.get(
+        (code.coarse, code.L, code.kS))
+
+
+def _split_args(code: StreamCode, keep: int) -> tuple:
+    return (CMAX_QMODE[code.coarse], code.f_bits, code.sc, code.delta, int(keep), fitq_q._STD_FV_CPU, code.centre, code.unit)
 
 
 def _raise_for(status: int, where: str):
@@ -257,17 +325,35 @@ def _raise_for(status: int, where: str):
         raise RuntimeError(f"FITQ stream encoder: {where} produced non-finite weights")
 
 
+def _launch(kernel: str, X: torch.Tensor, code: StreamCode, keep: int, exact: bool):
+    ext = fitq_q._ext()
+    if kernel == "v4":
+        # Like the reference, this kernel drops every group whose cost is not finite: a tile whose every path overflows has
+        # no path, and its status says so.
+        return ext.fitq_v4_encode_tiles(X, code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre,
+                                        code.unit, exact)
+    return ext.fitq_q2_l24_encode_tiles(X, code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit, exact)
+
+
 @torch.no_grad()
 def encode_tiles(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP, *, reference: bool = False,
                  exact: bool = False) -> torch.Tensor:
     """Tail-biting encode of targets X [B, 64, 4] -> states [B, 64]: the fused CUDA kernel for CUDA tensors and beams up to
-    2048, bit-identical to the reference search, which runs everything else. `exact` runs the kernel's unpruned retry
-    path on every tile."""
+    2048, bit-identical to the reference search, which runs everything else. `exact` runs the unpruned search on every tile
+    (the kernel's own retry path where it has one)."""
     _check_targets(X, keep)
-    if reference or not X.is_cuda or keep > _BEAM_MAX_KEEP or not _has_kernel(code) or X.shape[0] == 0:
+    kernel = _kernel(code)
+    if reference or not X.is_cuda or keep > _BEAM_MAX_KEEP or kernel is None or X.shape[0] == 0:
         return encode_tiles_ref(X, code, keep)
-    states, status = fitq_q._ext().fitq_q2_l24_encode_tiles(X.contiguous(), code.f_bits, code.sc, code.delta, int(keep),
-                                                            code.centre, code.unit, exact)
+    if kernel == "split":
+        if exact:
+            return encode_tiles_ref(X, code, keep)
+        X = X.contiguous()
+        states, retry = fitq_q._ext().fitq_split_encode_tiles(X, *_split_args(code, keep))
+        if retry.numel():
+            states[retry] = encode_tiles_ref(X[retry].contiguous(), code, keep)
+        return states
+    states, status = _launch(kernel, X.contiguous(), code, keep, exact)
     bad = status != 0
     if bool(bad.any()):
         first = int(bad.nonzero()[0, 0])
@@ -292,7 +378,8 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     if any(tuple(w.shape) != (k, n) or w.device != device for w in weights) or k % 16 or n % 16:
         raise ValueError("block LDLQ needs 16-aligned matrices of one geometry and device")
     tn, buf_k = n // 16, 128 if k % 128 == 0 else 16
-    fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and _has_kernel(code)
+    kernel = _kernel(code)
+    fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and kernel is not None
     srows = [fitq._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
     scales = torch.cat(srows)
     feedback = any(L is not None for L in Ls)
@@ -318,13 +405,20 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
             w_cat = span[:, bi:bj].transpose(0, 1).reshape(16, count * n)
             c_cat = comp.transpose(0, 1).reshape(16, count * n)
-            if fused:
+            if fused and kernel == "split":
+                fitq_q._ext().fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
+                                                           *_split_args(code, keep))
+            elif fused and kernel == "q2_l24":
                 fitq_q._ext().fitq_q2_l24_encode_ldlq_block(
                     w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
                     code.centre, code.unit)
             else:
                 X = fitq._tile((w_cat + c_cat) / scales).reshape(count * tn, 64, 4).contiguous()
-                st_cat = encode_tiles_ref(X, code, keep)
+                if fused:
+                    st_cat, flags = _launch(kernel, X, code, keep, False)
+                    status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
+                else:
+                    st_cat = encode_tiles_ref(X, code, keep)
                 q = qbytes_to_values(states_to_qbytes(st_cat, code), code).reshape(1, count * tn, 256)
                 q_cat = fitq._untile(q) * scales
                 diff_cat = w_cat - q_cat
@@ -338,8 +432,11 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
             for m, L in enumerate(Ls):
                 if L is not None:
                     prod[m][:i].addmm_(L[i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)
-    _raise_for(int(status.item()), "block LDLQ")
-    if not fused and not bool(torch.isfinite(quant).all()):
+    flags = int(status.item())
+    if fused and kernel == "split" and flags & 3 == 2:                    # a tile its pruned search did not settle
+        return ldlq_many(weights, Ls, code, keep, pb, reference=True)
+    _raise_for(flags, "block LDLQ")
+    if (not fused or kernel == "v4") and not bool(torch.isfinite(quant).all()):
         _raise_for(4, "block LDLQ")
     return [(quant[m].clone() if count > 1 else quant[m], fitq._words_to_trellis(states_to_words(states[m], code)),
              srows[m]) for m in range(count)]

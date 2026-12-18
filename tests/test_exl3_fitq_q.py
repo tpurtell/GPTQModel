@@ -317,7 +317,7 @@ def test_one_fitq_codebook_writes_fitqp_and_reads_every_code_by_marker_cpu():
     assert [name for name in cb.codebook_names() if name.startswith("fitq")] == ["fitq"]
     assert cb.codebook_tensor_suffixes() == ("mcg", "mul1", "fitq", "fitq_srow")
     fitq = cb.get_codebook("fitq")
-    assert fitq.marker(2) == ("fitq", 1032) and fitq.marker(3) == ("fitq", 1033) and fitq.marker(2.5) == ("fitq", 25)
+    assert fitq.marker(2) == ("fitq", 1032) and fitq.marker(3) == ("fitq", 1033) and fitq.marker(2.5) == ("fitq", 10325)
     assert fitq.code(2) == "fitq_q3k2" and fitq.code(3) == "fitq_q3k3"
     assert fitq.tile_width(2) == 32 and fitq.tile_width(3) == 48 and fitq.tile_width(2.5) == 40
     assert not hasattr(fitq, "marker_values")

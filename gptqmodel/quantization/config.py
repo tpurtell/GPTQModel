@@ -1046,7 +1046,7 @@ def _normalize_exl3_bits(
     (``K`` in ``1..8``). ``mul1`` additionally supports half-rate widths
     ``{1.5, 2.5, 3.5}`` (``16 * K`` uint16 words per tile, alternating
     ``KA``/``KA+1`` steps with ``MASK = 0xAAAA``), and ``fitq`` supports ``2.5``
-    (``fitq_t2p5``) and ``3.5`` (``fitq_q2k3p5``). All other fractional widths or codebook combinations are
+    (``fitq_q3k2p5``), ``3.5`` (``fitq_q2k3p5``), ``4.5`` (``fitq_q3k4p5``) and ``5.5`` (``fitq_q3k5p5``). All other fractional widths or codebook combinations are
     rejected rather than silently quantized narrower. A fractional *average* is
     expressed with per-module ``dynamic`` widths.
     """
@@ -1072,13 +1072,13 @@ def _normalize_exl3_bits(
     normalized_codebook = str(codebook).strip().lower()
     if normalized_codebook == "mul1" and bits in (1.5, 2.5, 3.5):
         return float(bits)
-    if normalized_codebook == "fitq" and bits in (2.5, 3.5):
+    if normalized_codebook == "fitq" and bits in (2.5, 3.5, 4.5, 5.5):
         return float(bits)
 
     raise ValueError(
         f"EXL3Config: `{field}={bits:g}` is not an integer trellis width for codebook "
         f"`{normalized_codebook}`. Half-rate widths are supported only for `mul1` "
-        "(1.5, 2.5, 3.5 bpw) and `fitq` (2.5, 3.5 bpw); unsupported fractional widths "
+        "(1.5, 2.5, 3.5 bpw) and `fitq` (2.5, 3.5, 4.5, 5.5 bpw); unsupported fractional widths "
         f"cannot be realised and would silently quantize at {quant_bits_width(bits)} bpw. "
         "Pass an integer `bits`, select a supported half-rate codebook, or express a "
         "fractional average with per-module widths, e.g. "

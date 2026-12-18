@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Morrowmake
 //
-// Adapted from the FITQ project by Morrowmake, licensed under the Apache License, Version 2.0
-// (http://www.apache.org/licenses/LICENSE-2.0): its fused CUDA encoder of the 3.5-bit split-trellis code. Changes for
-// GPTQModel:
+// Adapted from FITQ (https://github.com/Morrowmake/fitq, commit 0f263f75, fitq/convert/enc/pmsplit_q2_fused.cu,
+// sha256 3c2a9757fc6f4747cbbad06b52a7ac8a67c5a533b4b6dc64bf6184d0aabfaa18), its fused CUDA encoder of the 3.5-bit
+// split-trellis code, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+// Changes for GPTQModel:
 //   - the LDLQ mode reads and writes one 16-row block [16, out] in the MC tile order: targets (b_w + comp) / srow,
 //     decoded weights and their error; the row-major 16 x 16 mode and the optional decode output are removed;
 //   - a weight that decodes to a non-finite value sets bit 2 of the status accumulator;
@@ -1772,7 +1773,13 @@ __device__ __noinline__ int retry_beam_steps_q2(
     if (tid == 0) S->Kcur = Knext;
     __syncthreads();
 
-    if (pass1 && t >= h_pass1 - 1 && S->anc_min == S->anc_max) {
+    // Even after the ancestor is settled, a later rolled step can overflow while
+    // the unrolled pass stays finite. Finish huge tiles to check every step.
+    // The X_LIMIT guard is enough because every registered code's levels are
+    // small (max |level| is about 3.06 for fitq_q2k3p5): a tile within the limit
+    // costs at most 256 * (1e15 + max |level|)^2, about 2.6e32, far below
+    // FLT_MAX. A new code with large levels (centre or unit) must revisit this.
+    if (pass1 && !(S->flag & 2) && t >= h_pass1 - 1 && S->anc_min == S->anc_max) {
       if (tid == 0) S->o_state = (int)S->anc_min;
       __syncthreads();
       return 0;
@@ -1840,22 +1847,23 @@ __global__ void __launch_bounds__(256, 1) q2_l24_retry_kern(
     if (ridx >= total_r) break;
     const int b = io.all_retry ? ridx : io.retry_idx[ridx];
 
-    int nonfin = 0;
+    int input_flags = 0;
     const int n4_u = (n * 4 + NT - 1) & ~(NT - 1);
     for (int i = tid; i < n4_u; i += NT) {
       if (i < n * 4) {
         const float xv = load_tile_elem(io, b, i);
         S->xs[i] = xv;
-        if (!isfinite(xv)) nonfin = 1;
+        if (!isfinite(xv)) input_flags |= 1;
+        else if (fabsf(xv) > X_LIMIT) input_flags |= 2;
       }
     }
     if (tid == 0) S->flag = 0;
     __syncthreads();
     __syncwarp(FULL);
-    nonfin = __reduce_or_sync(FULL, nonfin);
-    if (lane == 0 && nonfin) atomicOr(&S->flag, 1);
+    input_flags = __reduce_or_sync(FULL, input_flags);
+    if (lane == 0 && input_flags) atomicOr(&S->flag, input_flags);
     __syncthreads();
-    if (S->flag) {
+    if (S->flag & 1) {
       if (tid == 0) record_tile_status(io, b, -999999);
       __syncthreads();
       continue;
