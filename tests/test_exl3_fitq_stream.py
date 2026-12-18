@@ -478,27 +478,63 @@ def _first_pass_overflow_tile():
 
 
 @cuda
-@pytest.mark.parametrize("code", [c for c in CODES if S._kernel(c) == "v4"], ids=lambda code: code.name)
-def test_cuda_v4_mixed_batch_reports_every_tile(code):
+@pytest.mark.parametrize("keep", [1, 64])
+@pytest.mark.parametrize("code", [c for c in CODES if S._kernel(c) in ("v4", "q2_l24")], ids=lambda code: code.name)
+def test_cuda_mixed_batch_reports_every_tile(code, keep):
     """More tiles than the exact kernel has blocks, with tiles that overflow in the first or only in the second pass among
     valid ones (also right after them, and at the start): every block takes several tiles, and each tile has its own
-    status and, when valid, the reference's states."""
+    status and, when valid, the reference's states. The first-pass overflow comes at the step right after the one where
+    a first pass may stop once its survivors agree on the overlap."""
     g = torch.Generator().manual_seed(31345)
-    B = 80
+    B = 2 * torch.cuda.get_device_properties(0).multi_processor_count + 16
     X = torch.randn(B, 64, 4, generator=g)
-    first, second = [0, 1, 5, 31, 32, 33, 70], [2, 40, 79]
+    first = [0, 1, 5, 31, 32, 33, 70, B - 2]
+    second = [2, 40, B - 1]
     for i in first:
         X[i] = _first_pass_overflow_tile()
     for i in second:
         X[i] = torch.roll(_first_pass_overflow_tile(), 32, dims=0)
     good = [i for i in range(B) if i not in first + second]
     X = X.cuda()
-    want = S.encode_tiles_ref(X[good], code, 64)
+    want = S.encode_tiles_ref(X[good], code, keep)
     for exact in (False, True):
-        states, status = S._launch("v4", X.contiguous(), code, 64, exact)
+        states, status = S._launch(S._kernel(code), X.contiguous(), code, keep, exact)
         status = status.cpu()
-        assert (status[first + second] == -1).all(), (exact, status[first + second].tolist())
+        bad = status[first + second]
+        assert ((bad < 0) & (bad != -999999)).all(), (exact, bad.tolist())     # no finite path
         assert (status[good] == 0).all(), exact
+        assert torch.equal(states[good], want), exact
+
+
+@cuda
+@pytest.mark.parametrize("keep", [1, 64])
+def test_cuda_q2_retry_statuses_in_a_mixed_batch(keep):
+    """The 3.5-bit kernel's retry path, which takes every tile with a target above its pruning limit, in a batch larger
+    than its grid. Its first pass may stop once the survivors agree on the overlap; a tile with such targets runs it to
+    the end, so an overflow right after that point still fails the tile. Per group of eight: overflow in the first pass,
+    only in the second, at the last step, a finite tile with one target at the limit, its sign flipped, one just below
+    the limit, a non-finite target next to a large one, and a plain tile."""
+    code = F.Q2K3P5
+    groups = 2 * torch.cuda.get_device_properties(0).multi_processor_count // 8 + 2
+    x = torch.randn(8 * groups, 64, 4, generator=torch.Generator().manual_seed(919))
+    for i in range(0, len(x), 8):
+        x[i] = _first_pass_overflow_tile()
+        x[i + 1] = x[i].roll(32, 0)
+        x[i + 2] = x[i]
+        x[i + 2, 31, 0], x[i + 2, 0, 0] = x[i, 0, 0], 0.0
+        x[i + 3, 31, 0] = -(2.0 ** 64 - 2.0 ** 40)
+        x[i + 4] = x[i]
+        x[i + 4, 0, 0] = 2.0 ** 64 - 2.0 ** 41
+        x[i + 5, 5, 1] = 2e15
+        x[i + 6, 5, 1] = float("nan")
+        x[i + 6, 9, 3] = 2e15
+    x = x.cuda()
+    expected = torch.tensor([-33, -33, -64, 0, 0, 0, -999999, 0], dtype=torch.int32).repeat(groups)
+    good = expected == 0
+    want = S.encode_tiles_ref(x[good], code, keep)
+    for exact in (False, True):
+        states, status = S._launch("q2_l24", x, code, keep, exact)
+        assert torch.equal(status.cpu(), expected), (exact, status[:8].tolist())
         assert torch.equal(states[good], want), exact
 
 
