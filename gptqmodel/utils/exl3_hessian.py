@@ -198,7 +198,9 @@ def _check_rows(width, device, max_rows):
 
 class BoundedHessianAccumulator:
     def __init__(self, width: int, *, device="cuda:0", max_rows: int = 128,
-                 fail_stop: bool = False, kernel: str = "auto"):
+                 fail_stop: bool = False, kernel: str = "auto", defer_status: bool = False):
+        """``defer_status``: the fused kernel's status is read once, in ``snapshot``, and not after every ``add``, so a
+        chunk does not wait for the device. A nonfinite product still never leaves as a Hessian. Needs ``fail_stop``."""
         if type(width) is not int or width <= 0:
             raise ValueError("Hessian width must be a positive integer")
         if type(max_rows) is not int or not 1 <= max_rows <= 128:
@@ -206,7 +208,9 @@ class BoundedHessianAccumulator:
         if kernel not in KERNELS:
             raise ValueError(f"Hessian kernel must be one of {KERNELS}")
         self.width, self.max_rows = width, max_rows
-        self.fail_stop = fail_stop
+        if defer_status and not fail_stop:
+            raise ValueError("a deferred status cannot leave a bad observation to its caller")
+        self.fail_stop, self.defer_status = fail_stop, defer_status
         self._sum = torch.zeros((width, width), device=device, dtype=torch.float64)
         self.count = 0
         self._failed = False
@@ -312,7 +316,7 @@ class BoundedHessianAccumulator:
     def _add_fused(self, rows):
         if self._status is None:
             self._status = torch.zeros((), dtype=torch.int32, device=self.device)
-        else:
+        elif not self.defer_status:
             self._status.zero_()
         tail = len(rows) % self.max_rows
         # A tail product with an unchecked row count is the last product of
@@ -330,6 +334,8 @@ class BoundedHessianAccumulator:
             product = _cublas_product(rows[fused:], self.device)
             self._status.bitwise_or_(torch.isfinite(product).all().logical_not())
             self._status.bitwise_or_(2 * (product != product.T).any())
+        elif self.defer_status:
+            return                        # the fused kernel only sets the status; ``snapshot`` reads it
         # The single scalar read per activation chunk.
         status = self._status.item()
         if status & 1:
@@ -345,6 +351,9 @@ class BoundedHessianAccumulator:
         """Return owned FP32 storage without mutating the running sum."""
         if self._failed:
             raise RuntimeError("cannot export a Hessian after a failed partial update")
+        if self.defer_status and self._status is not None and self._status.item() & 1:
+            self._failed = True
+            raise ValueError("nonfinite FP32 covariance product")
         result = self._sum.to(dtype=torch.float32)
         if self._trusted:
             # Fused products update only the upper triangle.

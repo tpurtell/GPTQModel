@@ -98,6 +98,7 @@ def _source_files() -> list[str]:
         "quant/fitq_pmsplit.cu",
         "quant/fitq_plain8.cu",
         "quant/fitq_syav.cu",
+        "quant/fitq_q2_l24.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
         "quant/quantize.cu",
@@ -184,6 +185,8 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_split_encode_tiles",
         "fitq_split_encode_ldlq_block",
         "fitq_syav_encode_tiles",
+        "fitq_q2_l24_encode_tiles",
+        "fitq_q2_l24_encode_ldlq_block",
         "fitq_plain8_block",
         "bc_linear_exl3_run",
     ),
@@ -539,6 +542,23 @@ class _ExllamaV3TorchOpsFacade:
             X, int(kS), int(K), int(C0), int(C1), fv, float(centre), float(unit),
         )
         return states, status
+
+    def fitq_q2_l24_encode_tiles(self, X: torch.Tensor, f_bits: int, sc: int, delta: int, K: int, centre: float,
+                                 unit: float, exact: bool = False):
+        """Tail-biting encode with the Q2 split code of 24-bit windows and 6 coarse bits per step (see
+        quant/fitq_q2_l24.cuh): returns (states, status)."""
+        states, status = _runtime_op("fitq_q2_l24_encode_tiles")(
+            X, int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit), bool(exact))
+        return states, status
+
+    def fitq_q2_l24_encode_ldlq_block(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,
+                                      b_q_out: torch.Tensor, diff_out: torch.Tensor, states_out: torch.Tensor,
+                                      status_acc: torch.Tensor, f_bits: int, sc: int, delta: int, K: int, centre: float,
+                                      unit: float) -> None:
+        """One 16-row LDLQ block of the same code (see quant/fitq_q2_l24.cuh)."""
+        _runtime_op("fitq_q2_l24_encode_ldlq_block")(
+            b_w, comp, srow, b_q_out, diff_out, states_out, status_acc, int(f_bits), int(sc), int(delta), int(K),
+            float(centre), float(unit))
 
     def fitq_plain8_block(
         self,

@@ -2,19 +2,21 @@
 #
 # FITQ codes as an EXL3 codebook, packed in the MC / EXL3 tensor layout: the SyAv codes t2, t2p5 and t3, the Q codes
 # q2k2, q2k3, q3k2 and q3k3 (fitq_q.py), the split codes t4 and t6 (the Q3 value function with 2 and 4 fine bits) and
-# q4k6 (the Q4 value function with 4 fine bits), and plain8. Every code decodes by its `fitq` marker, the code id.
+# q4k6 (the Q4 value function with 4 fine bits), the stream-order split code q2k3p5 (fitq_stream.py) and plain8. Every
+# code decodes by its `fitq` marker, the code id.
 #
 # The code math (SyAv and split-trellis value functions, value arithmetic, plain8 rounding and row-scale
 # refit, tail-biting two-pass beam rules) is ported from FITQ, https://github.com/Morrowmake/fitq
 # (Apache-2.0, Copyright 2026 Morrowmake): FORMAT.md sections 5.2, 6.1, 6.2, 6.3, 6.6, 6.7 and
 # fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu,pm_viterbi.cu},
 # fitq/format/specs/{t2,t2p5,t3}/spec.py. The CUDA encoders are the vendored
-# gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6, q4k6), fitq_split_beam.cu (Q codes) and fitq_syav.cu (SyAv).
+# gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6, q4k6), fitq_split_beam.cu (Q codes), fitq_syav.cu (SyAv) and
+# fitq_q2_l24.cu (q2k3p5).
 #
-# The 6-bit code q4k6 is FITQ's as well (same project and license): its value function, value arithmetic 3 c + 4 f, centre
-# and unit.
+# The 6-bit code q4k6 and the 3.5-bit code q2k3p5 are FITQ's as well (same project and license): their value functions,
+# value arithmetic, centres and units.
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, t4, q4k6 and plain8. `suh` holds
+# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2 and 3 bits, t2p5, q2k3p5, t4, q4k6 and plain8. `suh` holds
 # signs, or with the `fitq_input_scales` option signs times input-channel scales (`input_scales`); `held_out_errors`
 # scores an encode on held-out rows. The SyAv, Q2 and t6 tables encode through `codes`.
 #
@@ -31,8 +33,9 @@ import threading
 
 import torch
 
-from . import fitq_q
+from . import fitq_q, fitq_stream
 from .fitq_q import FITQ_K0, FITQ_K1, QCode, coarse_word, coarse_words_all
+from .fitq_stream import StreamCode
 
 M32 = 0xFFFFFFFF
 _FV_CPU = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
@@ -118,13 +121,15 @@ Q2K2 = QCode("q2", 0, _f32_from_bits(0x3E2D0722), delta=0, centre=15.0, code_id=
 Q2K3 = QCode("q2", 1, _f32_from_bits(0x3E2073F8), delta=6, centre=18.0, code_id=1023, name="fitq_q2k3")
 Q3K2 = QCode("q3", 0, _f32_from_bits(0x3E080380), delta=0, centre=22.5, code_id=1032, name="fitq_q3k2")
 Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=1033, name="fitq_q3k3")
+# The stream-order split codes (docs/exl3-fitq-layout.md section 3.6): marker 10v and the width's digits without the point.
+Q2K3P5 = StreamCode("fitq_q2k3p5", 3.5, "q2", 24, 6, 2, 1, 4, 21.0, 0x3E14F4B8, 10235)
 
 # Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1). A width's tile size is shared by
 # several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
-CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, T4, T6, Q4K6, PLAIN8)}
+CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q2K3P5, T4, T6, Q4K6, PLAIN8)}
 # The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
 # T6_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 4: T4, 6: Q4K6, 8: PLAIN8}
+FITQP_CODES = {2: Q3K2, 2.5: T2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 6: Q4K6, 8: PLAIN8}
 Q2_CODES = {2: Q2K2, 3: Q2K3}
 T6_CODES = {6: T6}
 SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
@@ -189,6 +194,8 @@ def syav_words_all(x: torch.Tensor) -> torch.Tensor:
 def states_to_qbytes(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
     """u8 values [..., n, 4] of encoder states: SyAv: the 32-bit state; split trellis: low 32 bits = coarse state,
     bits 32..47 = four fine nibbles."""
+    if isinstance(code, StreamCode):
+        return fitq_stream.states_to_qbytes(states, code).to(torch.uint8)
     if isinstance(code, SyavCode):
         r = syav_words_all(states.to(torch.int64) & M32)
         return torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1).to(torch.uint8)
@@ -340,8 +347,8 @@ def _words_to_trellis(words: torch.Tensor) -> torch.Tensor:
 
 def decode_tiles(trellis: torch.Tensor, code) -> torch.Tensor:
     """Packed MC-FITQ tiles int16 [..., 16K] of `code` -> 256 integer codes per tile (int16) in tensor-core order:
-    q in 0..255 (t2, t2p5, t3), 0..30 / 0..36 (q2k2 / q2k3), 0..45 / 0..53 (q3k2 / q3k3), 0..57 (t4), 0..225 (t6),
-    0..240 (q4k6), or u - 128 in -128..127 (plain8). A stored tensor names its code by its marker (`validate_fitq_tensors`)."""
+    q in 0..255 (t2, t2p5, t3), 0..30 / 0..36 (q2k2 / q2k3), 0..45 / 0..53 (q3k2 / q3k3), 0..42 (q2k3p5), 0..57 (t4),
+    0..225 (t6), 0..240 (q4k6), or u - 128 in -128..127 (plain8). A stored tensor names its code by its marker (`validate_fitq_tensors`)."""
     if int(trellis.shape[-1]) != code.tile_width:
         raise ValueError(f"{code.name} tiles are {code.tile_width} int16 wide, not {int(trellis.shape[-1])}")
     if code is PLAIN8:
@@ -349,6 +356,8 @@ def decode_tiles(trellis: torch.Tensor, code) -> torch.Tensor:
         return u.to(torch.int16) - 128
     if isinstance(code, QCode):
         return fitq_q.decode_trellis(trellis, code).to(torch.int16)
+    if isinstance(code, StreamCode):
+        return fitq_stream.decode_words(_trellis_to_words(trellis), code).to(torch.int16)
     words = deinterleave_words(_trellis_to_words(trellis), code)
     return decode_fitq_words(words, code).to(torch.int16)
 
@@ -403,7 +412,7 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
       - all of them are materialized on one device.
 
     Only storage metadata callers may pass allow_meta=True. With a meta marker the code is `declared` (the storage
-    map's code name), else the one code of the packed width (64, 128 or 40 int16; 32, 48 and 96 are shared by
+    map's code name), else the one code of the packed width (40, 56, 64 or 128 int16; 32, 48 and 96 are shared by
     several codes, so those need `declared`). A materialized marker must agree with `declared`.
     All materialized parts still undergo value validation and must share one device; only unavailable values are
     deferred until materialization. Fully materialized sets always undergo the complete validation."""
@@ -695,7 +704,10 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
     use the fused class-list beam kernel up to keep 2048 and the vendored pmsplit kernel otherwise (`reference`
     selects its unpruned reference pass); CPU tensors use the torch implementation of the same rule. SyAv codes
-    (t2, t2p5, t3) use FITQ's SyAv rule (`_encode_syav`: the vendored syav_fused kernel on CUDA, else torch)."""
+    (t2, t2p5, t3) use FITQ's SyAv rule (`_encode_syav`: the vendored syav_fused kernel on CUDA, else torch), the
+    stream-order codes `fitq_stream.encode_tiles`."""
+    if isinstance(code, StreamCode):
+        return fitq_stream.encode_tiles(X, code, keep, reference=reference)
     if not isinstance(code, (SplitCode, SyavCode)):
         raise TypeError(f"FITQ encoder expects a SplitCode or SyavCode, got {type(code).__name__}")
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
@@ -1471,6 +1483,8 @@ def _fitq_ldlq(state: dict, pb=None):
         if pb:
             pb.update(k // 16)
         return weight_q, fitq_q.pack_states_to_trellis(states, code), srow
+    if isinstance(code, StreamCode):
+        return fitq_stream.ldlq_many([weight], [L], code, keep, pb)[0]
     return _ldlq_split_impl(weight, L, code, keep, pb, direct_trellis=True)
 
 
@@ -1560,7 +1574,7 @@ def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_w
     quant_args: K, seed, sigma_reg, devices, rotation ((input, output) Hadamard block widths: powers of two >= 128
                 dividing in and out); optional fitq_keep (default: the code's default beam) and
                 fitq_input_scales (True: this matrix's own input-channel scales in suh; default: signs alone).
-    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 4 -> t4,
+    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> t2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
            6 -> q4k6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), T6_CODES (6 -> t6) or SYAV_CODES (2 -> t2,
            2.5 -> t2p5, 3 -> t3).
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
@@ -1643,6 +1657,8 @@ def _ldlq_many(code, weights: list, Ls: list, keep: int):
         results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
         return None if results is None else [(q, fitq_q.pack_states_to_trellis(states, code), srow)
                                              for q, states, srow in results]
+    if isinstance(code, StreamCode):
+        return fitq_stream.ldlq_many(weights, Ls, code, keep)
     return _ldlq_split_batch(weights, Ls, code, keep)
 
 
@@ -1728,7 +1744,7 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rota
     hessians: {name: raw Hessian mapping {"H": fp32 XTX [in, in], "count": rows}} (not mutated); several names
               may share one mapping object.
     bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_t2p5, 3 -> fitq_q3k3,
-              4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
+              3.5 -> fitq_q2k3p5, 4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
     rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.
     codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `T6_CODES`, `SYAV_CODES`).
