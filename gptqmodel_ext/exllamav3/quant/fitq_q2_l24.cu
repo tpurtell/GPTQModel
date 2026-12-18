@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Morrowmake
 //
-// Adapted from the FITQ project by Morrowmake, licensed under the Apache License, Version 2.0
-// (http://www.apache.org/licenses/LICENSE-2.0): its fused CUDA encoder of the 3.5-bit split-trellis code. Changes for
-// GPTQModel:
+// Adapted from FITQ (https://github.com/Morrowmake/fitq, commit 0f263f75, fitq/convert/enc/pmsplit_q2_fused.cu,
+// sha256 3c2a9757fc6f4747cbbad06b52a7ac8a67c5a533b4b6dc64bf6184d0aabfaa18), its fused CUDA encoder of the 3.5-bit
+// split-trellis code, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+// Changes for GPTQModel:
 //   - the LDLQ mode reads and writes one 16-row block [16, out] in the MC tile order: targets (b_w + comp) / srow,
 //     decoded weights and their error; the row-major 16 x 16 mode and the optional decode output are removed;
 //   - a weight that decodes to a non-finite value sets bit 2 of the status accumulator;
