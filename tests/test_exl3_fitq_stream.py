@@ -458,10 +458,7 @@ def test_cuda_first_pass_overflow_fails_the_tile(code):
     """Costs that overflow in the first pass's order only: the rolled pass adds eight squares of 2**51 before the square of
     2**64 - 2**40, which is just below the fp32 limit, and overflows; the unrolled order rounds the small squares away
     and stays finite. The reference fails on its first pass, and so must every kernel."""
-    X = torch.zeros(1, 64, 4)
-    X[0, 0, 0] = 2.0 ** 64 - 2.0 ** 40
-    X[0, 32:40, 0] = 2.0 ** 51
-    X = X.cuda()
+    X = _first_pass_overflow_tile()[None].cuda()
     for keep in (1, 64):
         with pytest.raises(RuntimeError, match="no finite"):
             S.encode_tiles_ref(X, code, keep)
@@ -471,6 +468,38 @@ def test_cuda_first_pass_overflow_fails_the_tile(code):
         # The same targets unrolled by half a tile overflow in the second pass instead.
         with pytest.raises(RuntimeError, match="no finite"):
             S.encode_tiles(torch.roll(X, 32, dims=1).contiguous(), code, keep)
+
+
+def _first_pass_overflow_tile():
+    x = torch.zeros(64, 4)
+    x[0, 0] = 2.0 ** 64 - 2.0 ** 40
+    x[32:40, 0] = 2.0 ** 51
+    return x
+
+
+@cuda
+@pytest.mark.parametrize("code", [c for c in CODES if S._kernel(c) == "v4"], ids=lambda code: code.name)
+def test_cuda_v4_mixed_batch_reports_every_tile(code):
+    """More tiles than the exact kernel has blocks, with tiles that overflow in the first or only in the second pass among
+    valid ones (also right after them, and at the start): every block takes several tiles, and each tile has its own
+    status and, when valid, the reference's states."""
+    g = torch.Generator().manual_seed(31345)
+    B = 80
+    X = torch.randn(B, 64, 4, generator=g)
+    first, second = [0, 1, 5, 31, 32, 33, 70], [2, 40, 79]
+    for i in first:
+        X[i] = _first_pass_overflow_tile()
+    for i in second:
+        X[i] = torch.roll(_first_pass_overflow_tile(), 32, dims=0)
+    good = [i for i in range(B) if i not in first + second]
+    X = X.cuda()
+    want = S.encode_tiles_ref(X[good], code, 64)
+    for exact in (False, True):
+        states, status = S._launch("v4", X.contiguous(), code, 64, exact)
+        status = status.cpu()
+        assert (status[first + second] == -1).all(), (exact, status[first + second].tolist())
+        assert (status[good] == 0).all(), exact
+        assert torch.equal(states[good], want), exact
 
 
 @cuda
