@@ -4437,6 +4437,7 @@ constexpr size_t EXACT_SMEM_BYTES =
   + (size_t)(256 + 2 * 256 + 16) * sizeof(uint32_t);
 
 struct V4Workspace {
+  std::mutex enqueue_mu;
   at::Tensor pool;        // overlaid: fast per-CTA pool OR sequential exact retry scratch
   at::Tensor meta;        // [4] int32: [0]=n_retry, [1]=tile_ctr, [2]=retry_ctr
   at::Tensor retry_items; // [n_items] int32
@@ -4480,25 +4481,28 @@ void launch_v4_impl(
   auto kern = fitq2_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
   const void* kptr = reinterpret_cast<const void*>(kern);
   int bpsm = 0;
-  auto it_b = g_v4_kern_blks_per_sm.find({dev, kptr});
-  if (it_b != g_v4_kern_blks_per_sm.end()) {
-    bpsm = it_b->second;
-  } else {
-    cudaDeviceProp prop{};
-    C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
-    const int need_smem_sm = MIN_BLKS * L::total;
-    int carveout = cudaSharedmemCarveoutMaxShared;
-    if (prop.sharedMemPerMultiprocessor > 114688) {
-      // On 164 KiB+ SMs (e.g. sm_80), request only the SMEM carveout needed for MIN_BLKS so L1 gets 92-128 KiB!
-      if (need_smem_sm <= 65536) carveout = 35;
-      else if (need_smem_sm <= 102400) carveout = 60;
-      else if (need_smem_sm <= 135168) carveout = 80;
+  {
+    std::lock_guard<std::mutex> lk(g_v4_mu);
+    auto it_b = g_v4_kern_blks_per_sm.find({dev, kptr});
+    if (it_b != g_v4_kern_blks_per_sm.end()) {
+      bpsm = it_b->second;
+    } else {
+      cudaDeviceProp prop{};
+      C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+      const int need_smem_sm = MIN_BLKS * L::total;
+      int carveout = cudaSharedmemCarveoutMaxShared;
+      if (prop.sharedMemPerMultiprocessor > 114688) {
+        // On 164 KiB+ SMs (e.g. sm_80), request only the SMEM carveout needed for MIN_BLKS so L1 gets 92-128 KiB!
+        if (need_smem_sm <= 65536) carveout = 35;
+        else if (need_smem_sm <= 102400) carveout = 60;
+        else if (need_smem_sm <= 135168) carveout = 80;
+      }
+      C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != cudaSuccess || bpsm < 1) {
+        bpsm = MIN_BLKS;
+      }
+      g_v4_kern_blks_per_sm[{dev, kptr}] = bpsm;
     }
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != cudaSuccess || bpsm < 1) {
-      bpsm = MIN_BLKS;
-    }
-    g_v4_kern_blks_per_sm[{dev, kptr}] = bpsm;
   }
 
   const int max_grid = n_sm * bpsm;
@@ -4580,20 +4584,23 @@ void encode_tiles_core(
   const int64_t w_cand = 0;
   const int64_t ex_words = w_cost + w_tag + w_gl + w_gp + w_cand;
 
-  V4Workspace ws_local;
-  {
+  // Map entries are never erased. Drop the registry lock before waiting for
+  // this stream, since launch_v4_impl also consults the occupancy cache.
+  V4Workspace& ws = [&]() -> V4Workspace& {
     std::lock_guard<std::mutex> lk(g_v4_mu);
-    V4Workspace& ws = g_v4_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-    auto ensure_1d = [](at::Tensor& t, int64_t n, const torch::TensorOptions& o) {
-      if (!t.defined() || t.numel() < n) t = torch::empty({n}, o);
-    };
-    ensure_1d(ws.meta, 4, opts_i32);
-    ensure_1d(ws.retry_items, n_items, opts_i32);
-    if (!fast_ok) ensure_1d(ws.pool, ex_words, opts_i32);
-    ws_local = ws;
-  }
+    return g_v4_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
+  }();
+  // Stream ordering protects reuse only if another host thread cannot reset
+  // the counters between the fast launch and its exact retry (or vice versa).
+  std::lock_guard<std::mutex> enqueue(ws.enqueue_mu);
+  auto ensure_1d = [](at::Tensor& t, int64_t n, const torch::TensorOptions& o) {
+    if (!t.defined() || t.numel() < n) t = torch::empty({n}, o);
+  };
+  ensure_1d(ws.meta, 4, opts_i32);
+  ensure_1d(ws.retry_items, n_items, opts_i32);
+  if (!fast_ok) ensure_1d(ws.pool, ex_words, opts_i32);
 
-  int* d_meta = ws_local.meta.data_ptr<int32_t>();
+  int* d_meta = ws.meta.data_ptr<int32_t>();
   C10_CUDA_CHECK(cudaMemsetAsync(d_meta, 0, 4 * sizeof(int32_t), stream));
 
   int64_t* out_st_items = states_out_ptr;
@@ -4619,30 +4626,23 @@ void encode_tiles_core(
     io.status_out = out_stat_items;
     io.meta = d_meta;
     io.tile_ctr = d_meta + 1;
-    io.retry_items = ws_local.retry_items.data_ptr<int32_t>();
+    io.retry_items = ws.retry_items.data_ptr<int32_t>();
     io.B = (int)B;
     io.K = (int)K;
     io.n_items = (int)n_items;
 
-    auto dispatch_pool = [&](auto launch_fn) {
-      std::lock_guard<std::mutex> lk(g_v4_mu);
-      V4Workspace& ws = g_v4_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-      launch_fn(ws);
-      ws_local.pool = ws.pool;
-    };
-
     if (kS_c == 6) {
-      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
-      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (K <= 512) launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
+      else          launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
     } else if (screen == SCR_UNI) {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      launch_v4_spec<2, 10, SCR_UNI, 1024, 8>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
     } else {
-      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
-      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (K <= 512) launch_v4_spec<2, 10, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
+      else          launch_v4_spec<2, 10, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
     }
   }
 
-  uint32_t* pool_base = reinterpret_cast<uint32_t*>(ws_local.pool.data_ptr<int32_t>());
+  uint32_t* pool_base = reinterpret_cast<uint32_t*>(ws.pool.data_ptr<int32_t>());
   uint32_t* ex_cost_p = pool_base;
   uint32_t* ex_tag_p  = ex_cost_p + w_cost;
   uint32_t* ex_gl_p   = ex_tag_p + w_tag;
@@ -4668,7 +4668,7 @@ void encode_tiles_core(
   fitq2_v4_exact_retry_kern<<<ex_grid, 256, EXACT_SMEM_BYTES, stream>>>(
       x_ptr,
       d_meta,
-      ws_local.retry_items.data_ptr<int32_t>(),
+      ws.retry_items.data_ptr<int32_t>(),
       d_meta + 2,
       fast_ok ? 0 : 1,
       (int)max_trans,

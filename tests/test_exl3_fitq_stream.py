@@ -16,6 +16,8 @@ import base64
 import functools
 import json
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -343,6 +345,42 @@ def test_cuda_batch_sizes_equal_the_torch_reference(code, keep):
     assert torch.equal(states, S.encode_tiles(X, code, keep, exact=True))
     for size in (sms, 3 * sms, 7 * sms):
         assert torch.equal(S.encode_tiles(X[:size], code, keep), states[:size])
+
+
+@cuda
+def test_v4_shared_stream_concurrent_enqueues():
+    """Two host callers share one stream. Neither may reset the other's work counters or retry list."""
+    code = F.Q3K5P5
+    device = torch.cuda.current_device()
+    stream = torch.cuda.current_stream(device)
+    # More than eight 256-thread blocks per SM forces persistent scheduling.
+    batch = 8 * torch.cuda.get_device_properties(device).multi_processor_count + 17
+    g = torch.Generator().manual_seed(20261221)
+    inputs = [torch.randn(batch, 64, 4, generator=g).cuda() for _ in range(2)]
+    for i, x in enumerate(inputs):
+        x[i::257, 11, 2] = 2e15  # distinct exact-retry indices, with finite squared error
+
+    # Resolve the operator before starting workers. The dispatcher releases the GIL.
+    want = [S.encode_tiles(x, code, 64, exact=True) for x in inputs]
+    encode = torch.ops.gptqmodel_exllamav3.fitq_v4_encode_tiles
+    barrier = threading.Barrier(2, timeout=30)
+
+    def run(x):
+        torch.cuda.set_device(device)
+        outputs = []
+        with torch.cuda.stream(stream):
+            for _ in range(8):
+                barrier.wait()
+                outputs.append(encode(x, code.L, code.kS, code.f_bits, code.sc, code.delta, 64,
+                                      code.centre, code.unit, False))
+        return outputs
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(run, inputs))
+    for expected, outputs in zip(want, results):
+        for states, status in outputs:
+            assert torch.equal(states, expected)
+            assert not status.any()
 
 
 @cuda
