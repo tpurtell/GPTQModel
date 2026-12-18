@@ -428,6 +428,32 @@ def test_v4_shared_stream_concurrent_enqueues():
 
 @cuda
 @codes
+def test_cuda_overflowing_errors_end_like_the_reference(code):
+    """Finite targets whose squared errors overflow near the float limit: the encoder returns the reference's states, or,
+    where no path stays finite, fails as the reference does."""
+    g = torch.Generator().manual_seed(20261218)
+    outcomes = set()
+    for v in (1.7e19, 1.8e19, 1.844e19, 1.8446e19, 1.8447e19, 1.85e19, 3e19):
+        one, two = torch.randn(64, 4, generator=g), torch.randn(64, 4, generator=g)
+        one[7, 1] = v
+        two[3, 0], two[40, 2] = 0.75 * v, -0.75 * v
+        for t in (one, two):
+            X = t[None].cuda()
+            try:
+                want = S.encode_tiles_ref(X, code, 64)
+            except RuntimeError as error:
+                assert "no finite" in str(error)
+                with pytest.raises(RuntimeError, match="no finite path"):
+                    S.encode_tiles(X, code, 64)
+                outcomes.add("none")
+                continue
+            assert torch.equal(S.encode_tiles(X, code, 64), want)
+            outcomes.add("path")
+    assert outcomes == {"none", "path"}
+
+
+@cuda
+@codes
 def test_cuda_large_and_non_finite_targets(code):
     X = torch.randn(8, 64, 4, generator=torch.Generator().manual_seed(20261219)).cuda()
     X[5, 11, 2] = 2e15                                    # beyond the pruned search, squares still finite

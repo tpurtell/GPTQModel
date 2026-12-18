@@ -4286,7 +4286,8 @@ __device__ void exact_run_single_pass(
 
     for (int i = tid; i < m; i += NT_EX) {
       const uint32_t u_i = g_cost[i];
-      keys[i] = (u_i == 0xFFFFFFFFu) ? ~0ull : (((uint64_t)u_i << 26) | ((uint64_t)i << 13) | (uint64_t)g_tag[i]);
+      // A group whose best cost is not finite (an overflowing error, or no candidate) is dropped, as in the reference rule.
+      keys[i] = (u_i >= 0x7F800000u) ? ~0ull : (((uint64_t)u_i << 26) | ((uint64_t)i << 13) | (uint64_t)g_tag[i]);
     }
     __syncthreads();
     exact_bitonic_sort_u64(keys, m);
@@ -4296,7 +4297,7 @@ __device__ void exact_run_single_pass(
       const uint64_t kv = keys[k];
       const uint32_t u = (uint32_t)(kv >> 26);
       const uint32_t idx = (uint32_t)(kv & 0x1FFFu);
-      if (kv == ~0ull || u == 0xFFFFFFFFu) {
+      if (kv == ~0ull || u >= 0x7F800000u) {
         g_cost[k] = 0xFFFFFFFFu; g_tag[k] = 0u;
       } else {
         const uint32_t tag = cand_tag[idx];
@@ -4312,7 +4313,7 @@ __device__ void exact_run_single_pass(
     __syncthreads();
     for (int k = tid; k < Knext; k += NT_EX) {
       const uint32_t u = g_cost[k];
-      if (u != 0xFFFFFFFFu) {
+      if (u < 0x7F800000u) {
         bG[k] = g_tag[k] & maskG;
         bM[k] = __uint_as_float(u);
         atomicMax(&s_meta[9], (uint32_t)(k + 1));

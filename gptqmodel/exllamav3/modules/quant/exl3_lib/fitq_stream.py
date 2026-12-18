@@ -328,11 +328,10 @@ def _raise_for(status: int, where: str):
 def _launch(kernel: str, X: torch.Tensor, code: StreamCode, keep: int, exact: bool):
     ext = fitq_q._ext()
     if kernel == "v4":
-        states, status = ext.fitq_v4_encode_tiles(X, code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre,
-                                                  code.unit, exact)
-        # This kernel also returns a path for finite targets whose squared error overflows; the reference has none for them.
-        overflow = torch.isfinite(X).flatten(1).all(1) & ~torch.isfinite(X.square().sum((1, 2)))
-        return states, torch.where(overflow & (status == 0), torch.full_like(status, -X.shape[1]), status)
+        # Like the reference, this kernel drops every group whose cost is not finite: a tile whose every path overflows has
+        # no path, and its status says so.
+        return ext.fitq_v4_encode_tiles(X, code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre,
+                                        code.unit, exact)
     return ext.fitq_q2_l24_encode_tiles(X, code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit, exact)
 
 
