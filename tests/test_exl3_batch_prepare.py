@@ -161,30 +161,32 @@ def test_prepare_chunk_matches_per_item_with_private_rng(monkeypatch, device):
             torch.testing.assert_close(expected[key], actual[key], rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize("scales", ["unit", "own"])
-def test_fitq_uses_batched_private_factors(scales):
-    """Deferred FITQ factors, prefactored as one private batch, are the factors each matrix takes on its own. With
-    signs alone an identity Hessian stays diagonal through the rotation (L = 0); with each matrix's own input scales
-    the rotated Hessian H128 diag(s^2) H128 is not diagonal, and the batched L must still equal
-    the direct one."""
+@pytest.mark.parametrize("covariance", ["identity", "correlated"])
+def test_fitq_uses_batched_private_factors(covariance):
+    """Deferred FITQ factors, prefactored as one private batch, are the factors each matrix takes on its own. An
+    identity Hessian stays diagonal through the sign and Hadamard rotation (L = 0); a correlated one does not, and the
+    batched L must still equal the direct one."""
     from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq
 
-    inputs = torch.randn(2, 128, 128, generator=torch.Generator().manual_seed(42))
-    extra = {} if scales == "unit" else dict(fitq_input_scales=True)
+    g = torch.Generator().manual_seed(42)
+    inputs = torch.randn(2, 128, 128, generator=g)
+    X = torch.randn(512, 128, generator=g) @ (torch.eye(128) + 0.3 * torch.randn(128, 128, generator=g) / 128 ** 0.5)
+    H = torch.eye(128) if covariance == "identity" else X.T @ X / 512
 
     def arguments():
-        return [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True, rotation=(128, 128), **extra) for _ in inputs]
+        return [dict(K=3, devices=["cpu"], seed=7, batch_ldl=True, rotation=(128, 128)) for _ in inputs]
     code = fitq.code_for_width(3)
-    captures, args = [_capture(torch.eye(128)) for _ in inputs], arguments()
+    captures, args = [_capture(H.clone()) for _ in inputs], arguments()
     states = [fitq._fitq_prepare(w.clone(), d, a, code, defer_factor=True) for w, d, a in zip(inputs, captures, args)]
     Q._prefactor_private(captures, [s["su"] for s in states], args)
-    direct = [fitq._fitq_prepare(w.clone(), _capture(torch.eye(128)), a, code) for w, a in zip(inputs, arguments())]
+    direct = [fitq._fitq_prepare(w.clone(), _capture(H.clone()), a, code) for w, a in zip(inputs, arguments())]
     for state, data, a, alone in zip(states, captures, args, direct):
         assert data["finalized"]
         fitq._finish_fitq_prepare(state, data, a, False)
         assert not state["q_fallback"] and data["L"] is None
+        assert bool((state["su"].abs() == 1).all())
         assert torch.equal(state["su"], alone["su"]) and torch.equal(state["L"], alone["L"])
-        if scales == "unit":
+        if covariance == "identity":
             assert state["L"].abs().max() < 1e-6
         else:
             assert state["L"].abs().max() > 1e-3

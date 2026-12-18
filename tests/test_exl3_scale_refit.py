@@ -552,7 +552,7 @@ def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypat
     old, old_metrics = encode()
     assert new.keys() == old.keys() == {"suh", "svh", "trellis", "fitq", "fitq_srow"}
     assert all(torch.equal(new[key], old[key]) for key in old if key != "fitq_srow")
-    assert bool((new["suh"].abs() == 1).all()) and metrics["fitq_input_scales"] is False
+    assert bool((new["suh"].abs() == 1).all()) and "fitq_input_scales" not in metrics
     if code is F.PLAIN8:
         assert metrics["scale_refit"] == {"status": "plain8_refits_in_ldlq"} and torch.equal(new["fitq_srow"], old["fitq_srow"])
     else:
@@ -561,10 +561,10 @@ def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypat
 
 
 @pytest.mark.parametrize("bits", [2, 4])
-def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(bits, monkeypatch):
-    """Review #2869: suh can hold input scales with a wide spread. The refit (fitq_srow only) is scored here by an
-    independent FP64 oracle in the original basis: the dense reconstruction diag(suh) H Wr H diag(svh) against the
-    raw covariance, sharing no code with the refit. The reported error is the oracle's, and the refit lowers it."""
+def test_fitq_refit_under_a_wide_input_channel_spread_matches_an_original_basis_oracle(bits, monkeypatch):
+    """Review #2869: input channels with a wide spread. The refit (fitq_srow only) is scored here by an independent
+    FP64 oracle in the original basis: the dense reconstruction diag(suh) H Wr H diag(svh) against the raw covariance,
+    sharing no code with the refit. The reported error is the oracle's, and the refit lowers it."""
     g = torch.Generator().manual_seed(31 + bits)
     k = n = 128
     gains = torch.logspace(-2, 0.5, k)[torch.randperm(k, generator=g)]          # ~316x input-channel spread
@@ -574,8 +574,7 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
     raw = {"H": (acts.T @ acts).float(), "count": 2048}
 
     def encode():
-        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 16,
-                "fitq_input_scales": True}
+        args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 16}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
         _, _, packed = F.quantize_fitq(weight.clone(), H, args, False)
         return packed, args["error_metrics"]
@@ -588,8 +587,7 @@ def test_fitq_refit_under_strong_input_scales_matches_an_original_basis_oracle(b
     new, metrics = encode()
     _no_refit(monkeypatch)
     old, old_metrics = encode()
-    spread = new["suh"].float().abs()
-    assert float(spread.max() / spread.min()) > 50                              # strongly non-unit suh
+    assert bool((new["suh"].abs() == 1).all())
     assert metrics["scale_refit"]["status"] == "ok" and old_metrics["scale_refit"]["status"] == "no_improvement"
     assert oracle(new) < oracle(old)
     assert metrics["hessian_weighted_relative_error"] == pytest.approx(oracle(new), rel=1e-3)

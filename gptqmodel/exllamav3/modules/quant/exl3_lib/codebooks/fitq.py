@@ -8,7 +8,7 @@ rotation block widths (``states_rotation``). One codebook, ``fitq``, reads and w
   split t4 / t6 / q4k6, the stream-order codes q3k2p5 / q2k3p5 / q3k4p5 / q3k5 / q3k5p5 and plain8 (``fitq.CODES_BY_ID``).
 - It encodes FITQp (``fitq.FITQP_CODES``): q3k2, q3k2p5 and q3k3 at 2, 2.5 and 3 bits, q2k3p5, t4, q3k4p5,
   q3k5, q3k5p5, q4k6 and plain8.
-  ``suh`` holds the input signs, or with ``fitq_input_scales`` signs times input-channel scales. The other code tables (SyAv, Q2, t6)
+  ``suh`` holds the input signs alone (+-1; FITQ has no input-channel scales). The other code tables (SyAv, Q2, t6)
   encode through ``fitq.quantize_fitq``'s ``codes`` argument.
 
 The code math, encoders and the reference decode are in ``exl3_lib/fitq.py``, ``exl3_lib/fitq_q.py`` and

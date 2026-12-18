@@ -222,19 +222,18 @@ def test_placement_or_image_options_take_the_single_entry_path(monkeypatch):
         assert all(torch.equal(packed[k], b[k]) for k in packed)
 
 
-def test_routed_experts_store_the_same_signs_and_input_scales_batch_like_one_at_a_time():
-    """Routed experts store signs alone, the same ones for every expert of a shape, so one rotation serves them all.
-    With input scales each projection stores its own, batched or not."""
+def test_routed_experts_store_the_same_signs_batch_like_one_at_a_time():
+    """Routed experts store signs alone, the same ones for every expert of a shape, so one rotation serves them all,
+    batched or not."""
     items = [(_weight(384, 256, 500 + e), _raw(256, 400 + e)) for e in range(3)]
     for bits in (2, 4):
-        for scales in (False, True):
-            alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
-                                                   rotation=(128, 128), fitq_input_scales=scales) for w, r in items]
-            batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
-                                                     rotation=(128, 128), fitq_input_scales=scales)
-            for a, b in zip(alone, batched):
-                _same(a, b)
-            suh = [packed["suh"] for packed, _, _ in alone]
-            assert all(torch.equal(s, suh[0]) for s in suh) is not scales
-            assert all(bool((s.abs() == 1).all()) is not scales for s in suh)
+        alone = [glm5_core.quantize_projection(w, r, bits=bits, device="cuda:0", codebook="fitq",
+                                               rotation=(128, 128)) for w, r in items]
+        batched = glm5_core.quantize_projections(items, bits=bits, device="cuda:0", codebook="fitq",
+                                                 rotation=(128, 128))
+        for a, b in zip(alone, batched):
+            _same(a, b)
+        suh = [packed["suh"] for packed, _, _ in alone]
+        assert all(torch.equal(s, suh[0]) for s in suh)
+        assert all(bool((s.abs() == 1).all()) for s in suh)
 

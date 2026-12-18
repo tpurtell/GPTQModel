@@ -32,7 +32,7 @@ def _quantizer():
 
 
 def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebook, apply_out_scales, fitq_keep,
-                       refit_scales=0, plain_scales=False, fitq_input_scales=False, rotation=None):
+                       refit_scales=0, plain_scales=False, rotation=None):
     """Validate one projection and stage its working copy, owned raw Hessian and quantizer arguments."""
     marked = marked_codebook(codebook)
     if marked is None:
@@ -97,10 +97,6 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         raise ValueError("plain_scales is a bool and needs refit_scales")
     if plain_scales:
         args["plain_scales"] = True
-    if not isinstance(fitq_input_scales, bool) or fitq_input_scales and marked.marker_suffix != "fitq":
-        raise ValueError("fitq_input_scales is a bool, for the FITQ codebook only")
-    if fitq_input_scales:
-        args["fitq_input_scales"] = True
     # A codebook that states its rotation (FITQ) needs the (input, output) block widths; the classic layout implies
     # 128 x 128 and takes none.
     if marked.states_rotation != (rotation is not None):
@@ -160,7 +156,7 @@ def _projection_outputs(packed, args, shape, count, identity_rows, *, bits, code
 
 
 @torch.no_grad()
-def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=False, rotation=None):
+def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, rotation=None):
     """Quantize native [output,input] storage with an owned raw FP32 XTX copy.
 
     No identity rows are invented here. If routed recovery supplied such rows,
@@ -171,14 +167,13 @@ def quantize_projection(weight, raw_hessian, *, bits=6, seed=787, sigma=.025, de
     With ``plain_scales`` the packed result also holds ``plain.<name>`` for each scale tensor the refit may change:
     the package without the refit is the packed tensors with those swapped in, and the metrics updated with
     ``metrics["scale_refit"]["plain"]`` (without ``scale_refit``) are what an encode with the option off reports.
-    FITQ takes neither: it always refits its row scales. ``fitq_input_scales`` (FITQ only) stores this projection's own
-    input-channel scales in ``suh`` instead of signs alone. ``rotation`` (FITQ only, and required there) is the
-    (input, output) Hadamard block width pair the packed sign records carry.
+    FITQ takes neither: it always refits its row scales, and its ``suh`` holds the input signs alone. ``rotation``
+    (FITQ only, and required there) is the (input, output) Hadamard block width pair the packed sign records carry.
     """
     working, raw, args, shape, count, identity_rows = _projection_inputs(
         weight, raw_hessian, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
         apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales,
-        plain_scales=plain_scales, fitq_input_scales=fitq_input_scales, rotation=rotation)
+        plain_scales=plain_scales, rotation=rotation)
     _, _, packed = _quantizer().quantize_exl3(working, raw, args, return_weight_q=False)
     return _projection_outputs(packed, args, shape, count, identity_rows, bits=bits, codebook=codebook)
 
@@ -187,7 +182,7 @@ PROJECTIONS_MAX_BATCH = 16           # projections staged on the device per batc
 
 
 @torch.no_grad()
-def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, fitq_input_scales=False, rotation=None, max_batch=PROJECTIONS_MAX_BATCH):
+def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0", codebook="mcg", apply_out_scales=None, fitq_keep=None, refit_scales=0, plain_scales=False, rotation=None, max_batch=PROJECTIONS_MAX_BATCH):
     """``quantize_projection`` of several ``(weight, raw_hessian)`` pairs with one set of arguments.
 
     Bit-identical to calling ``quantize_projection`` on each pair in order. ``items`` is
@@ -201,7 +196,7 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
         raise ValueError("max_batch must be a positive integer")
     arguments = dict(bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
                      apply_out_scales=apply_out_scales, fitq_keep=fitq_keep, refit_scales=refit_scales,
-                     plain_scales=plain_scales, fitq_input_scales=fitq_input_scales, rotation=rotation)
+                     plain_scales=plain_scales, rotation=rotation)
     marked = marked_codebook(codebook)
     size = max_batch if marked is not None and hasattr(marked, "quantize_many") else 1
     items, results = iter(items), []
@@ -467,6 +462,6 @@ def complete_moe(residual, normalized, moe):
 
 
 __all__ = ["GlmBF16Source", "DenseRawHessian", "capture_linear_input", "quantize_projection",
-           "quantize_projections", "fitq_input_scales", "reconstruct_projection", "validate_projection", "prepare_context", "attention_inputs",
+           "quantize_projections", "reconstruct_projection", "validate_projection", "prepare_context", "attention_inputs",
            "attention_entry", "attention_forward", "attention_finish", "shared_down_input",
            "router_choices", "complete_moe"]

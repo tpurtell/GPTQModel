@@ -11,7 +11,7 @@ One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`
 
 - It reads every code above by its marker (section 2.1), whichever code table wrote it.
 - It writes **FITQp**: `fitq_q3k2` at 2 bits, `fitq_q3k2p5` at 2.5, `fitq_q3k3` at 3, `fitq_q2k3p5` at 3.5, `fitq_t4` at 4,
-  `fitq_q3k4p5` at 4.5, `fitq_q3k5` at 5, `fitq_q3k5p5` at 5.5, `fitq_q4k6` at 6 and `fitq_plain8` at 8; `suh` can carry input-channel scales (section 5).
+  `fitq_q3k4p5` at 4.5, `fitq_q3k5` at 5, `fitq_q3k5p5` at 5.5, `fitq_q4k6` at 6 and `fitq_plain8` at 8; `suh` holds the input signs alone (section 5).
 - The Q2 codes (`fitq_q2k2`, `fitq_q2k3`), the first 6-bit code `fitq_t6` and the SyAv `fitq_t2` / `fitq_t2p5` / `fitq_t3` are
   written only through `fitq.quantize_fitq(..., codes=Q2_CODES / T6_CODES / SYAV_CODES)`. Earlier versions wrote SyAv
   at 2 and 3 bits and `fitq_t6` at 6; the decoder here still reads both by their marker.
@@ -30,7 +30,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
 | `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_t2p5`: 40 int16 = 80 bytes; `fitq_q2k3p5`: 56 int16 = 112 bytes) |
-| `<name>.suh` | fp16 | `[in/R_in, R_in]` | input signs, optionally times input-channel scales: finite and nonzero (the scales have unit RMS and are at least `2^-14`); the row length is the input rotation block `R_in` |
+| `<name>.suh` | fp16 | `[in/R_in, R_in]` | input signs, `+1.0` or `-1.0`: FITQ stores no per-channel input scales; the row length is the input rotation block `R_in` |
 | `<name>.svh` | fp16 | `[out/R_out, R_out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel; the row length is the output rotation block `R_out` |
 
 - Tile `trellis[ti, tj]` covers input features `16*ti .. 16*ti+15` and output features `16*tj .. 16*tj+15`.
@@ -50,8 +50,9 @@ For a linear `<name>` with `in` input features and `out` stored output features 
   `1/sqrt`); at `R = 128` it is exactly `reconstruct_exl3_tensors` of MCG / MUL1, which keep flat sign records and
   imply 128 x 128. Where an engine splits a matrix input across GPUs the encoder keeps that input at 128. The INT8
   activation path keeps its 128-wide blocks after the rotation.
-  An engine must multiply by the stored `suh` values, not only their signs. There is no global scale folded into
-  `suh` and there are no output-channel scales in `svh`; the per-output magnitude lives in `fitq_srow` (section 2).
+  `suh` and `svh` are pure signs: there is no global scale folded into `suh`, no per-channel input scale in it and no
+  output-channel scale in `svh`; the per-output magnitude lives in `fitq_srow` (section 2). A loader refuses a `suh`
+  that is not exactly +-1.
 
 ## 2. What is added
 
@@ -119,7 +120,7 @@ flowchart TD
     G -- no --> X
     G -- yes --> H["code"]
     F -- yes --> H
-    H --> I{"dims 128-aligned; suh fp16 [in] finite, nonzero;<br/>svh fp16 [out] of +-1 / 0; fitq_srow fp16 [out] finite > 0?"}
+    H --> I{"dims 128-aligned; suh fp16 [in] of +-1;<br/>svh fp16 [out] of +-1 / 0; fitq_srow fp16 [out] finite > 0?"}
     I -- no --> X
     I -- yes --> J["return the code"]
 ```
@@ -366,13 +367,8 @@ not part of this format.
 
 - Rotation: `Wr = H128 * diag(suh)^-1 * W * diag(svh) * H128` with random signs (same seeds and sign streams as the
   MCG / MUL1 path). No GSS global scale.
-- `suh` holds the input signs alone by default. Every matrix of one input width then stores the same `suh` (one seed),
-  so a layer's routed experts share their rotation.
-- Input-channel scales are an option per matrix (`quant_args["fitq_input_scales"] = True`): `suh = sign * s`, with `s`
-  the RMS of each input channel of `W` normalized to unit RMS over the channels (an all-zero channel takes the smallest
-  live scale; floor `2^-14`), rounded to fp16 before the encode so that the codes and the Hessian congruence see exactly
-  the stored `suh`. `fitq.held_out_errors` scores an encode on held-out rows, with exact inputs and with the engine's
-  int8 prefill step, so that a caller can keep the scales only where they help (CuteAFD's MCQ does, for the core).
+- `suh` holds the input signs alone, as in FITQ 1.0 and the 2.0 draft (no `s_in`). Every matrix of one input width
+  stores the same `suh` (one seed), so a layer's routed experts share their rotation.
 - `fitq_srow` for every trellis code: `fp16(RMS over the input features of each output column of Wr)`, taken before any
   LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`. After the LDLQ
   every trellis code gets a closed-form refit on the fixed codes (`refit_row_scales`): the factor is limited to 0.8 to

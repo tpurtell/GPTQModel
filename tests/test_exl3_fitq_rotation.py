@@ -117,13 +117,12 @@ ROTATIONS = [(128, 128), (512, 128), (256, 256), (512, 512)]
 
 
 @pytest.mark.parametrize("rotation", ROTATIONS)
-@pytest.mark.parametrize("scales", [False, True])
-def test_the_reference_decoder_inverts_the_encoder_rotation(monkeypatch, rotation, scales):
+def test_the_reference_decoder_inverts_the_encoder_rotation(monkeypatch, rotation):
     """Codes equal to the rotated weight decode to the weight: the decoder's sign records and rotations undo the
     encoder's exactly, at any widths."""
     k, n = 512, 512
     weight = _weight(k, n)
-    state = F._fitq_prepare(weight.clone(), _capture(k), _args(rotation, fitq_input_scales=scales), F.T4,
+    state = F._fitq_prepare(weight.clone(), _capture(k), _args(rotation), F.T4,
                             defer_factor=True)
     rotated, su, sv = state["weight"], state["su"], state["sv"]
     tensors = {"trellis": torch.zeros(k // 16, n // 16, F.T4.tile_width, dtype=torch.int16),
@@ -216,38 +215,6 @@ def test_the_width_changes_the_codes_not_the_sign_streams():
     assert torch.equal(narrow["suh"].flatten(), wide["suh"].flatten())
     assert torch.equal(narrow["svh"], wide["svh"])
     assert not torch.equal(narrow["trellis"], wide["trellis"])
-
-
-@pytest.mark.parametrize("rotation", [(512, 128), (256, 256)])
-@pytest.mark.parametrize("scales", [False, True])
-def test_held_out_int8_keeps_128_blocks_after_a_wide_rotation(rotation, scales):
-    """Exact and int8 error on held-out rows against an FP64 oracle that rotates one row by the dense H_R_in blocks,
-    quantizes each 128 slice of the rotated row to INT8, and rotates the output by H_R_out. Padded outputs crop."""
-    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
-
-    inputs, outputs, stored = 512, 200, 256
-    native = _weight(outputs, inputs, seed=11)                      # native [out, in]
-    working = torch.zeros(inputs, stored)
-    working[:, :outputs] = native.T
-    _, _, packed = F.quantize_fitq(working, _capture(inputs, seed=12), _args(rotation, fitq_input_scales=scales), False)
-    rows = (torch.randn(7, inputs, generator=torch.Generator().manual_seed(3)) * torch.logspace(-1, 1, inputs)).bfloat16()
-    exact, int8 = F.held_out_errors(native, packed, rows)
-
-    wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], F.code_for_width(4)).double()
-    dense = reconstruct_exl3_tensors(packed, device="cpu").double()
-    suh, svh = packed["suh"].double().flatten(), packed["svh"].double().flatten()
-    rot_in, rot_out = blocks(inputs, rotation[0]), blocks(stored, rotation[1])
-    num = num8 = den = 0.0
-    for row in rows.double():
-        want = native.double() @ row
-        v = rot_in @ (row * suh)
-        q = torch.cat([torch.round(part / (part.abs().max() / 127)) * (part.abs().max() / 127) for part in v.split(128)])
-        got = (rot_out @ (q @ wr)) * svh
-        num += float(((row @ dense)[:outputs] - want).square().sum())
-        num8 += float((got[:outputs] - want).square().sum())
-        den += float(want.square().sum())
-    assert exact == pytest.approx(num / den, rel=1e-2)
-    assert int8 == pytest.approx(num8 / den, rel=1e-2)
 
 
 def test_the_torch_linear_decodes_a_wide_rotation():
