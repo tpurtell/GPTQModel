@@ -56,6 +56,7 @@ namespace {
 
 constexpr int MAX_K = 2048;
 constexpr int MAX_CAND = 4096;
+constexpr uint32_t V4_NO_OVERLAP = 0xFFFFFFFFu;    // wider than any group: a first pass without a finite path
 constexpr int MAX_NSTEPS = 64;
 constexpr int NBIN_SEL = 512;
 constexpr float X_LIMIT = 1e15f;
@@ -1097,7 +1098,7 @@ __device__ __noinline__ void prepare_v4(int t) {
     F->attempt = 0;
   }
 
-  // Exact tab_err[4][NC]: character-for-character identical FP32 math to fitq2_viterbi.cu:194!
+  // Exact tab_err[4][NC]: the same FP32 math as the source's exact Viterbi encoder.
   if (tid < 4 * NC) {
     const int v = tid / NC;
     const int c = tid - v * NC;
@@ -1617,7 +1618,7 @@ __device__ __noinline__ void prepare_v4(int t) {
 }
 
 // -----------------------------------------------------------------------------
-// 64-item 2x-ILP exact FP32 flush (bit-exact to fitq2_viterbi.cu)
+// 64-item 2x-ILP exact FP32 flush (bit-identical to the source's exact Viterbi encoder)
 // -----------------------------------------------------------------------------
 
 template <int QMODE, int KS_C, int KM_V, int HT_N_V, int BUF_UNIQ_V, int NT>
@@ -2283,7 +2284,7 @@ __device__ __noinline__ void eval_hits_v4() {
 }
 
 // -----------------------------------------------------------------------------
-// 512-bin parallel scan & exact MAX_CAND=4096 raw cutoff (100% bit-identical to fitq2_viterbi.cu!)
+// 512-bin parallel scan & exact MAX_CAND=4096 raw cutoff (bit-identical to the source's exact Viterbi encoder)
 // -----------------------------------------------------------------------------
 
 template <int QMODE, int KS_C, int KM_V, int HT_N_V, int BUF_UNIQ_V, int NT>
@@ -3408,7 +3409,7 @@ __device__ __noinline__ void pass0_pick_best_v4() {
 // -----------------------------------------------------------------------------
 // Exact Pass-2 forced ns=1 tail closure (2 or 3 steps) + unroll + fine pack + FP64 MSE
 // Mathematical proof: tuple (c_last, s_last, c_prev, s_prev, c_prev2, s_prev2) matches
-// step-by-step dedup of fitq2_viterbi.cu with 0-bit difference for ALL K <= 2048!
+// step-by-step dedup of the source's exact Viterbi encoder, bit-identical for every K <= 2048
 // -----------------------------------------------------------------------------
 
 struct V4ForcedKey {
@@ -3615,7 +3616,7 @@ __device__ __noinline__ void close_and_trace_v4(
   __syncthreads();
   if (tid == 0) {
     if (write_mse) {
-      // Exact element-by-element sequential FP64 accumulation matching fitq2_viterbi.cu:591!
+      // Exact element-by-element sequential FP64 accumulation, as the source's exact Viterbi encoder does
       const int n_vals = nsteps * 4;
       double se_tot = 0.0;
       for (int i = 0; i < n_vals; i++) se_tot += (double)step_e[i];
@@ -3833,7 +3834,7 @@ __device__ __noinline__ void run_pass_v4() {
 // -----------------------------------------------------------------------------
 
 template <int QMODE, int KS_C, int SCREEN, int KM_V, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP, int MIN_BLKS>
-__global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
+__global__ void __launch_bounds__(NT, MIN_BLKS) fitq_v4_fast_kern(
     const V4_GRID_CONST V4Args a,
     const V4_GRID_CONST V4IO io) {
   using L = LayV4<QMODE, KS_C, KM_V, HT_N_V, BUF_UNIQ_V, NT>;
@@ -3956,7 +3957,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
 }
 
 // -----------------------------------------------------------------------------
-// Exact on-stream fallback kernel (bit-identical copy of fitq2_viterbi.cu logic)
+// Exact on-stream fallback kernel (the logic of the source's exact Viterbi encoder)
 // Runs ONLY for rare retry items (|x|>1e15, tie floods > 4096) or non-64 nsteps.
 // Exits immediately on instruction 1 when meta[0] == 0 (zero host sync!).
 // -----------------------------------------------------------------------------
@@ -4329,6 +4330,8 @@ __device__ void exact_run_single_pass(
       if (write_final) {
         *stat_dst = -1;
         if (mse_dst) *mse_dst = INFINITY;
+      } else {
+        overlap_out = V4_NO_OVERLAP;        // no finite first pass: the tile fails before its second pass
       }
     } else {
       int cur = 0;
@@ -4370,7 +4373,7 @@ __device__ void exact_run_single_pass(
   __syncthreads();
 }
 
-__global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
+__global__ void __launch_bounds__(256) fitq_v4_exact_retry_kern(
     const float* __restrict__ X,
     const int* __restrict__ meta,
     const int* __restrict__ retry_items,
@@ -4418,6 +4421,16 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
                           g_cost, g_tag, gl, gp, ex_smem64,
                           s_ov, st_dst, ms_dst, stat_dst, false);
     __syncthreads();
+    if (s_ov == V4_NO_OVERLAP) {
+      // Like the reference, a tile whose first pass has no finite path fails. (Non-finite targets end the first pass
+      // before it searches, and the second pass reports them.)
+      if (threadIdx.x == 0) {
+        *stat_dst = -1;
+        if (ms_dst) *ms_dst = INFINITY;
+      }
+      __syncthreads();
+      continue;
+    }
     exact_run_single_pass(xb, s_ov, true, s_ov, roll0, max_trans, cfg,
                           g_cost, g_tag, gl, gp, ex_smem64,
                           s_ov, st_dst, ms_dst, stat_dst, true);
@@ -4464,7 +4477,7 @@ void ensure_exact_smem(int dev) {
   std::lock_guard<std::mutex> lk(g_v4_mu);
   if (g_v4_ex_smem_set[dev]) return;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
-      fitq2_v4_exact_retry_kern,
+      fitq_v4_exact_retry_kern,
       cudaFuncAttributeMaxDynamicSharedMemorySize,
       (int)EXACT_SMEM_BYTES));
   g_v4_ex_smem_set[dev] = true;
@@ -4479,7 +4492,7 @@ void launch_v4_impl(
   constexpr int BUF_UNIQ = 4480;
   using L = LayV4<QMODE, KS_C, KM_V, HT_N, BUF_UNIQ, NT>;
 
-  auto kern = fitq2_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  auto kern = fitq_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
   const void* kptr = reinterpret_cast<const void*>(kern);
   int bpsm = 0;
   {
@@ -4666,7 +4679,7 @@ void encode_tiles_core(
   ecfg.unit = (float)unit;
   for (int s = 0; s < 4; s++) ecfg.rolls[s] = rolls[s];
 
-  fitq2_v4_exact_retry_kern<<<ex_grid, 256, EXACT_SMEM_BYTES, stream>>>(
+  fitq_v4_exact_retry_kern<<<ex_grid, 256, EXACT_SMEM_BYTES, stream>>>(
       x_ptr,
       d_meta,
       ws.retry_items.data_ptr<int32_t>(),

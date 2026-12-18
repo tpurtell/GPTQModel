@@ -199,8 +199,10 @@ def _check_rows(width, device, max_rows):
 class BoundedHessianAccumulator:
     def __init__(self, width: int, *, device="cuda:0", max_rows: int = 128,
                  fail_stop: bool = False, kernel: str = "auto", defer_status: bool = False):
-        """``defer_status``: the fused kernel's status is read once, in ``snapshot``, and not after every ``add``, so a
-        chunk does not wait for the device. A nonfinite product still never leaves as a Hessian. Needs ``fail_stop``."""
+        """``defer_status``: for chunks that the fused kernel takes whole, its status is read once, in ``snapshot``, and
+        not after every ``add``, so such a chunk does not wait for the device. A chunk with a tail of an unchecked row
+        count takes that tail from cuBLAS, and ``add`` still reads the status for it. A nonfinite product never leaves
+        as a Hessian. Needs ``fail_stop``."""
         if type(width) is not int or width <= 0:
             raise ValueError("Hessian width must be a positive integer")
         if type(max_rows) is not int or not 1 <= max_rows <= 128:

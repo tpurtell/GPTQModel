@@ -454,6 +454,27 @@ def test_cuda_overflowing_errors_end_like_the_reference(code):
 
 @cuda
 @codes
+def test_cuda_first_pass_overflow_fails_the_tile(code):
+    """Costs that overflow in the first pass's order only: the rolled pass adds eight squares of 2**51 before the square of
+    2**64 - 2**40, which is just below the fp32 limit, and overflows; the unrolled order rounds the small squares away
+    and stays finite. The reference fails on its first pass, and so must every kernel."""
+    X = torch.zeros(1, 64, 4)
+    X[0, 0, 0] = 2.0 ** 64 - 2.0 ** 40
+    X[0, 32:40, 0] = 2.0 ** 51
+    X = X.cuda()
+    for keep in (1, 64):
+        with pytest.raises(RuntimeError, match="no finite"):
+            S.encode_tiles_ref(X, code, keep)
+        for exact in (False, True):
+            with pytest.raises(RuntimeError, match="no finite path"):
+                S.encode_tiles(X, code, keep, exact=exact)
+        # The same targets unrolled by half a tile overflow in the second pass instead.
+        with pytest.raises(RuntimeError, match="no finite"):
+            S.encode_tiles(torch.roll(X, 32, dims=1).contiguous(), code, keep)
+
+
+@cuda
+@codes
 def test_cuda_large_and_non_finite_targets(code):
     X = torch.randn(8, 64, 4, generator=torch.Generator().manual_seed(20261219)).cuda()
     X[5, 11, 2] = 2e15                                    # beyond the pruned search, squares still finite
