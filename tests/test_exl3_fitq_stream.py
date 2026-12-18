@@ -13,6 +13,7 @@
     lockstep, against the same LDLQ on the reference search.
 """
 import base64
+import fractions
 import functools
 import json
 import struct
@@ -25,6 +26,7 @@ import pytest
 import torch
 
 from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
+from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_q
 from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_stream as S
 
 
@@ -286,6 +288,47 @@ def test_block_ldlq_on_the_cpu_decodes_to_its_weights(code):
     q, trellis, srow = S.ldlq_many([W], [L], code, 16)[0]
     assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), code), q)
     assert float((q - W).square().sum() / W.square().sum()) < 4 * 4.0 ** -code.bits       # 6 dB above the bound: beam 16
+
+
+def _f32_nearest(value):
+    """A Fraction rounded to fp32, to nearest with ties to even."""
+    a = np.float32(float(value))
+    near = (np.nextafter(a, np.float32(-np.inf)), a, np.nextafter(a, np.float32(np.inf)))
+    return min(near, key=lambda c: (abs(fractions.Fraction(float(c)) - value), int(np.array(c).view(np.uint32)) & 1))
+
+
+def test_reference_levels_round_once_like_fmaf():
+    """The reference's target minus level is the kernels' fmaf(-(q - centre), unit, x): one rounding. A tiny target next to
+    a level whose exact product lies halfway between two fp32 values decides the rounding; subtracting in fp64 and rounding
+    again to fp32 loses it, and that turned the encoders' search at some beams."""
+    old_wrong = 0
+    for code in CODES:
+        q = code.sc * np.arange(code.cmax + 1)[:, None] + code.delta * np.arange(1 << code.f_bits)[None]
+        lev = torch.tensor(q, dtype=torch.float32).flatten() - code.centre
+        unit = torch.tensor(code.unit, dtype=torch.float32)
+        for x in (1e-42, -1e-42, 2.0 ** -149, 1e-30, 3e-8, 0.0, 1.0, -7.25):
+            xs = torch.full_like(lev, x)
+            got = fitq_q.fma_f32(-lev, unit, xs)
+            old = (xs.double() - lev.double() * float(code.unit)).float()
+            for i in range(len(lev)):
+                want = _f32_nearest(fractions.Fraction(float(xs[i])) - fractions.Fraction(float(lev[i])) * fractions.Fraction(float(unit)))
+                assert float(got[i]) == float(want), (code.name, x, float(lev[i]))
+                old_wrong += float(old[i]) != float(want)
+    assert old_wrong > 0                                   # the cases that pin it are in the set
+
+
+def test_fma_f32_rounds_products_and_sums_once():
+    g = torch.Generator().manual_seed(977)
+    a = torch.randn(4096, generator=g) * torch.exp2(torch.randint(-40, 40, (4096,), generator=g).float())
+    b = torch.randn(4096, generator=g)
+    c = torch.randn(4096, generator=g) * torch.exp2(torch.randint(-80, 80, (4096,), generator=g).float())
+    c[::7] = -(a[::7].double() * b[::7].double()).float()                # cancellations
+    got = fitq_q.fma_f32(a, b, c)
+    for i in range(len(a)):
+        want = _f32_nearest(fractions.Fraction(float(a[i])) * fractions.Fraction(float(b[i])) + fractions.Fraction(float(c[i])))
+        assert float(got[i]) == float(want), i
+    big = torch.tensor([3e38], dtype=torch.float32)
+    assert torch.isinf(fitq_q.fma_f32(big, torch.tensor([2.0]), torch.tensor([0.0]))).all()
 
 
 # ---------------------------------------------------------------------------------------------- CUDA encoder

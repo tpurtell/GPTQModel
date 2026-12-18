@@ -223,15 +223,31 @@ def _float_of(bits: torch.Tensor) -> torch.Tensor:
     return b.contiguous().view(torch.float32)
 
 
+def fma_f32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """a * b + c for fp32 values, rounded once to fp32 as CUDA's fmaf does. The product is exact in fp64, but the fp64 sum
+    can round, and rounding that again to fp32 is not one rounding (a tiny c next to a product halfway between two fp32
+    values loses its tie-break). So the fp64 sum is rounded to odd first, with its exact remainder, which leaves fp32
+    rounding exact."""
+    p = a.double() * b.double()
+    c = c.double()
+    s = p + c
+    t = s - p
+    rest = (p - (s - t)) + (c - t)                                  # s + rest == p + c exactly
+    even = (s.contiguous().view(torch.int64) & 1) == 0
+    towards = torch.where(rest > 0, torch.full_like(s, math.inf), torch.full_like(s, -math.inf))
+    s = torch.where((rest != 0) & torch.isfinite(rest) & even, torch.nextafter(s, towards), s)
+    return s.to(torch.float32)
+
+
 def _err_tables_ref(X: torch.Tensor, code: QCode) -> tuple[torch.Tensor, torch.Tensor]:
     """[B, n, 4, cmax + 1]: exact fp32 FMA squared error and argmin fine value (lowest fine on ties)."""
     dev = X.device
     nf = 1 << code.f_bits
     c = torch.arange(code.cmax + 1, device=dev)
     q = code.sc * c[:, None] + code.delta * torch.arange(nf, device=dev)[None]
-    # ((float)q - centre) is exact in fp32 for half-integers; matching CUDA fmaf(-((float)q - centre), unit, xv)
-    lev = (q.to(torch.float32) - code.centre).double() * float(code.unit)
-    d = (X.double()[..., None, None] - lev).to(torch.float32)
+    # ((float)q - centre) is exact in fp32 for half-integers; d is CUDA's fmaf(-((float)q - centre), unit, xv)
+    lev = q.to(torch.float32) - code.centre
+    d = fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=dev), X[..., None, None])
     e = d * d
     tab = e.amin(dim=-1)
     ar = torch.arange(nf, device=dev)

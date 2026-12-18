@@ -548,8 +548,8 @@ def _err_tables(X: torch.Tensor, code: SplitCode, fma: bool):
     nf = 1 << code.f_bits
     qv = code.sc * torch.arange(code.cmax + 1, device=dev)[:, None] + code.delta * torch.arange(nf, device=dev)[None]
     lev = qv.to(torch.float32) - code.centre
-    if fma:  # d = fma(-(q - c), unit, x): the product is exact in fp64
-        d = (X.double()[..., None, None] - lev.double() * code.unit).to(torch.float32)
+    if fma:  # d = fma(-(q - c), unit, x)
+        d = fitq_q.fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=dev), X[..., None, None])
     else:
         d = X[..., None, None] - lev * torch.tensor(code.unit, dtype=torch.float32, device=dev)
     e = d * d
@@ -776,19 +776,19 @@ _SYAV_BIG = 1 << 62
 
 
 def _syav_dtab(x: torch.Tensor, code: SyavCode) -> torch.Tensor:
-    """d[..., v, q] = fl32(x_v - (q - centre) * unit) for every byte q: the kernels' fmaf(-(q - c), unit, x) (FORMAT.md
-    6.7 levels; (q - c) * unit is exact in fp64, so one rounding to fp32 as in the fma). x [..., 4] -> [..., 4, 256]."""
-    lev = (torch.arange(256, dtype=torch.float64, device=x.device) - code.centre) * code.unit
-    return (x.double()[..., None] - lev).to(torch.float32)
+    """d[..., v, q] = fl32(x_v - (q - centre) * unit) for every byte q, rounded once: the kernels' fmaf(-(q - c), unit, x)
+    (FORMAT.md 6.7 levels). x [..., 4] -> [..., 4, 256]."""
+    lev = torch.arange(256, dtype=torch.float32, device=x.device) - code.centre
+    return fitq_q.fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=x.device), x[..., None])
 
 
 def _syav_err(r: torch.Tensor, dtab: torch.Tensor) -> torch.Tensor:
     """Squared error of value words r [B, M] against the targets of dtab [B, 4, 256], accumulated as the kernels do:
-    e = fmaf(d0, d0, 0), then e = fmaf(dv, dv, e) for v = 1, 2, 3 (dv * dv is exact in fp64)."""
+    e = fmaf(d0, d0, 0), then e = fmaf(dv, dv, e) for v = 1, 2, 3."""
     e = None
     for v in range(4):
-        d = dtab[:, v].gather(1, (r >> (8 * v)) & 0xFF).double()
-        e = (d * d).to(torch.float32) if e is None else (d * d + e.double()).to(torch.float32)
+        d = dtab[:, v].gather(1, (r >> (8 * v)) & 0xFF)
+        e = d * d if e is None else fitq_q.fma_f32(d, d, e)
     return e
 
 
