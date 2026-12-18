@@ -1775,6 +1775,10 @@ __device__ __noinline__ int retry_beam_steps_q2(
 
     // Even after the ancestor is settled, a later rolled step can overflow while
     // the unrolled pass stays finite. Finish huge tiles to check every step.
+    // The X_LIMIT guard is enough because every registered code's levels are
+    // small (max |level| is about 3.06 for fitq_q2k3p5): a tile within the limit
+    // costs at most 256 * (1e15 + max |level|)^2, about 2.6e32, far below
+    // FLT_MAX. A new code with large levels (centre or unit) must revisit this.
     if (pass1 && !(S->flag & 2) && t >= h_pass1 - 1 && S->anc_min == S->anc_max) {
       if (tid == 0) S->o_state = (int)S->anc_min;
       __syncthreads();
