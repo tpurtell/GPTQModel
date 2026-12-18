@@ -1773,7 +1773,9 @@ __device__ __noinline__ int retry_beam_steps_q2(
     if (tid == 0) S->Kcur = Knext;
     __syncthreads();
 
-    if (pass1 && t >= h_pass1 - 1 && S->anc_min == S->anc_max) {
+    // Even after the ancestor is settled, a later rolled step can overflow while
+    // the unrolled pass stays finite. Finish huge tiles to check every step.
+    if (pass1 && !(S->flag & 2) && t >= h_pass1 - 1 && S->anc_min == S->anc_max) {
       if (tid == 0) S->o_state = (int)S->anc_min;
       __syncthreads();
       return 0;
@@ -1841,22 +1843,23 @@ __global__ void __launch_bounds__(256, 1) q2_l24_retry_kern(
     if (ridx >= total_r) break;
     const int b = io.all_retry ? ridx : io.retry_idx[ridx];
 
-    int nonfin = 0;
+    int input_flags = 0;
     const int n4_u = (n * 4 + NT - 1) & ~(NT - 1);
     for (int i = tid; i < n4_u; i += NT) {
       if (i < n * 4) {
         const float xv = load_tile_elem(io, b, i);
         S->xs[i] = xv;
-        if (!isfinite(xv)) nonfin = 1;
+        if (!isfinite(xv)) input_flags |= 1;
+        else if (fabsf(xv) > X_LIMIT) input_flags |= 2;
       }
     }
     if (tid == 0) S->flag = 0;
     __syncthreads();
     __syncwarp(FULL);
-    nonfin = __reduce_or_sync(FULL, nonfin);
-    if (lane == 0 && nonfin) atomicOr(&S->flag, 1);
+    input_flags = __reduce_or_sync(FULL, input_flags);
+    if (lane == 0 && input_flags) atomicOr(&S->flag, input_flags);
     __syncthreads();
-    if (S->flag) {
+    if (S->flag & 1) {
       if (tid == 0) record_tile_status(io, b, -999999);
       __syncthreads();
       continue;
