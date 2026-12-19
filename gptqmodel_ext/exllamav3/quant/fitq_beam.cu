@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Morrowmake
 //
-// Round-2 fused class-list beam encoder for the FITQ Q3 split-trellis codes (t4 / t6) and the Q4
+// Round-2 fused class-list beam encoder for the FITQ Q3 split-trellis code t4 and the Q4
 // one (q4k6): L = 32, kS_c = 8, 4 values/step. Produces bit-identical states and packed LDLQ tensors to the
 // vendored fitq_pmsplit.cu kernel across SM120 and SM121. The search is the same for both value functions;
 // `Coarse<QM>` holds all that depends on them, and the Q4 tables and constants are derived there from the function.
@@ -124,7 +124,7 @@ static __device__ const uint8_t c_sym_rank_q4[4][256] = {
     {0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 2, 3, 3, 0, 4, 0, 1, 3, 4, 5, 6, 1, 0, 1, 2, 3, 1, 2, 2, 3, 3, 1, 2, 3, 4, 1, 2, 1, 0, 1, 1, 2, 2, 3, 1, 0, 2, 1, 2, 2, 3, 4, 5, 4, 5, 6, 7, 8, 2, 1, 1, 0, 7, 2, 3, 2, 3, 4, 0, 4, 4, 5, 6, 2, 0, 3, 5, 0, 3, 2, 3, 1, 2, 3, 4, 4, 2, 1, 2, 3, 3, 0, 6, 1, 7, 0, 5, 9, 10, 11, 0, 2, 2, 3, 8, 0, 4, 5, 5, 6, 4, 1, 5, 7, 3, 4, 5, 1, 0, 4, 5, 6, 4, 5, 3, 2, 5, 5, 1, 4, 5, 6, 7, 4, 8, 9, 10, 11, 6, 7, 1, 1, 1, 3, 4, 4, 5, 9, 1, 7, 6, 7, 5, 6, 2, 3, 6, 0, 7, 2, 3, 6, 7, 7, 8, 6, 4, 5, 6, 7, 2, 3, 8, 4, 9, 5, 6, 1, 12, 13, 2, 8, 2, 3, 12, 2, 5, 6, 6, 1, 10, 1, 8, 8, 7, 8, 9, 4, 8, 9, 8, 9, 4, 4, 8, 5, 9, 7, 3, 8, 9, 10, 6, 6, 10, 11, 12, 3, 7, 8, 2},
 };
 
-// The coarse value function of a code: Q3 (t4, t6: 0..45) or Q4 (q4k6: 0..60). tab_err rows hold 64 values.
+// The coarse value function of a code: Q3 (t4: 0..45) or Q4 (q4k6: 0..60). tab_err rows hold 64 values.
 template <int QM>
 struct Coarse;
 

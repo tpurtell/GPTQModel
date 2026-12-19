@@ -2,8 +2,8 @@
 #
 # The code math here (coarse value functions, fine words, value arithmetic, the two-pass tail-biting beam rule) is from
 # the FITQ project by Morrowmake (Apache-2.0, Copyright 2026 Morrowmake).
-"""FITQ split-trellis codes stored in stream order: `fitq_q3k2p5` (2.5 bits), `fitq_q2k3p5`
-(3.5), `fitq_q3k4p5` (4.5), `fitq_q3k5` (5) and `fitq_q3k5p5` (5.5). Reference decode, pack, search and block
+"""FITQ split-trellis codes stored in stream order: `fitq_fq2` (2 bits), `fitq_q3k2p5` (2.5), `fitq_fq3` (3),
+`fitq_q2k3p5` (3.5), `fitq_q3k4p5` (4.5), `fitq_q3k5` (5) and `fitq_q3k5p5` (5.5). Reference decode, pack, search and block
 LDLQ; the codes are fixed instances in `fitq.py`, the layout is docs/exl3-fitq-layout.md section 3.6.
 
   - A step is 4 values. The coarse stream gives each step `kS` new bits; its state is the last `L` stream bits. Each value
@@ -308,7 +308,8 @@ def encode_tiles_ref(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP
 def _kernel(code: StreamCode) -> str | None:
     """The fused CUDA encoder of a code: `q2_l24` (fitq_q2_l24.cu, with its own exact retry), `split` (fitq_split_beam.cu, which
     hands unsettled tiles back), `v4` (fitq_v4.cu, tiles only, with its own exact kernel) or None."""
-    return {("q2", 24, 6): "q2_l24", ("q3", 32, 8): "split", ("q3", 32, 10): "v4", ("q3", 24, 6): "v4"}.get(
+    return {("q2", 24, 6): "q2_l24", ("q2", 32, 8): "split", ("q3", 32, 8): "split", ("q3", 32, 10): "v4",
+            ("q3", 24, 6): "v4"}.get(
         (code.coarse, code.L, code.kS))
 
 

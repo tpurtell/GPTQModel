@@ -417,7 +417,7 @@ class ExllamaV3TorchLinear(nn.Module):
         codebook = stored_codebook(self)
         codebook_name = codebook.name
         if codebook.marker_suffix == "fitq":
-            return self._validate_fitq(allow_meta=True).rate  # FITQ t2p5: 2.5 (40 int16 per tile)
+            return self._validate_fitq(allow_meta=True).rate  # FITQ q3k2p5: 2.5 (40 int16 per tile)
         width = int(trellis.shape[-1])
         if codebook_name == "mul1" and width in (24, 40, 56):
             return width / 16.0
@@ -437,7 +437,7 @@ class ExllamaV3TorchLinear(nn.Module):
         # supports 2..16 bits (16 bits -> 256 words), and capping at 128/8 bits
         # rejected every valid 10/12/16-bit checkpoint. ``_bits_per_weight()``
         # derives the same value from this dimension.
-        # FITQ tiles are 16 * rate int16, which for t2p5 (2.5 bits) is 40: not a multiple of 16. The FITQ
+        # FITQ tiles are 16 * rate int16, which for q3k2p5 (2.5 bits) is 40: not a multiple of 16. The FITQ
         # validator (`_validate_fitq`) owns that width check.
         codebook = stored_codebook(self) if trellis is not None else None
         codebook_name = None if codebook is None else codebook.name

@@ -157,7 +157,7 @@ def test_a_wide_encode_round_trips_through_the_reference_decoder(rotation, bits)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("inputs", [512, 2048, 4096])
-@pytest.mark.parametrize("bits,code", [(2, F.Q3K2), (3, F.Q3K3), (4, F.T4), (6, F.Q4K6), (6, F.T6), (8, F.PLAIN8)],
+@pytest.mark.parametrize("bits,code", [(2, F.FQ2), (3, F.FQ3), (4, F.T4), (6, F.Q4K6), (8, F.PLAIN8)],
                          ids=lambda value: getattr(value, "name", None))
 @pytest.mark.parametrize("outputs", [200, 256])
 def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits, code, outputs):
@@ -172,18 +172,10 @@ def test_cuda_whole_width_input_rotation_encodes_stores_and_decodes(inputs, bits
     native = _weight(outputs, inputs, seed=31)
     H = _covariance(inputs, seed=32, rows=2 * inputs)
     raw = {"H": (H * 2 * inputs).cuda(), "count": 2 * inputs, "finalized": False}
-    if code is F.T6:
-        working = torch.zeros(inputs, stored)
-        working[:, :outputs] = native.T
-        args = {"K": 6, "seed": 787, "sigma_reg": 0.025, "devices": [torch.device("cuda:0")], "codebook": "fitq",
-                "rotation": rotation}
-        _, _, packed = F.quantize_fitq(working.cuda(), dict(raw, single_use=True), args, False, codes=F.T6_CODES)
-        packed, metrics = {key: value.cpu() for key, value in packed.items()}, args["error_metrics"]
-    else:
-        options = dict(bits=bits, device="cuda:0", codebook="fitq", rotation=rotation)
-        packed, metrics, _ = glm5_core.quantize_projection(native.cuda(), raw, **options)
-        for batched, *_ in glm5_core.quantize_projections([(native.cuda(), raw)] * 2, **options):
-            assert all(torch.equal(batched[key], value) for key, value in packed.items())
+    options = dict(bits=bits, device="cuda:0", codebook="fitq", rotation=rotation)
+    packed, metrics, _ = glm5_core.quantize_projection(native.cuda(), raw, **options)
+    for batched, *_ in glm5_core.quantize_projections([(native.cuda(), raw)] * 2, **options):
+        assert all(torch.equal(batched[key], value) for key, value in packed.items())
     assert F.validate_fitq_tensors(packed, rotation=rotation) is code and int(packed["fitq"]) == code.code_id
     assert packed["suh"].shape == (1, inputs) and bool((packed["suh"].abs() == 1).all())
     wr = F.reconstruct_rotated(packed["trellis"], packed["fitq_srow"], code).double()

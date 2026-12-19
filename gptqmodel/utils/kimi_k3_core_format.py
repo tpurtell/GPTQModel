@@ -55,7 +55,7 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         from ..exllamav3.modules.quant.exl3_lib.fitq import FORMAT_1_REFUSED, TILE_WIDTHS
         if suh.ndim == 1 and svh.ndim == 1:
             raise ValueError(FORMAT_1_REFUSED)
-        widths = tuple(sorted(TILE_WIDTHS))  # FITQ t2p5 tiles are 40 int16 (2.5 bits per weight)
+        widths = tuple(sorted(TILE_WIDTHS))  # FITQ q3k2p5 tiles are 40 int16 (2.5 bits per weight)
     elif marked.name == "mul1":
         widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)
     # FITQ sign records are [width / R, R]: they carry the matrix's rotation block width R (fitq.validate_fitq_tensors
@@ -69,7 +69,7 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
         raise ValueError("EXL3 stored geometry/dtypes differ from the native projection")
     rotation = None
     if fitq:
-        # The marker names the FITQ code (every stored code decodes, whichever table wrote it).
+        # The marker names the FITQ code.
         bits = validate_fitq_tensors(packed).rate
         rotation = [int(suh.shape[1]), int(svh.shape[1])]
     else:

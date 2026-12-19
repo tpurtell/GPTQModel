@@ -3,11 +3,11 @@
 #
 # The value function of the 6-bit Q4 code and the SWAR form of it in `_decode_stream` are from the FITQ project by
 # Morrowmake (Apache-2.0); changed here: one tile at a time on plain integers, in the order of our tile format.
-"""fitq_q4k6: the second 6-bit FITQ split-trellis code (docs/exl3-fitq-layout.md section 3.2).
+"""fitq_q4k6: the 6-bit FITQ split-trellis code (docs/exl3-fitq-layout.md section 3.2).
 
   - decode: two scalar decoders written from the format text, one per tile in the MC word order and one over the FITQ
     stream (every window assembled bit by bit), agree with each other, with the torch decoder and with the golden tiles;
-  - the marker names the code: fitq_t6 has the same tile width;
+  - the marker names the code, and a declared code name must agree with it;
   - search: the torch reference beam against the goldens and against an exhaustive small-beam model of its rule; with
     CUDA, the fused kernel and the pmsplit kernels against the torch reference on random and adversarial tiles.
 """
@@ -117,60 +117,24 @@ def test_rotated_matrix_value_arithmetic():
         assert float(got[row, col]) == float(want)
 
 
-def test_the_marker_names_the_code_not_the_width():
+def test_the_marker_names_the_code():
     trellis, _, srow, _ = _golden_tiles()
     tensors = {"trellis": trellis, "suh": torch.ones(1, 128, dtype=torch.float16), "svh": torch.ones(1, 128, dtype=torch.float16),
                "fitq": torch.tensor(1046, dtype=torch.int32), "fitq_srow": srow}
     assert F.validate_fitq_tensors(tensors) is F.Q4K6
     assert F.validate_fitq_tensors(tensors, declared="fitq_q4k6") is F.Q4K6
     with pytest.raises(ValueError, match="disagrees"):
-        F.validate_fitq_tensors(tensors, declared="fitq_t6")
-    t6 = {**tensors, "fitq": torch.tensor(6, dtype=torch.int32)}
-    assert F.validate_fitq_tensors(t6) is F.T6
-    assert not torch.equal(F.reconstruct_fitq_tensors(tensors), F.reconstruct_fitq_tensors(t6))
+        F.validate_fitq_tensors(tensors, declared="fitq_t4")
+    with pytest.raises(ValueError, match="has 64-int16 tiles, not 96"):
+        F.validate_fitq_tensors({**tensors, "fitq": torch.tensor(F.T4.code_id, dtype=torch.int32)})
     with pytest.raises(ValueError, match="96-int16 tiles"):
         F.validate_fitq_tensors({**tensors, "trellis": trellis[..., :64]})
     meta = {**tensors, "fitq": torch.empty((), dtype=torch.int32, device="meta")}
-    for name, code in (("fitq_q4k6", F.Q4K6), ("fitq_t6", F.T6)):
-        assert F.validate_fitq_tensors(meta, allow_meta=True, declared=name) is code
+    assert F.validate_fitq_tensors(meta, allow_meta=True, declared="fitq_q4k6") is F.Q4K6
+    assert F.validate_fitq_tensors(meta, allow_meta=True) is F.Q4K6
     with pytest.raises(ValueError, match="cannot name the code"):
-        F.validate_fitq_tensors(meta, allow_meta=True)
-
-
-def test_published_t6_metadata_names_its_code():
-    """Storage records copied from the K6 views of published packages name fitq_t6, not the code the codebook writes at 6
-    bits now. They state no rotation, so they are refused as they are; with the widths of their flat sign records (128)
-    they read as t6, and the stored marker decides once it is materialized."""
-    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
-    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
-
-    packages = json.loads((Path(__file__).parent / "data" / "fitq" / "published_t6_storage.json").read_text())
-    assert len(packages) == 3
-    for package in packages.values():
-        for name, published in package["tensor_storage"].items():
-            (inputs,), (outputs,) = (published["stored_tensors"][f"{name}.{key}"]["shape"] for key in ("suh", "svh"))
-            stored = {key: dict(value) for key, value in published["stored_tensors"].items()}
-            stored[f"{name}.suh"]["shape"], stored[f"{name}.svh"]["shape"] = [inputs // 128, 128], [outputs // 128, 128]
-            record = dict(published, stored_tensors=stored, rotation={"input": 128, "output": 128})
-            for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
-                with pytest.raises(ValueError, match="FITQ format 1 .* is not read here"):
-                    cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=published).tensor_storage_entry()
-                shell = cls(in_features=inputs, out_features=outputs, name=name, tensor_storage=record)
-                entry = shell.tensor_storage_entry()
-                assert (entry["codebook"], entry["bits_per_weight"]) == ("fitq_t6", 6)
-                assert entry["stored_tensors"] == stored
-                shell.fitq = torch.tensor(6, dtype=torch.int32)
-                assert shell.tensor_storage_entry()["codebook"] == "fitq_t6"
-                shell.fitq = torch.tensor(1046, dtype=torch.int32)
-                with pytest.raises(ValueError, match="disagrees with the declared code fitq_t6"):
-                    shell.tensor_storage_entry()
-
-
-def test_the_codebook_writes_q4k6_and_t6_needs_its_table():
-    assert F.FITQP_CODES[6] is F.Q4K6 and F.T6_CODES == {6: F.T6}
-    assert F.code_for_width(6) is F.Q4K6 and F.code_for_width(6, F.T6_CODES) is F.T6
-    with pytest.raises(ValueError):
-        F.code_for_width(4, F.T6_CODES)
+        F.validate_fitq_tensors(meta, allow_meta=True, declared="fitq_t4")
+    assert F.FITQP_CODES[6] is F.Q4K6 and F.code_for_width(6) is F.Q4K6
 
 
 def _plain_beam_pass(x, start, end, keep):
@@ -306,12 +270,6 @@ def test_cuda_encoders_equal_the_torch_reference(keep):
         assert torch.equal(F.encode_tiles(_arr(GOLD["encode"]["x_f32_b64"], np.float32, (-1, 64, 4)).cuda(), CODE, keep).cpu(),
                            _arr(GOLD["encode"][f"keep{keep}"], np.int64, (-1, 64)))
     assert F.check_tailbiting(want)
-
-
-@cuda
-def test_cuda_q4k6_is_not_t6_on_the_same_kernel():
-    X = torch.randn(4, 64, 4, generator=torch.Generator().manual_seed(1)).cuda()
-    assert not torch.equal(F.encode_tiles(X, CODE, 64), F.encode_tiles(X, F.T6, 64))
 
 
 @cuda

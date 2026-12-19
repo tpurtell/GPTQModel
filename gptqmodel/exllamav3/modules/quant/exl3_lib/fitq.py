@@ -1,24 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# FITQ codes as an EXL3 codebook, packed in the MC / EXL3 tensor layout: the SyAv codes t2, t2p5 and t3, the Q codes
-# q2k2, q2k3, q3k2 and q3k3 (fitq_q.py), the split codes t4 and t6 (the Q3 value function with 2 and 4 fine bits) and
-# q4k6 (the Q4 value function with 4 fine bits), the stream-order split code q2k3p5 (fitq_stream.py) and plain8. Every
-# code decodes by its `fitq` marker, the code id.
+# FITQ codes as an EXL3 codebook, packed in the MC / EXL3 tensor layout: the split codes t4 (the Q3 value function with 2
+# fine bits) and q4k6 (the Q4 value function with 4 fine bits), the stream-order split codes fq2, q3k2p5, fq3, q2k3p5,
+# q3k4p5, q3k5 and q3k5p5 (fitq_stream.py) and plain8. Every code decodes by its `fitq` marker, the code id.
 #
-# The code math (SyAv and split-trellis value functions, value arithmetic, plain8 rounding and row-scale
-# refit, tail-biting two-pass beam rules) is ported from FITQ, https://github.com/Morrowmake/fitq
-# (Apache-2.0, Copyright 2026 Morrowmake): FORMAT.md sections 5.2, 6.1, 6.2, 6.3, 6.6, 6.7 and
-# fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu,pm_viterbi.cu},
-# fitq/format/specs/{t2,t2p5,t3}/spec.py. The CUDA encoders are the vendored
-# gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu (t4, t6, q4k6), fitq_split_beam.cu (Q codes), fitq_syav.cu (SyAv) and
-# fitq_q2_l24.cu (q2k3p5).
+# The code math (split-trellis value functions, value arithmetic, plain8 rounding and row-scale refit, tail-biting
+# two-pass beam rules) is ported from FITQ, https://github.com/Morrowmake/fitq (Apache-2.0, Copyright 2026 Morrowmake):
+# FORMAT.md sections 5.2, 6.1, 6.3, 6.6, 6.7, the FITQ 2.0-dev draft FORMAT_2_DEV.md and
+# fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu}. The CUDA encoders are the
+# vendored gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu and fitq_beam.cu (t4, q4k6), fitq_split_beam.cu (fq2, fq3,
+# q3k5), fitq_q2_l24.cu (q2k3p5) and fitq_v4.cu (q3k2p5, q3k4p5, q3k5p5).
 #
-# The 6-bit code q4k6 and the 3.5-bit code q2k3p5 are FITQ's as well (same project and license): their value functions,
-# value arithmetic, centres and units.
+# The FITQ codes and their units are FITQ 2.0's (FORMAT_2_DEV.md section 2: fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5,
+# fq5p5, fq6, plain8), from the same project and under the same license.
 #
-# FITQp is what the `fitq` codebook encodes (FITQP_CODES): Q3 at 2, 2.5 and 3 bits, q2k3p5, t4, q4k6 and plain8. `suh` and
-# `svh` hold pure +-1 Hadamard signs (`svh` also 0 on a dead output): FITQ has no per-channel input scales. The SyAv, Q2
-# and t6 tables encode through `codes`.
+# FITQp (FITQP_CODES) is what the `fitq` codebook encodes. `suh` and `svh` hold pure +-1 Hadamard signs (`svh` also 0
+# on a dead output): FITQ has no per-channel input scales.
 #
 # Each matrix states its rotation: the caller passes the input and output Hadamard block widths
 # (`quant_args["rotation"]`, powers of two >= 128 dividing the width), and the sign records carry them as their row
@@ -34,7 +31,7 @@ import threading
 import torch
 
 from . import fitq_q, fitq_stream
-from .fitq_q import FITQ_K0, FITQ_K1, QCode, coarse_word, coarse_words_all
+from .fitq_q import FITQ_K0, FITQ_K1, coarse_word, coarse_words_all
 from .fitq_stream import StreamCode
 
 M32 = 0xFFFFFFFF
@@ -57,8 +54,7 @@ def _f32_from_bits(bits: int) -> float:
 
 class SplitCode:
     """One FITQ split-trellis code (L=32, 8 coarse bits per 4-value step, f uncoded bits per value): q = sc * c +
-    delta * f with c the coarse value function `coarse` ("q3" or "q4", `fitq_q.coarse_word`). Not named `value`: readers
-    of a code table tell the Q codes, whose unit a package states, by that field."""
+    delta * f with c the coarse value function `coarse` ("q3" or "q4", `fitq_q.coarse_word`)."""
 
     default_keep = DEFAULT_KEEP
 
@@ -72,35 +68,7 @@ class SplitCode:
         self.unit_bits = unit_bits
         self.unit = _f32_from_bits(unit_bits)
         self.words = 8 * bits            # u32 words per 16x16 tile
-        self.fine_words = 4 * f_bits * 2  # 16 (t4), 32 (t6, q4k6)
-
-
-# FITQ FORMAT.md 6.2: the SyAv family (t2, t2p5, t3) shares one 4-constant table, one mask and one centre.
-SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
-SYAV_M = 0x87878787
-SYAV_CENTRE = 32347 / 256  # 126.35546875
-SYAV_FV = (SYAV_K[2], SYAV_K[3], 0, SYAV_M, 0, 256)  # the encoder kernels' fv: K2, K3, C2, M1, M2, R | A1 << 8
-
-
-class SyavCode:
-    """One FITQ SyAv code (FORMAT.md 6.2): a monolithic tail-biting stream of kS bits per 4-value step, L = 32;
-    step t reads the 32-bit window x ending before stream bit (t + 1) * kS, r1 = x * K[t & 3],
-    r = (r1 & M) * 0x11 + r1, and its 4 values are the bytes of r. Only kS differs between t2, t2p5 and t3."""
-
-    L = 32
-
-    def __init__(self, name: str, rate: float, kS: int, unit_bits: int, default_keep: int):
-        self.name, self.rate, self.kS = name, rate, kS
-        self.bits = int(rate) if float(rate).is_integer() else rate  # the MC width key: 2, 2.5, 3
-        self.centre = SYAV_CENTRE
-        self.unit_bits = unit_bits
-        self.unit = _f32_from_bits(unit_bits)
-        self.words = 2 * kS                # u32 words per 16x16 tile (64 steps * kS bits / 32)
-        self.LG = self.L - kS              # group bits: the state bits that survive into every successor
-        self.maskG = (1 << self.LG) - 1
-        self.default_keep = default_keep   # FITQ's default effort ("1x") for this code
-        self.code_id = self.bits if float(rate).is_integer() else round(10 * rate)  # t2p5: 25
-        self.tile_width = round(16 * rate)
+        self.fine_words = 4 * f_bits * 2  # 16 (t4), 32 (q4k6)
 
 
 class Plain8Code:
@@ -109,38 +77,27 @@ class Plain8Code:
     name, rate, code_id, tile_width, default_keep = "fitq_plain8", 8, 8, 128, DEFAULT_KEEP
 
 
-# FORMAT.md 6.1 / 6.7 and fitq/format/specs/{t2,t2p5,t3}/spec.py: kS, the default unit's fp32 bits, the "1x" keep.
-T2 = SyavCode("fitq_t2", 2, 8, 0x3C99E99B, 2048)
-T2P5 = SyavCode("fitq_t2p5", 2.5, 10, 0x3CA84241, 512)
-T3 = SyavCode("fitq_t3", 3, 12, 0x3CAB35F1, 128)
 T4 = SplitCode("fitq_t4", 4, "q3", 2, 1, 4, 28.5, 0x3DF62ACF, 4)
-T6 = SplitCode("fitq_t6", 6, "q3", 4, 4, 3, 112.5, 0x3D16A4F8, 6)
 Q4K6 = SplitCode("fitq_q4k6", 6, "q4", 4, 3, 4, 120.0, 0x3D116618, 1046)
 PLAIN8 = Plain8Code()
 PLAIN8_BITS = 8
-# The Q codes (docs/exl3-fitq-layout.md section 3.5; CuteAFD #751): marker 10vK, units fitted with error feedback.
-Q2K2 = QCode("q2", 0, _f32_from_bits(0x3E2D0722), delta=0, centre=15.0, code_id=1022, name="fitq_q2k2")
-Q2K3 = QCode("q2", 1, _f32_from_bits(0x3E2073F8), delta=6, centre=18.0, code_id=1023, name="fitq_q2k3")
-Q3K2 = QCode("q3", 0, _f32_from_bits(0x3E080380), delta=0, centre=22.5, code_id=1032, name="fitq_q3k2")
-Q3K3 = QCode("q3", 1, _f32_from_bits(0x3DF515B1), delta=8, centre=26.5, code_id=1033, name="fitq_q3k3")
 # The stream-order split codes (docs/exl3-fitq-layout.md section 3.6): marker 10v and the width's digits without the point.
 Q2K3P5 = StreamCode("fitq_q2k3p5", 3.5, "q2", 24, 6, 2, 1, 4, 21.0, 0x3E14F4B8, 10235)
 Q3K2P5 = StreamCode("fitq_q3k2p5", 2.5, "q3", 32, 10, 0, 1, 0, 22.5, 0x3E05617A, 10325)
 Q3K4P5 = StreamCode("fitq_q3k4p5", 4.5, "q3", 32, 10, 2, 1, 4, 28.5, 0x3DFCE181, 10345)
 Q3K5P5 = StreamCode("fitq_q3k5p5", 5.5, "q3", 24, 6, 4, 3, 4, 97.5, 0x3D1DDC2B, 10355)
 Q3K5 = StreamCode("fitq_q3k5", 5, "q3", 32, 8, 3, 4, 7, 114.5, 0x3D073D59, 1035)
+# FITQ 2.0's 2- and 3-bit codes (FORMAT_2_DEV.md section 2: fq2, fq3), stored in stream order like the codes above: marker
+# 2000 + 10 K. fq2 is Q3 with no fine bits; fq3 is Q2 with one planar fine bit, q = c + 8 f.
+FQ2 = StreamCode("fitq_fq2", 2, "q3", 32, 8, 0, 1, 0, 22.5, 0x3E004030, 2020)
+FQ3 = StreamCode("fitq_fq3", 3, "q2", 32, 8, 1, 1, 8, 19.0, 0x3E18A01C, 2030)
 
-# Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1). A width's tile size is shared by
-# several codes (t2, q2k2 and q3k2 are all 32 int16), so a stored tensor names its code by the marker alone.
-CODES_BY_ID = {code.code_id: code for code in (T2, T2P5, T3, Q2K2, Q2K3, Q3K2, Q3K3, Q3K2P5, Q2K3P5, T4, Q3K4P5, Q3K5,
-                                             Q3K5P5, T6, Q4K6, PLAIN8)}
-# The code tables, by MC width key (bits per weight). The `fitq` codebook encodes FITQp; SYAV_CODES, Q2_CODES and
-# T6_CODES encode through `codes=`.
-FITQP_CODES = {2: Q3K2, 2.5: Q3K2P5, 3: Q3K3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
+# Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1); a stored tensor names its code by the
+# marker alone.
+CODES_BY_ID = {code.code_id: code for code in (FQ2, Q3K2P5, FQ3, Q2K3P5, T4, Q3K4P5, Q3K5, Q3K5P5, Q4K6, PLAIN8)}
+# The codes the `fitq` codebook encodes, by MC width key (bits per weight).
+FITQP_CODES = {2: FQ2, 2.5: Q3K2P5, 3: FQ3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
                8: PLAIN8}
-Q2_CODES = {2: Q2K2, 3: Q2K3}
-T6_CODES = {6: T6}
-SYAV_CODES = {2: T2, 2.5: T2P5, 3: T3}
 TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values())
 
 
@@ -151,12 +108,12 @@ def width_key(bits) -> int | float:
     return int(bits) if float(bits).is_integer() else float(bits)
 
 
-def code_for_width(bits, codes: dict = FITQP_CODES):
-    """The code a table (`FITQP_CODES`, `Q2_CODES`, `T6_CODES`, `SYAV_CODES`) encodes at width `bits`."""
+def code_for_width(bits):
+    """The code FITQp (`FITQP_CODES`) encodes at width `bits`."""
     key = width_key(bits)
-    if key not in codes:
-        raise ValueError(f"this FITQ codebook encodes K in {sorted(codes)}, not K={bits}")
-    return codes[key]
+    if key not in FITQP_CODES:
+        raise ValueError(f"this FITQ codebook encodes K in {sorted(FITQP_CODES)}, not K={bits}")
+    return FITQP_CODES[key]
 
 
 def code_of_id(code_id: int):
@@ -179,34 +136,10 @@ def _empty_cached(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return t
 
 
-def _mul32(x: torch.Tensor, c) -> torch.Tensor:
-    """(x * c) mod 2^32 for u32 values x (int64 tensor) and a u32 constant or tensor c, without int64 overflow."""
-    return ((x & 0xFFFF) * c + ((((x >> 16) * c) & 0xFFFF) << 16)) & M32
-
-
-def syav_word(x: torch.Tensor, K: torch.Tensor | int) -> torch.Tensor:
-    """FORMAT.md 6.2 value word of 32-bit states x (int64) with the step's constant K = SYAV_K[t & 3]."""
-    r1 = _mul32(x, K)
-    return (((r1 & SYAV_M) * 0x11) + r1) & M32
-
-
-def _syav_k_steps(n: int, device: torch.device) -> torch.Tensor:
-    return torch.tensor([SYAV_K[t & 3] for t in range(n)], dtype=torch.int64, device=device)
-
-
-def syav_words_all(x: torch.Tensor) -> torch.Tensor:
-    """SyAv value words of states x [..., n] where step t has phase t mod 4."""
-    return syav_word(x, _syav_k_steps(x.shape[-1], x.device))
-
-
-def states_to_qbytes(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
-    """u8 values [..., n, 4] of encoder states: SyAv: the 32-bit state; split trellis: low 32 bits = coarse state,
-    bits 32..47 = four fine nibbles."""
+def states_to_qbytes(states: torch.Tensor, code: SplitCode | StreamCode) -> torch.Tensor:
+    """u8 values [..., n, 4] of encoder states: low 32 bits = coarse state, bits 32..47 = four fine nibbles."""
     if isinstance(code, StreamCode):
         return fitq_stream.states_to_qbytes(states, code).to(torch.uint8)
-    if isinstance(code, SyavCode):
-        r = syav_words_all(states.to(torch.int64) & M32)
-        return torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1).to(torch.uint8)
     st = states.to(torch.int64)
     c = coarse_words_all(st & M32, code.coarse)
     fp = (st >> 32) & 0xFFFF
@@ -215,7 +148,7 @@ def states_to_qbytes(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.
     return torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1).to(torch.uint8)
 
 
-def qbytes_to_values(q: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
+def qbytes_to_values(q: torch.Tensor, code: SplitCode | StreamCode) -> torch.Tensor:
     """FORMAT.md 6.7 without the row scale: fl32(fl32(fl32(q) - centre) * unit)."""
     key = (q.device, code.unit_bits)
     u = _UNIT_CACHE.get(key)
@@ -229,58 +162,8 @@ def qbytes_to_values(q: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tenso
 
 
 # --------------------------------------------------------------------------------------------- tile words
-def _syav_stream_bits(words: torch.Tensor, n_bits: int) -> torch.Tensor:
-    """The first n_bits stream bits [..., n_bits] (int64 0/1) of u32 words, MSB-first (FORMAT.md 6.1)."""
-    w = words.to(torch.int64) & M32
-    sh = torch.arange(31, -1, -1, dtype=torch.int64, device=w.device)
-    return ((w[..., :, None] >> sh) & 1).reshape(*w.shape[:-1], -1)[..., :n_bits]
-
-
-def syav_stream_states(words: torch.Tensor, code: SyavCode, n_values: int = 256) -> torch.Tensor:
-    """The 32-bit state windows x_t [..., n] of a SyAv ring of n_values = 32 m values (FORMAT.md 6.1: step t reads
-    stream bits (t + 1) kS - 32 .. (t + 1) kS - 1 modulo B = n kS, oldest bit most significant)."""
-    if n_values <= 0 or n_values % 32:
-        raise ValueError(f"a FITQ ring holds a positive multiple of 32 values, not {n_values}")
-    n = n_values // 4
-    B = n * code.kS
-    if words.shape[-1] != (B + 31) // 32:
-        raise ValueError(f"{code.name} ring of {n_values} values has {(B + 31) // 32} words, got {words.shape[-1]}")
-    bits = _syav_stream_bits(words, B)
-    dev = words.device
-    pos = ((torch.arange(n, device=dev)[:, None] + 1) * code.kS - code.L
-           + torch.arange(code.L, device=dev)[None, :]) % B
-    win = bits[..., pos]                                     # [..., n, 32], oldest first
-    weight = torch.tensor([1 << (31 - i) for i in range(32)], dtype=torch.int64, device=dev)
-    return (win * weight).sum(-1)
-
-
-def decode_syav_words(words: torch.Tensor, code: SyavCode, n_values: int = 256) -> torch.Tensor:
-    """FITQ reference decode (FORMAT.md 6.6 decode_ring) of a SyAv ring [..., ceil(n kS / 32)] -> q u8 [..., n_values]."""
-    r = syav_words_all(syav_stream_states(words, code, n_values))
-    q = torch.stack([(r >> (8 * v)) & 0xFF for v in range(4)], dim=-1)
-    return q.reshape(*words.shape[:-1], n_values).to(torch.uint8)
-
-
-def syav_states_to_words(states: torch.Tensor, code: SyavCode) -> torch.Tensor:
-    """Tail-biting SyAv states [..., n] -> FITQ stream words [..., ceil(n kS / 32)] (int64 holding u32): step t's
-    kS new bits (the low kS bits of x_t) are stream bits t kS .. (t + 1) kS - 1, MSB-first; pad bits are zero."""
-    st = states.to(torch.int64) & M32
-    n = st.shape[-1]
-    B = n * code.kS
-    nw = (B + 31) // 32
-    sh = torch.arange(code.kS - 1, -1, -1, dtype=torch.int64, device=st.device)
-    bits = ((st[..., :, None] >> sh) & 1).reshape(*st.shape[:-1], B)
-    if 32 * nw > B:
-        bits = torch.cat([bits, bits.new_zeros(*bits.shape[:-1], 32 * nw - B)], dim=-1)
-    weight = torch.tensor([1 << (31 - i) for i in range(32)], dtype=torch.int64, device=st.device)
-    return (bits.reshape(*st.shape[:-1], nw, 32) * weight).sum(-1)
-
-
-def states_to_fitq_words(states: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
-    """Tail-biting states [..., 64] -> FITQ stream words [..., W] (int64 holding u32): SyAv: the monolithic stream;
-    split trellis: 16 coarse then fine."""
-    if isinstance(code, SyavCode):
-        return syav_states_to_words(states, code)
+def states_to_fitq_words(states: torch.Tensor, code: SplitCode) -> torch.Tensor:
+    """Tail-biting states [..., 64] -> FITQ stream words [..., W] (int64 holding u32): 16 coarse then fine."""
     st = states.to(torch.int64)
     assert st.shape[-1] == 64
     x = st & M32
@@ -296,11 +179,8 @@ def states_to_fitq_words(states: torch.Tensor, code: SplitCode | SyavCode) -> to
     return torch.cat([coarse, fine], dim=-1)
 
 
-def interleave_words(words: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
-    """FITQ stream order (C[0..15], F[..]) -> MC tile order of the split codes (docs/exl3-fitq-layout.md 3.2). SyAv tiles
-    keep the stream order (docs/exl3-fitq-layout.md 3.3)."""
-    if isinstance(code, SyavCode):
-        return words
+def interleave_words(words: torch.Tensor, code: SplitCode) -> torch.Tensor:
+    """FITQ stream order (C[0..15], F[..]) -> MC tile order of the split codes (docs/exl3-fitq-layout.md 3.2)."""
     c, f = words[..., :16], words[..., 16:]
     if code.bits == 4:
         return torch.stack([c, f], dim=-1).reshape(*words.shape[:-1], 32)
@@ -308,10 +188,8 @@ def interleave_words(words: torch.Tensor, code: SplitCode | SyavCode) -> torch.T
     return torch.cat([c.unsqueeze(-1), f2], dim=-1).reshape(*words.shape[:-1], 48)
 
 
-def deinterleave_words(tile: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
+def deinterleave_words(tile: torch.Tensor, code: SplitCode) -> torch.Tensor:
     """MC tile order -> FITQ stream order."""
-    if isinstance(code, SyavCode):
-        return tile
     if code.bits == 4:
         g = tile.reshape(*tile.shape[:-1], 16, 2)
         return torch.cat([g[..., 0], g[..., 1]], dim=-1)
@@ -319,10 +197,8 @@ def deinterleave_words(tile: torch.Tensor, code: SplitCode | SyavCode) -> torch.
     return torch.cat([g[..., 0], g[..., 1:].reshape(*tile.shape[:-1], 32)], dim=-1)
 
 
-def decode_fitq_words(words: torch.Tensor, code: SplitCode | SyavCode) -> torch.Tensor:
+def decode_fitq_words(words: torch.Tensor, code: SplitCode) -> torch.Tensor:
     """FITQ reference decode (FORMAT.md 6.6 decode_tile) of stream words [..., W] -> q u8 [..., 256]."""
-    if isinstance(code, SyavCode):
-        return decode_syav_words(words, code)
     w = words.to(torch.int64) & M32
     c, wf = w[..., :16], w[..., 16:]
     prev = torch.roll(c, 1, dims=-1)
@@ -355,15 +231,13 @@ def _words_to_trellis(words: torch.Tensor) -> torch.Tensor:
 
 def decode_tiles(trellis: torch.Tensor, code) -> torch.Tensor:
     """Packed MC-FITQ tiles int16 [..., 16K] of `code` -> 256 integer codes per tile (int16) in tensor-core order:
-    q in 0..255 (t2, t2p5, t3), 0..30 / 0..36 (q2k2 / q2k3), 0..45 / 0..53 (q3k2 / q3k3), 0..42 (q2k3p5), 0..57 (t4),
-    0..225 (t6), 0..240 (q4k6), or u - 128 in -128..127 (plain8). A stored tensor names its code by its marker (`validate_fitq_tensors`)."""
+    q in 0 .. 2 * centre (0..45 for fq2, 0..240 for q4k6), or u - 128 in -128..127 (plain8). A stored tensor names its
+    code by its marker (`validate_fitq_tensors`)."""
     if int(trellis.shape[-1]) != code.tile_width:
         raise ValueError(f"{code.name} tiles are {code.tile_width} int16 wide, not {int(trellis.shape[-1])}")
     if code is PLAIN8:
         u = trellis.contiguous().view(torch.uint8)
         return u.to(torch.int16) - 128
-    if isinstance(code, QCode):
-        return fitq_q.decode_trellis(trellis, code).to(torch.int16)
     if isinstance(code, StreamCode):
         return fitq_stream.decode_words(_trellis_to_words(trellis), code).to(torch.int16)
     words = deinterleave_words(_trellis_to_words(trellis), code)
@@ -426,8 +300,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
       - all of them are materialized on one device.
 
     Only storage metadata callers may pass allow_meta=True. With a meta marker the code is `declared` (the storage
-    map's code name), else the one code of the packed width (40, 56, 64 or 128 int16; 32, 48 and 96 are shared by
-    several codes, so those need `declared`). A materialized marker must agree with `declared`.
+    map's code name), else the one code of the packed width (every code has its own tile width). A materialized marker
+    must agree with `declared`.
     All materialized parts still undergo value validation and must share one device; only unavailable values are
     deferred until materialization. Fully materialized sets always undergo the complete validation."""
     def fail(why):
@@ -717,13 +591,12 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
     QTIP two-pass rule as in FITQ pmvit.PMCode._encode: pass 1 on the sequence rolled by n/2 from group 0 with a
     free end; the overlap group is the one entering rolled step n/2; pass 2 starts and ends in it. CUDA tensors
     use the fused class-list beam kernel up to keep 2048 and the vendored pmsplit kernel otherwise (`reference`
-    selects its unpruned reference pass); CPU tensors use the torch implementation of the same rule. SyAv codes
-    (t2, t2p5, t3) use FITQ's SyAv rule (`_encode_syav`: the vendored syav_fused kernel on CUDA, else torch), the
-    stream-order codes `fitq_stream.encode_tiles`."""
+    selects its unpruned reference pass); CPU tensors use the torch implementation of the same rule. The stream-order
+    codes use `fitq_stream.encode_tiles`."""
     if isinstance(code, StreamCode):
         return fitq_stream.encode_tiles(X, code, keep, reference=reference)
-    if not isinstance(code, (SplitCode, SyavCode)):
-        raise TypeError(f"FITQ encoder expects a SplitCode or SyavCode, got {type(code).__name__}")
+    if not isinstance(code, SplitCode):
+        raise TypeError(f"FITQ encoder expects a SplitCode, got {type(code).__name__}")
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
         raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
     if keep < 1:
@@ -731,8 +604,6 @@ def encode_tiles(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEEP, *, 
     B, n = X.shape[0], X.shape[1]
     if B == 0:
         return torch.empty(0, n, dtype=torch.int64, device=X.device)
-    if isinstance(code, SyavCode):
-        return _encode_syav(X, code, keep, reference, chunk)
     if chunk is None:
         chunk = B if X.is_cuda else max(1, (1 << 16) // max(keep, 1))
     fused = X.is_cuda and not reference and 1 <= keep <= _BEAM_MAX_KEEP
@@ -751,8 +622,8 @@ def encode_tiles_batch(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEE
 
     Tiles are independent sequences, so on CUDA all B tiles execute in one persistent-CTA kernel launch with a
     bounded resident backtrack workspace (no per-segment launch/sync overhead and no O(B) scratch blowup)."""
-    if not isinstance(code, (SplitCode, SyavCode)):
-        raise TypeError(f"FITQ encoder expects a SplitCode or SyavCode, got {type(code).__name__}")
+    if not isinstance(code, SplitCode):
+        raise TypeError(f"FITQ encoder expects a SplitCode, got {type(code).__name__}")
     if X.dtype != torch.float32 or X.ndim != 3 or X.shape[1:] != (64, 4):
         raise ValueError("FITQ encoder expects fp32 targets [B, 64, 4]")
     if keep < 1:
@@ -762,178 +633,16 @@ def encode_tiles_batch(X: torch.Tensor, code: SplitCode, keep: int = DEFAULT_KEE
         raise ValueError("segments must be non-negative tile counts summing to X.shape[0]")
     if X.shape[0] == 0:
         return torch.empty(0, X.shape[1], dtype=torch.int64, device=X.device)
-    if X.is_cuda and isinstance(code, SplitCode) and 1 <= keep <= _BEAM_MAX_KEEP:
+    if X.is_cuda and 1 <= keep <= _BEAM_MAX_KEEP:
         Xc = X if X.is_contiguous() else X.contiguous()
         return _encode_fused(Xc, code, keep, True, 0)
     return encode_tiles(X, code, keep)
 
 
-def check_tailbiting(states: torch.Tensor, code: SplitCode | SyavCode | None = None) -> bool:
-    """Whether every state shifts out of its predecessor (cyclically): x_t >> kS == x_{t-1} mod 2^(32 - kS)."""
+def check_tailbiting(states: torch.Tensor) -> bool:
+    """Whether every state shifts out of its predecessor (cyclically): x_t >> 8 == x_{t-1} mod 2^24."""
     s = states & M32
-    if isinstance(code, SyavCode):
-        return bool(((s >> code.kS) == (torch.roll(s, 1, dims=1) & code.maskG)).all())
     return bool(((s >> _KSC) == (torch.roll(s, 1, dims=1) & _MASKG)).all())
-
-
-# --------------------------------------------------------------------------------------------- SyAv encoder
-_SYAV_FV_CPU = torch.tensor(SYAV_FV, dtype=torch.int64)
-_SYAV_CANDIDATES = 1 << 21  # (sequence, beam entry, symbol) candidates per torch step
-_SYAV_FREE_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
-_SYAV_BIG = 1 << 62
-
-
-def _syav_dtab(x: torch.Tensor, code: SyavCode) -> torch.Tensor:
-    """d[..., v, q] = fl32(x_v - (q - centre) * unit) for every byte q, rounded once: the kernels' fmaf(-(q - c), unit, x)
-    (FORMAT.md 6.7 levels). x [..., 4] -> [..., 4, 256]."""
-    lev = torch.arange(256, dtype=torch.float32, device=x.device) - code.centre
-    return fitq_q.fma_f32(-lev, torch.tensor(code.unit, dtype=torch.float32, device=x.device), x[..., None])
-
-
-def _syav_err(r: torch.Tensor, dtab: torch.Tensor) -> torch.Tensor:
-    """Squared error of value words r [B, M] against the targets of dtab [B, 4, 256], accumulated as the kernels do:
-    e = fmaf(d0, d0, 0), then e = fmaf(dv, dv, e) for v = 1, 2, 3."""
-    e = None
-    for v in range(4):
-        d = dtab[:, v].gather(1, (r >> (8 * v)) & 0xFF)
-        e = d * d if e is None else fitq_q.fma_f32(d, d, e)
-    return e
-
-
-def _syav_free_words(code: SyavCode, device: torch.device) -> torch.Tensor:
-    """Value words of every group u (state u, zero-extended) at phase 0: the free first step of pass 1."""
-    key = (device, code.kS)
-    w = _SYAV_FREE_CACHE.get(key)
-    if w is None:
-        with _CACHE_LOCK:
-            w = _SYAV_FREE_CACHE.get(key)
-            if w is None:
-                w = syav_word(torch.arange(1 << code.LG, dtype=torch.int64, device=device), SYAV_K[0])
-                w = torch.where(w >= (1 << 31), w - (1 << 32), w).to(torch.int32)
-                _SYAV_FREE_CACHE[key] = w
-    return w.to(torch.int64) & M32
-
-
-def _syav_beam_pass_torch(X: torch.Tensor, start: torch.Tensor | None, end: torch.Tensor | None, code: SyavCode,
-                          keep: int) -> torch.Tensor:
-    """One beam pass with the rule of FITQ's reference SyAv kernel (pm_viterbi.cu; syav_fused.cu reproduces it bit
-    for bit): groups are the low 32 - kS state bits; at every step each successor group u = (b << kS) | c of a beam
-    bucket b (= kept group mod 2^(32 - 2 kS)) costs the minimum over the bucket's kept groups of M + err (lowest
-    beam index on ties), and the next beam is the `keep` valid successors with the smallest (cost bits, u). Start
-    None: free (step 0 is every group u with state u); else the single group `start`. End: at step n - 1 only u ==
-    end, and at step n - 1 - d the low 32 - kS - d kS bits of u must equal end >> (d kS). Returns states [B, n]."""
-    B, n, _ = X.shape
-    dev = X.device
-    kS, LG, maskG = code.kS, code.LG, code.maskG
-    nbk, R, K = (1 << (LG - kS)) - 1, 1 << kS, int(keep)
-    if start is None and end is not None:
-        raise ValueError("a free start pass has no end constraint")
-    syms = torch.arange(R, dtype=torch.int64, device=dev)
-    ar = torch.arange(B, device=dev)
-    inf = float("inf")
-    endv = None if end is None else end.to(device=dev, dtype=torch.int64) & maskG
-    h_sym, h_par = [], []
-    if start is None:
-        t0 = 1
-        words = _syav_free_words(code, dev)
-        u_all = torch.arange(1 << LG, dtype=torch.int64, device=dev)
-        bG = torch.zeros(B, K, dtype=torch.int64, device=dev)
-        bM = torch.full((B, K), inf, dtype=torch.float32, device=dev)
-        for b in range(B):
-            e = _syav_err(words[None], _syav_dtab(X[b:b + 1, 0], code))[0]
-            key = torch.where(e < inf, (_bits_of(e) << LG) | u_all, _SYAV_BIG)
-            top = torch.topk(key, min(K, key.numel()), largest=False, sorted=True).values
-            ok = top < _SYAV_BIG
-            bG[b, :top.numel()] = torch.where(ok, top & maskG, 0)
-            bM[b, :top.numel()] = torch.where(ok, _float_of(top >> LG), torch.full_like(top, inf, dtype=torch.float32))
-        u0 = bG.clone()
-    else:
-        t0 = 0
-        bG = torch.zeros(B, K, dtype=torch.int64, device=dev)
-        bM = torch.full((B, K), inf, dtype=torch.float32, device=dev)
-        bG[:, 0] = start.to(device=dev, dtype=torch.int64) & maskG
-        bM[:, 0] = 0.0
-        u0 = None
-    for t in range(t0, n):
-        bk = bG & nbk
-        order = torch.argsort(bk, dim=1, stable=True)
-        bk_s, g_s, m_s = bk.gather(1, order), bG.gather(1, order), bM.gather(1, order)
-        new = torch.ones(B, K, dtype=torch.bool, device=dev)
-        new[:, 1:] = bk_s[:, 1:] != bk_s[:, :-1]
-        slot = new.cumsum(1) - 1
-        st = ((g_s[:, :, None] << kS) | syms) & M32
-        err = _syav_err(syav_word(st, SYAV_K[t & 3]).reshape(B, K * R), _syav_dtab(X[:, t], code))
-        cst = m_s[:, :, None] + err.reshape(B, K, R)
-        cst = torch.where(torch.isnan(cst), inf, cst)
-        slot_e = slot[:, :, None].expand(B, K, R)
-        best = torch.full((B, K, R), inf, dtype=torch.float32, device=dev)
-        best = best.scatter_reduce(1, slot_e, cst, "amin", include_self=True)
-        jm = torch.where(cst == best.gather(1, slot_e), order[:, :, None].expand(B, K, R), K)
-        par = torch.full((B, K, R), K, dtype=torch.int64, device=dev).scatter_reduce(1, slot_e, jm, "amin")
-        sbk = torch.zeros(B, K, dtype=torch.int64, device=dev).scatter(1, slot, bk_s)
-        u = (sbk[:, :, None] << kS) | syms
-        valid = best < inf
-        if endv is not None:
-            d = n - 1 - t
-            if d == 0:
-                valid &= u == endv[:, None, None]
-            elif LG - d * kS > 0:
-                cmask = (1 << (LG - d * kS)) - 1
-                valid &= (u & cmask) == ((endv >> (d * kS)) & cmask)[:, None, None]
-        key = torch.where(valid, (_bits_of(best) << LG) | u, _SYAV_BIG).reshape(B, K * R)
-        top, idx = torch.topk(key, min(K, K * R), largest=False, sorted=True)
-        ok = top < _SYAV_BIG
-        bM = torch.where(ok, _float_of(top >> LG), torch.full_like(top, inf, dtype=torch.float32))
-        bG = torch.where(ok, top & maskG, 0)
-        h_sym.append(bG & (R - 1))
-        h_par.append(par.reshape(B, K * R).gather(1, idx).clamp_(max=K - 1))
-    if not bool(torch.isfinite(bM[:, 0]).all()):
-        raise RuntimeError("FITQ encoder: no finite path (non-finite or out-of-range targets)")
-    sym = torch.zeros(B, n, dtype=torch.int64, device=dev)
-    j = torch.zeros(B, dtype=torch.int64, device=dev)
-    for t in range(n - 1, t0 - 1, -1):
-        sym[:, t] = h_sym[t - t0][ar, j]
-        j = h_par[t - t0][ar, j]
-    xs = torch.empty(B, n, dtype=torch.int64, device=dev)
-    if u0 is not None:
-        xs[:, 0] = u0[ar, j]
-        g = xs[:, 0] & maskG
-    else:
-        g = start.to(device=dev, dtype=torch.int64) & maskG
-    for t in range(t0, n):
-        xs[:, t] = ((g << kS) | sym[:, t]) & M32
-        g = xs[:, t] & maskG
-    return xs
-
-
-def _syav_encode_torch(X: torch.Tensor, code: SyavCode, keep: int) -> torch.Tensor:
-    """FITQ's tail-biting rule (pmvit.PMCode._encode): pass 1 on the sequence rolled by n/2 from a free start; the
-    overlap is the group entering rolled step n/2; pass 2 starts and ends in it."""
-    h = X.shape[1] // 2
-    st1 = _syav_beam_pass_torch(torch.roll(X, h, dims=1).contiguous(), None, None, code, keep)
-    o = (st1[:, h] >> code.kS) & code.maskG
-    return _syav_beam_pass_torch(X, o, o, code, keep)
-
-
-def _encode_syav(X: torch.Tensor, code: SyavCode, keep: int, reference: bool, chunk: int | None) -> torch.Tensor:
-    """Tail-biting SyAv encode of targets X [B, 64, 4]: the vendored FITQ syav_fused kernel for CUDA tensors at keep
-    <= 2048, else the torch implementation of the same rule (also on CUDA tensors; `reference` forces it)."""
-    if not bool(torch.isfinite(X).all()):
-        raise RuntimeError("FITQ encoder: non-finite targets")
-    B = X.shape[0]
-    if X.is_cuda and not reference and keep <= _BEAM_MAX_KEEP:
-        states, status = _ext().fitq_syav_encode_tiles(X.contiguous(), code.kS, keep, SYAV_K[0], SYAV_K[1],
-                                                       _SYAV_FV_CPU, code.centre, code.unit)
-        bad = status != 0
-        if bool(bad.any()):
-            first = int(bad.nonzero()[0, 0])
-            raise RuntimeError(f"FITQ encoder: syav kernel status {int(status[first])} for sequence {first} "
-                               "(non-finite targets or an unsettled search)")
-        return states
-    if chunk is None:
-        chunk = max(1, _SYAV_CANDIDATES // (keep << code.kS))
-    out = [_syav_encode_torch(X[i:i + chunk].contiguous(), code, keep) for i in range(0, B, chunk)]
-    return torch.cat(out) if len(out) > 1 else out[0]
 
 
 # --------------------------------------------------------------------------------------------- rounding
@@ -956,67 +665,9 @@ def rms_row_scale(weight: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _ldlq_syav_many(weights: list, Ls: list, code: SyavCode, keep: int, pb=None, *, reference: bool = False):
-    """Block LDLQ of one or more matrices with the SyAv tile encoder, in lockstep: per matrix exactly the steps of the
-    generic block loop of `_ldlq_split_impl` (16 input features per block, last block first, the same feedback through
-    L, FITQ's RMS row scale), and per 16-row block one encoder call for the tiles of every matrix. Tiles are
-    independent sequences, so each result is bit-identical to quantizing that matrix alone. All matrices share one
-    [k, n] geometry and device; L may be None (no feedback). Returns [(weight_q, trellis int16 [k/16, n/16, 16K],
-    srow)]."""
-    count = len(weights)
-    why = "lockstep SyAv LDLQ needs matrices of one geometry and device, each with its L (or None)"
-    if count == 0 or len(Ls) != count:
-        raise ValueError(why)
-    k, n = weights[0].shape
-    device = weights[0].device
-    if any(tuple(w.shape) != (k, n) or w.device != device for w in weights):
-        raise ValueError(why)
-    tn = n // 16
-    buf_k = 128 if k % 128 == 0 else 16
-    srows = [rms_row_scale(w) for w in weights]
-    scales = torch.stack(srows)[:, None, :]
-    prods = torch.zeros((count, k, n), dtype=torch.float32, device=device)
-    quants = torch.empty_like(prods)
-    words = torch.empty((count, k // 16, tn, code.words), dtype=torch.int64, device=device)
-    feedback = any(L is not None for L in Ls)
-    done = 0
-    for j in range(k, 0, -buf_k):
-        i = j - buf_k
-        span = torch.stack([w[i:j] for w in weights])
-        if feedback and buf_k > 16:
-            diagonal = torch.stack([L[i:j, i:j] if L is not None else
-                                    torch.zeros((buf_k, buf_k), device=device, dtype=torch.float32) for L in Ls])
-        for bj in range(buf_k, 0, -16):
-            bi = bj - 16
-            comp = prods[:, i + bi:i + bj]
-            if feedback and bj < buf_k:
-                error = span[:, bj:] - quants[:, i + bj:j]
-                torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), error, out=comp)
-            rows = (span[:, bi:bj] + comp) / scales
-            X = _tile(rows.reshape(count * 16, n)).reshape(count * tn, 64, 4).contiguous()
-            st = encode_tiles(X, code, keep, reference=reference)
-            q = qbytes_to_values(states_to_qbytes(st, code), code).reshape(count, tn, 256)
-            quants[:, i + bi:i + bj] = _untile(q).reshape(count, 16, n) * scales
-            words[:, (i + bi) // 16] = states_to_fitq_words(st, code).reshape(count, tn, code.words)
-            done += 1
-            if pb:
-                pb.update(done)
-        if i > 0:
-            for m in range(count):
-                if Ls[m] is not None:
-                    prods[m][:i].addmm_(Ls[m][i:j][:, :i].T, weights[m][i:j] - quants[m][i:j], alpha=1.0, beta=1.0)
-    if not bool(torch.isfinite(quants).all()):
-        raise RuntimeError("FITQ ldlq produced non-finite weights")
-    return [(quants[m], _words_to_trellis(words[m]), srows[m]) for m in range(count)]
-
-
-@torch.no_grad()
-def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode | SyavCode, keep: int, pb=None,
+def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, keep: int, pb=None,
                      *, reference: bool = False, fma: bool = True, direct_trellis: bool = False,
                      use_beam: bool = True):
-    if isinstance(code, SyavCode):
-        weight_q, trellis, srow = _ldlq_syav_many([weight], [L], code, keep, pb, reference=reference)[0]
-        return weight_q, (trellis if direct_trellis else _trellis_to_words(trellis)), srow
     device = weight.device
     k, n = weight.shape
     tn = n // 16
@@ -1449,7 +1100,7 @@ def _finish_fitq_prepare(state, H_data, quant_args, verbose):
 
 def _fitq_ldlq(state: dict, pb=None):
     """Phase 2 of quantize_fitq for one prepared matrix: (weight_q, trellis, srow)."""
-    weight, H, L, code, keep, k, n = (state[key] for key in ("weight", "H", "L", "code", "keep", "k", "n"))
+    weight, H, L, code, keep = (state[key] for key in ("weight", "H", "L", "code", "keep"))
     state["L"] = None
     if code is PLAIN8:
         del L
@@ -1458,11 +1109,6 @@ def _fitq_ldlq(state: dict, pb=None):
         weight_q, u8, srow = ldlq_plain8(weight.flip(0), None if H is None else H.flip(0, 1))
         weight_q, u8 = weight_q.flip(0), u8.flip(0)
         return weight_q, _tile(u8).contiguous().view(torch.int16), srow
-    if isinstance(code, QCode):
-        weight_q, states, srow = fitq_q.ldlq_q(weight, L, code, keep)
-        if pb:
-            pb.update(k // 16)
-        return weight_q, fitq_q.pack_states_to_trellis(states, code), srow
     if isinstance(code, StreamCode):
         return fitq_stream.ldlq_many([weight], [L], code, keep, pb)[0]
     return _ldlq_split_impl(weight, L, code, keep, pb, direct_trellis=True)
@@ -1480,7 +1126,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
 
     trellis = trellis.reshape(k // 16, n // 16, code.tile_width)
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
-    # One refit for every FITQ code (Q codes included), decoded by the code itself; it changes only fitq_srow, never
+    # One refit for every FITQ code, decoded by the code itself; it changes only fitq_srow, never
     # suh. plain8 refits its scales inside ldlq_plain8.
     srow, weight_q, refit_metrics = _refit_finished(
         weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8, rotation_out=rotation[1],
@@ -1544,21 +1190,18 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
 
 @torch.no_grad()
 def quantize_fitq(weight: torch.Tensor, H_data: dict, quant_args: dict, return_weight_q: bool = False,
-                  verbose: bool = False, pb=None, *, codes: dict = FITQP_CODES,
+                  verbose: bool = False, pb=None, *,
                   swap_to_device: torch.device | None = None, save_reg: str | None = None):
     """Quantize one matrix with a FITQ codebook, in the EXL3 calling convention of quantize_exl3.
 
     weight: fp32 [in, out] (out a multiple of 128; padded output channels all zero), consumed.
     H_data: the usual raw Hessian mapping (H / count / finalized).
-    quant_args: K, seed, sigma_reg, devices, rotation ((input, output) Hadamard block widths: powers of two >= 128
-                dividing in and out); optional fitq_keep (default: the code's default beam). suh holds signs
-                alone.
-    codes: the code table: FITQP_CODES (the `fitq` codebook: 2 -> q3k2, 2.5 -> q3k2p5, 3 -> q3k3, 3.5 -> q2k3p5, 4 -> t4,
-           6 -> q4k6, 8 -> plain8), Q2_CODES (2 -> q2k2, 3 -> q2k3), T6_CODES (6 -> t6) or SYAV_CODES (2 -> t2,
-           2.5 -> t2p5, 3 -> t3).
+    quant_args: K (the width key of FITQP_CODES), seed, sigma_reg, devices, rotation ((input, output) Hadamard block
+                widths: powers of two >= 128 dividing in and out); optional fitq_keep (default: the code's default
+                beam). suh holds signs alone.
     swap_to_device / save_reg: as for the shared EXL3 body (see `_fitq_prepare`).
     Returns (weight_q or None, proxy_err, packed tensors: trellis, suh, svh, fitq, fitq_srow)."""
-    code = code_for_width(quant_args["K"], codes)
+    code = code_for_width(quant_args["K"])
     state = _fitq_prepare(weight, H_data, quant_args, code, verbose, swap_to_device=swap_to_device,
                           save_reg=save_reg)
     del weight
@@ -1575,9 +1218,9 @@ def batch_entry_bytes(k: int, n: int) -> int:
     return 3 * 4 * k * n + 2 * 4 * k * k
 
 
-def _batch_key(weight: torch.Tensor, quant_args: dict, codes: dict):
+def _batch_key(weight: torch.Tensor, quant_args: dict):
     """The lockstep batch a matrix can join, from its arguments alone (before any mutation); None = alone."""
-    code = code_for_width(quant_args["K"], codes)
+    code = code_for_width(quant_args["K"])
     keep = int(quant_args.get("fitq_keep", code.default_keep))
     device = torch.device(quant_args["devices"][0])
     k, n = weight.shape
@@ -1589,12 +1232,6 @@ def _batch_key(weight: torch.Tensor, quant_args: dict, codes: dict):
 
 def _ldlq_many(code, weights: list, Ls: list, keep: int):
     """One lockstep LDLQ of several prepared matrices: [(weight_q, trellis, srow)], or None for a retry alone."""
-    if isinstance(code, SyavCode):
-        return _ldlq_syav_many(weights, Ls, code, keep)
-    if isinstance(code, QCode):
-        results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
-        return None if results is None else [(q, fitq_q.pack_states_to_trellis(states, code), srow)
-                                             for q, states, srow in results]
     if isinstance(code, StreamCode):
         return fitq_stream.ldlq_many(weights, Ls, code, keep)
     return _ldlq_split_batch(weights, Ls, code, keep)
@@ -1602,7 +1239,7 @@ def _ldlq_many(code, weights: list, Ls: list, keep: int):
 
 @torch.no_grad()
 def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
-                       codes: dict = FITQP_CODES, max_batch: int = MANY_MAX_BATCH,
+                       max_batch: int = MANY_MAX_BATCH,
                        max_batch_bytes: int | None = None) -> list:
     """`quantize_fitq` of several matrices, bit-identical to calling it on each in order.
 
@@ -1622,12 +1259,12 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
               or len({id(H_data) for _, H_data, _ in entries}) != len(entries))
     groups, alone = {}, []
     for index in range(len(entries)):
-        key = None if shared else _batch_key(entries[index][0], entries[index][2], codes)
+        key = None if shared else _batch_key(entries[index][0], entries[index][2])
         (alone.append(index) if key is None else groups.setdefault(key, []).append(index))
     for index in alone:
         weight, H_data, args = entries[index]
         entries[index] = None
-        out[index] = quantize_fitq(weight, H_data, args, return_weight_q, verbose, codes=codes)
+        out[index] = quantize_fitq(weight, H_data, args, return_weight_q, verbose)
         del weight, H_data, args
     for (code_id, keep, k, n, _rotation, device), members in groups.items():
         code = CODES_BY_ID[code_id]
@@ -1674,18 +1311,17 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
 
 @torch.no_grad()
 def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rotation: dict | tuple,
-                        seed: int = 787, sigma: float = 0.025, device="cuda:0", keep: int | None = None,
-                        codes: dict = FITQP_CODES):
+                        seed: int = 787, sigma: float = 0.025, device="cuda:0", keep: int | None = None):
     """Per-layer entry point: quantize a layer's projections to packed MC-FITQp tensors.
 
     weights:  {name: native weight [out, in]} (bf16 / fp16 / fp32); in must be a multiple of 128.
     hessians: {name: raw Hessian mapping {"H": fp32 XTX [in, in], "count": rows}} (not mutated); several names
               may share one mapping object.
-    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_q3k2, 2.5 -> fitq_q3k2p5, 3 -> fitq_q3k3,
-              3.5 -> fitq_q2k3p5, 4 -> fitq_t4, 6 -> fitq_q4k6, 8 -> fitq_plain8).
+    bits:     K per name or one K for all (`FITQP_CODES`: 2 -> fitq_fq2, 2.5 -> fitq_q3k2p5, 3 -> fitq_fq3,
+              3.5 -> fitq_q2k3p5, 4 -> fitq_t4, 4.5 -> fitq_q3k4p5, 5 -> fitq_q3k5, 5.5 -> fitq_q3k5p5, 6 -> fitq_q4k6,
+              8 -> fitq_plain8).
     rotation: (input, output) Hadamard block widths per name or one pair for all.
     keep:     the beam width; None = each code's default.
-    codes:    the code table (`FITQP_CODES`, `Q2_CODES`, `T6_CODES`, `SYAV_CODES`).
     suh holds signs alone. Returns ({f"{name}.{suffix}": tensor (cpu)}, {name: error metrics});
     suffixes are trellis, suh, svh, fitq, fitq_srow: an MCG / MUL1 tensor set plus the row scale, with sign records
     [width / R, R] that carry their rotation block width."""
@@ -1702,11 +1338,11 @@ def quantize_fitq_layer(weights: dict, hessians: dict, bits: dict | int, *, rota
         raw = hessians[name]
         H_data = {"H": raw["H"].to(device=target, dtype=torch.float32, copy=True), "count": int(raw["count"]),
                   "finalized": False, "single_use": True}
-        code = code_for_width(K, codes)
+        code = code_for_width(K)
         args = {"K": width_key(K), "seed": int(seed), "sigma_reg": float(sigma), "devices": [target],
                 "codebook": "fitq", "fitq_keep": int(code.default_keep if keep is None else keep),
                 "rotation": tuple(rotation[name] if isinstance(rotation, dict) else rotation)}
-        _, _, out = quantize_fitq(working, H_data, args, codes=codes)
+        _, _, out = quantize_fitq(working, H_data, args)
         for suffix, tensor in out.items():
             packed[f"{name}.{suffix}"] = tensor.detach().cpu()
         metrics[name] = args["error_metrics"]

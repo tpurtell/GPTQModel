@@ -3,7 +3,8 @@
 #
 # The value functions in `_coarse_bytes` are from the FITQ project by Morrowmake (Apache-2.0); changed here: one step at a
 # time on plain integers.
-"""The FITQ split-trellis codes in stream order (docs/exl3-fitq-layout.md section 3.6): 2.5 (Q3), 3.5, 4.5, 5 and 5.5 bits.
+"""The FITQ split-trellis codes in stream order (docs/exl3-fitq-layout.md sections 3.6, 3.7): 2 (fq2), 2.5 (Q3), 3 (fq3), 3.5,
+4.5, 5 and 5.5 bits.
 
   - decode: a scalar decoder written from the format text, every window assembled bit by bit, agrees with the torch decoder
     and the golden tiles;
@@ -35,6 +36,8 @@ K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # name: (code, marker, K, u32 words, coarse words, largest code, centre, unit, bits (L, kS, f), q = sc c + delta f, width of `fitq`)
 FACTS = {
+    "fitq_fq2": (F.FQ2, 2020, 2, 16, 16, 45, 22.5, 0x3E004030, (32, 8, 0), (1, 0)),
+    "fitq_fq3": (F.FQ3, 2030, 3, 24, 16, 38, 19.0, 0x3E18A01C, (32, 8, 1), (1, 8)),
     "fitq_q3k2p5": (F.Q3K2P5, 10325, 2.5, 20, 20, 45, 22.5, 0x3E05617A, (32, 10, 0), (1, 0)),
     "fitq_q2k3p5": (F.Q2K3P5, 10235, 3.5, 28, 12, 42, 21.0, 0x3E14F4B8, (24, 6, 2), (1, 4)),
     "fitq_q3k4p5": (F.Q3K4P5, 10345, 4.5, 36, 20, 57, 28.5, 0x3DFCE181, (32, 10, 2), (1, 4)),
@@ -107,12 +110,13 @@ def _golden_tiles(code):
 def test_the_codes_and_their_golden_headers(name):
     code, marker, bits, words, coarse_words, top, centre, unit, (L, kS, f), (sc, delta) = FACTS[name]
     assert (code.name, code.code_id, code.bits, code.rate, code.words, code.tile_width) == (name, marker, bits, bits, words, 32 * bits / 2)
-    assert (code.coarse_words, code.coarse, code.L, code.kS, code.f_bits) == (coarse_words, name[5:7], L, kS, f)
+    coarse = {"fitq_fq2": "q3", "fitq_fq3": "q2"}.get(name, name[5:7])        # FITQ 2.0 names do not spell the value function
+    assert (code.coarse_words, code.coarse, code.L, code.kS, code.f_bits) == (coarse_words, coarse, L, kS, f)
     assert (code.sc, code.delta) == (sc, delta) and code.default_keep == 1024 and code.unit == _f32(unit)
     assert code.centre == centre == top / 2 == (sc * code.cmax + delta * (2 ** f - 1)) / 2
     assert [_gold(code)[key] for key in ("code", "marker", "centre", "unit_f32_hex")] == [name, marker, centre, f"{unit:08X}"]
     assert F.code_of_id(marker) is code
-    assert F.FITQP_CODES[bits] is code and F.SYAV_CODES[2.5] is F.T2P5
+    assert F.FITQP_CODES[bits] is code
 
 
 @codes
@@ -152,14 +156,10 @@ def test_the_marker_names_the_code(code):
     with pytest.raises(ValueError, match="disagrees"):
         F.validate_fitq_tensors(tensors, declared="fitq_t4")
     with pytest.raises(ValueError, match=f"{code.tile_width}-int16 tiles"):
-        F.validate_fitq_tensors({**tensors, "trellis": trellis[..., :32]})
+        F.validate_fitq_tensors({**tensors, "trellis": trellis[..., :16]})
     meta = {**tensors, "fitq": torch.empty((), dtype=torch.int32, device="meta")}
     assert F.validate_fitq_tensors(meta, allow_meta=True, declared=code.name) is code
-    if code is F.Q3K2P5:                                         # 40-int16 tiles are t2p5's too: the width does not name the code
-        with pytest.raises(ValueError, match="cannot name the code"):
-            F.validate_fitq_tensors(meta, allow_meta=True)
-    else:
-        assert F.validate_fitq_tensors(meta, allow_meta=True) is code
+    assert F.validate_fitq_tensors(meta, allow_meta=True) is code
 
 
 @pytest.mark.parametrize("f_bits", [1, 2, 3, 4])
@@ -587,3 +587,43 @@ def test_cuda_quantize_stores_and_decodes(code):
     assert metrics["p"]["codebook"] == code.name and metrics["p"]["hessian_metric_status"] == "ok"
     out = F.reconstruct_fitq_tensors(tensors)[:, :192].T
     assert float((out - W).square().sum() / W.square().sum()) < 2 * 4.0 ** -code.bits
+
+
+def test_2p5_bits_end_to_end_through_the_core_and_module_readers():
+    """A 2.5-bit projection: 40-int16 tiles under its marker, and every reader in this repository (the core-tensor
+    validator, the reference reconstruction, the torch module and its tensor-storage entry) takes it."""
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
+    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import reconstruct_exl3_tensors
+    from gptqmodel.utils.kimi_k3_core_format import validate_core_tensors
+
+    g = torch.Generator().manual_seed(5)
+    W = torch.randn(128, 128, generator=g) * (0.02 + 0.03 * torch.rand(128, 1, generator=g))
+    mix = torch.randn(128, 128, generator=g) * torch.logspace(-1.5, 0.5, 128)
+    acts = torch.randn(1024, 128, generator=g) @ mix / 128 ** 0.5
+    packed, metrics = F.quantize_fitq_layer({"p": W}, {"p": {"H": acts.T @ acts, "count": 1024}}, 2.5, rotation=(128, 128),
+                                            device="cpu", keep=32)
+    tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
+    assert tuple(tensors["trellis"].shape) == (8, 8, 40) and int(tensors["fitq"]) == 10325
+    assert metrics["p"]["codebook"] == "fitq_q3k2p5" and metrics["p"]["fitq_keep"] == 32
+    evidence = validate_core_tensors(tensors, [128, 128], codebook="fitq")
+    assert evidence["bits"] == 2.5
+    ref = reconstruct_exl3_tensors(tensors, device="cpu")
+    for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
+        layer = cls.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+        entry = layer.tensor_storage_entry()
+        assert entry["codebook"] == "fitq_q3k2p5" and entry["bits_per_weight"] == 2.5
+        shell = cls(in_features=128, out_features=128, name="p", tensor_storage=entry)
+        assert shell.tensor_storage_entry() == entry
+    # the Torch backend runs 2.5 bits (review 2235): its geometry check takes the 40-int16 FITQ tile
+    layer = ExllamaV3TorchLinear.from_tensors(in_features=128, out_features=128, name="p", tensors=tensors)
+    assert layer._stored_features() == (128, 128)
+    assert torch.allclose(layer.get_weight_tensor(torch.float32), ref, atol=1e-6)
+    x = torch.randn(3, 128)
+    assert torch.allclose(layer(x).float(), x @ ref, atol=2e-3)
+    # int(2.5) would have been fq2: its marker on 40-int16 tiles is refused by every reader
+    bad = dict(tensors, fitq=torch.tensor(F.FQ2.code_id, dtype=torch.int32))
+    with pytest.raises(ValueError):
+        validate_core_tensors(bad, [128, 128], codebook="fitq")
+    with pytest.raises(ValueError):
+        reconstruct_exl3_tensors(bad, device="cpu")

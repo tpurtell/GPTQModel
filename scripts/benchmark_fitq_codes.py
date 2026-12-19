@@ -38,7 +38,6 @@ from pathlib import Path
 import torch
 
 from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq as F
-from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_q
 from gptqmodel.utils.glm5_core import quantize_projections
 
 
@@ -204,9 +203,8 @@ def main():
         for keep in beams:
             row = {"code": code.name, "bits": bits, "keep": keep}
             if keep is not None:
-                tiles = fitq_q if isinstance(code, fitq_q.QCode) else F
-                states = tiles.encode_tiles(x.to(device), code, keep)
-                q = tiles.qbytes_to_values(tiles.states_to_qbytes(states, code), code)
+                states = F.encode_tiles(x.to(device), code, keep)
+                q = F.qbytes_to_values(F.states_to_qbytes(states, code), code)
                 mse = float((x.to(device) - q).double().square().mean())
                 row |= {"gaussian_mse": mse, "gaussian_db_above_bound": 10 * math.log10(mse * 4.0 ** bits), "gaussian_sum": checksum([states])}
             for shape in a.shapes or default(bits):

@@ -3,9 +3,9 @@
 
     python tests/data/fitq/make_golden.py --fitq-src <FITQ 2.0-dev tree (dev 69de9c4)> [--out FILE]
 
-Needs a CUDA device (the encode goldens are the states of the vendored FITQ pmsplit *reference* kernel) and a
+Needs a CUDA device (the t4 encode goldens are the states of the vendored FITQ pmsplit *reference* kernel) and a
 FITQ 2.0-dev source tree (the plain8 goldens come from FITQ 2.0's own Plain8Quantizer with FP32 row scales and its
-ldlq, run on the CPU; nothing of FITQ is built or installed). The decode goldens are the FORMAT.md 6.8 streams
+ldlq, run on the CPU; nothing of FITQ is built or installed). The t4 decode golden is the FORMAT.md 6.8 stream
 repacked in the MC tile order.
 """
 import argparse
@@ -40,14 +40,13 @@ def main():
     a = ap.parse_args()
     gold = {"fitq_commit": "ba9646c", "plain8_fitq_commit": "69de9c4", "decode": {}, "encode": {}, "plain8": {}}
 
-    for bits in (4, 6):
-        words = torch.tensor(xorshift(8 * bits), dtype=torch.int64)
-        tile = F._words_to_trellis(F.interleave_words(words, F.FITQP_CODES[bits]))
-        gold["decode"][F.FITQP_CODES[bits].name] = {
-            "fitq_words_hex": [f"{w:08X}" for w in words.tolist()],
-            "tile_int16_b64": b64(tile),
-            "q_u8_b64": b64(F.decode_fitq_words(words, F.FITQP_CODES[bits])),
-        }
+    words = torch.tensor(xorshift(32), dtype=torch.int64)
+    tile = F._words_to_trellis(F.interleave_words(words, F.T4))
+    gold["decode"][F.T4.name] = {
+        "fitq_words_hex": [f"{w:08X}" for w in words.tolist()],
+        "tile_int16_b64": b64(tile),
+        "q_u8_b64": b64(F.decode_fitq_words(words, F.T4)),
+    }
     u = torch.tensor([w & 0xFF for w in xorshift(256)], dtype=torch.uint8)
     gold["decode"]["fitq_plain8"] = {"tile_int16_b64": b64(u.view(torch.int16)),
                                      "q_i16_b64": b64(u.to(torch.int16) - 128)}
@@ -56,12 +55,11 @@ def main():
     X = torch.cat([torch.randn(5, 64, 4, generator=g), torch.randn(1, 64, 4, generator=g) * 3.0,
                    torch.zeros(1, 64, 4), torch.full((1, 64, 4), 0.5)]).contiguous()
     gold["encode"]["x_f32_b64"] = b64(X)
-    for bits in (4, 6):
-        for keep in (64, 1024):
-            ref = F.encode_tiles(X.cuda(), F.FITQP_CODES[bits], keep, reference=True)
-            fast = F.encode_tiles(X.cuda(), F.FITQP_CODES[bits], keep)
-            assert torch.equal(ref, fast) and F.check_tailbiting(ref)
-            gold["encode"][f"{F.FITQP_CODES[bits].name}_keep{keep}"] = b64(ref)
+    for keep in (64, 1024):
+        ref = F.encode_tiles(X.cuda(), F.T4, keep, reference=True)
+        fast = F.encode_tiles(X.cuda(), F.T4, keep)
+        assert torch.equal(ref, fast) and F.check_tailbiting(ref)
+        gold["encode"][f"{F.T4.name}_keep{keep}"] = b64(ref)
 
     sys.path.insert(0, a.fitq_src)
     from fitq.convert.quantizers import Plain8Quantizer

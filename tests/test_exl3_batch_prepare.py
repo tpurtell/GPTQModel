@@ -267,7 +267,7 @@ def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
 
     # Admit the Torch CPU encoder to the same chunk path as the native CUDA encoder.
     if device == "cpu":
-        monkeypatch.setattr(fitq, "_batch_key", lambda w, a, codes: (4, 2, 128, 128, (128, 128), "cpu"))
+        monkeypatch.setattr(fitq, "_batch_key", lambda w, a: (4, 2, 128, 128, (128, 128), "cpu"))
     gen = torch.Generator().manual_seed(53)
     weights = torch.randn(2, 128, 128, generator=gen).to(device)
     captures = [_capture(torch.eye(128, device=device)) for _ in weights]

@@ -97,7 +97,6 @@ def _source_files() -> list[str]:
         "quant/fitq_split_beam.cu",
         "quant/fitq_pmsplit.cu",
         "quant/fitq_plain8.cu",
-        "quant/fitq_syav.cu",
         "quant/fitq_q2_l24.cu",
         "quant/fitq_v4.cu",
         "quant/hadamard.cu",
@@ -185,7 +184,6 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_encode_ldlq_block",
         "fitq_split_encode_tiles",
         "fitq_split_encode_ldlq_block",
-        "fitq_syav_encode_tiles",
         "fitq_q2_l24_encode_tiles",
         "fitq_q2_l24_encode_ldlq_block",
         "fitq_v4_encode_tiles",
@@ -527,23 +525,6 @@ class _ExllamaV3TorchOpsFacade:
             b_w, comp, srow, b_q_out, diff_out, states_out, status_acc,
             int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
-
-    def fitq_syav_encode_tiles(
-        self,
-        X: torch.Tensor,
-        kS: int,
-        K: int,
-        C0: int,
-        C1: int,
-        fv: torch.Tensor,
-        centre: float,
-        unit: float,
-    ):
-        """Tail-biting FITQ SyAv encode (vendored syav_fused kernel, both passes): returns (states, status)."""
-        states, status = _runtime_op("fitq_syav_encode_tiles")(
-            X, int(kS), int(K), int(C0), int(C1), fv, float(centre), float(unit),
-        )
-        return states, status
 
     def fitq_q2_l24_encode_tiles(self, X: torch.Tensor, f_bits: int, sc: int, delta: int, K: int, centre: float,
                                  unit: float, exact: bool = False):

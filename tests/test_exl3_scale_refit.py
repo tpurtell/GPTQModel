@@ -23,13 +23,10 @@ from gptqmodel.utils.exl3_projection_checkpoint import canonical_json_bytes
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 REG = 0.025
 CASES = [(book, bits) for book in ("mcg", "mul1", "3inst") for bits in (2, 3, 4, 6, 8)]
-# Every FITQ trellis code (plain8 refits inside its LDLQ): the codebook's own FITQp table and the Q2 / SyAv codes.
+# Every FITQ trellis code (plain8 refits inside its LDLQ).
 FITQ_CODES = [code for code in F.CODES_BY_ID.values() if code is not F.PLAIN8]
-# The FITQ packages with a trellis code that the shipped quantizer writes: (bits, code table). The `fitq` codebook writes FITQp;
-# the Q2, SyAv and t6 tables encode through fitq.quantize_fitq(codes=...).
-FITQ_TABLES = {"fitqp": F.FITQP_CODES, "q2": F.Q2_CODES, "syav": F.SYAV_CODES, "t6": F.T6_CODES}
-FITQ_PACKAGES = ([(bits, "fitqp") for bits in (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)]
-                 + [(bits, table) for table in ("q2", "syav") for bits in (2, 3)] + [(6, "t6"), (2.5, "syav")])
+# The widths of the FITQ packages with a trellis code.
+FITQ_PACKAGES = [bits for bits, code in F.FITQP_CODES.items() if code is not F.PLAIN8]
 
 
 def _fitq_decoder(code):
@@ -41,7 +38,7 @@ def _fitq_tiles(code, k, n, g):
     return torch.randint(-2 ** 15, 2 ** 15, (k // 16, n // 16, code.tile_width), generator=g, dtype=torch.int16)
 
 
-ROW_CODE = F.Q3K2                       # FITQp's 2-bit code
+ROW_CODE = F.FQ2                        # FITQp's 2-bit code
 ROW_DECODE = _fitq_decoder(ROW_CODE)
 
 
@@ -430,7 +427,7 @@ def test_fitq_row_refit_is_the_fp32_oracle_minimum_or_the_old_scale(code, device
     torch.testing.assert_close(again[0], new, rtol=4e-7, atol=0)
 
 
-@pytest.mark.parametrize("code", [F.T4, F.Q3K2, F.Q3K3, F.Q2K2], ids=lambda code: code.name)
+@pytest.mark.parametrize("code", [F.T4, F.FQ2, F.FQ3], ids=lambda code: code.name)
 def test_fitq_refit_is_judged_on_the_delivered_outputs(code):
     """With padded outputs a per-column gain can raise the delivered error: such a refit is dropped whole."""
     k, n = 128, 128
@@ -537,8 +534,8 @@ def test_the_fitq_finish_reports_why_it_kept_the_scales():
     assert _finish_refit((*case[:3], None, *case[4:]))[2] == {"status": "skipped_fallback"}
 
 
-@pytest.mark.parametrize("table,bits", [(table, bits) for table, codes in FITQ_TABLES.items() for bits in codes])
-def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypatch):
+@pytest.mark.parametrize("bits", list(F.FITQP_CODES))
+def test_every_fitq_code_refits_its_row_scales_by_default(bits, monkeypatch):
     """One finish step for every code: against the same encode with the refit held off, only fitq_srow changes."""
     g = torch.Generator().manual_seed(int(10 * bits))
     k, n, rows = 128, 128, 4096
@@ -549,9 +546,9 @@ def test_every_fitq_code_refits_its_row_scales_by_default(table, bits, monkeypat
     def encode():
         args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": ["cpu"], "codebook": "fitq", "rotation": (128, 128), "fitq_keep": 8}
         H = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-        _, _, packed = F.quantize_fitq(weight.clone(), H, args, False, codes=FITQ_TABLES[table])
+        _, _, packed = F.quantize_fitq(weight.clone(), H, args, False)
         return packed, args["error_metrics"]
-    code = F.code_for_width(bits, FITQ_TABLES[table])
+    code = F.code_for_width(bits)
     new, metrics = encode()
     _no_refit(monkeypatch)
     old, old_metrics = encode()
@@ -645,16 +642,12 @@ def _projection(seed=0, outputs=256, inputs=256, rows=2048):
     return weight.to(torch.bfloat16).cuda(), {"H": (X.T @ X).float().cuda(), "count": rows, "finalized": False}
 
 
-def _quantize(weight, raw, codebook, bits, table="fitqp", **options):
-    """One matrix through quantize_exl3 (every codebook, the markerless 3INST included), or for a FITQ table other
-    than the codebook's own through fitq.quantize_fitq(codes=...): (packed, metrics)."""
+def _quantize(weight, raw, codebook, bits, **options):
+    """One matrix through quantize_exl3 (every codebook, the markerless 3INST included): (packed, metrics)."""
     args = {"K": bits, "seed": 787, "sigma_reg": REG, "devices": [torch.device("cuda:0")], "codebook": codebook,
             "apply_out_scales": None, **({"rotation": (128, 128)} if codebook == "fitq" else {}), **options}
     H_data = {"H": raw["H"].clone(), "count": raw["count"], "finalized": False, "single_use": True}
-    if table == "fitqp":
-        _, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=False)
-    else:
-        _, _, packed = F.quantize_fitq(weight.T.float().contiguous(), H_data, args, False, codes=FITQ_TABLES[table])
+    _, _, packed = Q.quantize_exl3(weight.T.float().contiguous(), H_data, args, return_weight_q=False)
     return {key: value.cpu() for key, value in packed.items()}, args["error_metrics"]
 
 
@@ -707,14 +700,14 @@ def _refit_lowers_the_error(weight, raw, codebook, pair, metrics, scales):
 
 
 @cuda
-@pytest.mark.parametrize("bits,table", FITQ_PACKAGES)
-def test_every_fitq_package_is_refitted_by_default(bits, table, monkeypatch):
+@pytest.mark.parametrize("bits", FITQ_PACKAGES)
+def test_every_fitq_package_is_refitted_by_default(bits, monkeypatch):
     weight, raw = _projection(int(10 * bits))
-    packed, metrics = _quantize(weight, raw, "fitq", bits, table)
+    packed, metrics = _quantize(weight, raw, "fitq", bits)
     _no_refit(monkeypatch)
-    without, _ = _quantize(weight, raw, "fitq", bits, table)
+    without, _ = _quantize(weight, raw, "fitq", bits)
     _refit_lowers_the_error(weight, raw, "fitq", (without, packed), metrics, {"fitq_srow"})
-    assert F.validate_fitq_tensors(packed) is F.code_for_width(bits, FITQ_TABLES[table])
+    assert F.validate_fitq_tensors(packed) is F.code_for_width(bits)
     assert bool((packed["suh"].abs() == 1).all()) and bool((packed["svh"].abs() == 1).all())
 
 

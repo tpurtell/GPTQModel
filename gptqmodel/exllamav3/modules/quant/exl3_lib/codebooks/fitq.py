@@ -4,12 +4,9 @@
 ``fitq_srow``, and sign records ``suh`` [in / R_in, R_in] / ``svh`` [out / R_out, R_out] that carry the matrix's
 rotation block widths (``states_rotation``). One codebook, ``fitq``, reads and writes it:
 
-- It decodes every stored FITQ code by its marker: SyAv t2 / t2p5 / t3, the Q codes q2k2 / q2k3 / q3k2 / q3k3,
-  split t4 / t6 / q4k6, the stream-order codes q3k2p5 / q2k3p5 / q3k4p5 / q3k5 / q3k5p5 and plain8 (``fitq.CODES_BY_ID``).
-- It encodes FITQp (``fitq.FITQP_CODES``): q3k2, q3k2p5 and q3k3 at 2, 2.5 and 3 bits, q2k3p5, t4, q3k4p5,
-  q3k5, q3k5p5, q4k6 and plain8.
-  ``suh`` holds the input signs alone (+-1; FITQ has no input-channel scales). The other code tables (SyAv, Q2, t6)
-  encode through ``fitq.quantize_fitq``'s ``codes`` argument.
+- It encodes FITQp (``fitq.FITQP_CODES``): fq2, q3k2p5, fq3, q2k3p5, t4, q3k4p5, q3k5, q3k5p5, q4k6 and plain8 at
+  2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6 and 8 bits, and decodes each by its marker (``fitq.CODES_BY_ID``).
+  ``suh`` holds the input signs alone (+-1; FITQ has no input-channel scales).
 
 The code math, encoders and the reference decode are in ``exl3_lib/fitq.py``, ``exl3_lib/fitq_q.py`` and
 ``exl3_lib/fitq_stream.py``; the storage contract is docs/exl3-fitq-layout.md.
@@ -31,20 +28,19 @@ class FitqCodebook(Codebook):
     marker_suffix = "fitq"
     extra_suffixes = ("fitq_srow",)
     states_rotation = True
-    codes = fitq.FITQP_CODES
 
     def supports(self, bits) -> bool:
-        return not isinstance(bits, bool) and isinstance(bits, (int, float)) and bits in self.codes
+        return not isinstance(bits, bool) and isinstance(bits, (int, float)) and bits in fitq.FITQP_CODES
 
     def code(self, bits) -> str:
-        return fitq.code_for_width(bits, self.codes).name
+        return fitq.code_for_width(bits).name
 
     def marker(self, bits) -> tuple[str, int]:
-        return (self.marker_suffix, fitq.code_for_width(bits, self.codes).code_id)
+        return (self.marker_suffix, fitq.code_for_width(bits).code_id)
 
     def tile_width(self, bits) -> int:
         """int16 per packed tile (16 * rate; q3k2p5: 40, q2k3p5: 56)."""
-        return fitq.code_for_width(bits, self.codes).tile_width
+        return fitq.code_for_width(bits).tile_width
 
     def encode_tiles(
         self,
@@ -80,11 +76,11 @@ class FitqCodebook(Codebook):
         progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
         with shared.ProgressBar(progress_text, weight.shape[0] // 16) as pb:
             return fitq.quantize_fitq(weight, H_data, quant_args, return_weight_q, verbose = verbose, pb = pb,
-                                      codes = self.codes, swap_to_device = swap_to_device, save_reg = save_reg)
+                                      swap_to_device = swap_to_device, save_reg = save_reg)
 
     def quantize_many(self, entries: list, return_weight_q: bool, *, verbose: bool = False) -> list:
         """Several matrices at once (``quantize_exl3_many``), bit-identical to :meth:`quantize` on each."""
-        return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose, codes = self.codes)
+        return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose)
 
 
 FITQ = register(FitqCodebook())

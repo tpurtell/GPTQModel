@@ -21,7 +21,7 @@ flowchart TD
   class Q,R error
   D --> I["tile_core_permute_i and store codes"]
   H --> I
-  J["ldlq_many / _ldlq_syav_many / _ldlq_split_batch"] --> K["stack current span and diagonal factors"]
+  J["ldlq_many / _ldlq_split_batch"] --> K["stack current span and diagonal factors"]
   K --> L["torch.baddbmm for in-span feedback when present"]
   L --> M["encode one 16-row step across matrices"]
   M -->|earlier rows in span| L

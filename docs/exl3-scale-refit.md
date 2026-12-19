@@ -33,7 +33,7 @@ flowchart TD
 | | Chosen before the LDLQ | After the refit |
 | --- | --- | --- |
 | `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales the LDLQ used | fitted to the codes, kept only if the error drops |
-| `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | FP32 RMS of each rotated output | fitted to the codes, per output, FP32 |
+| `fitq_srow` of every FITQ trellis code | FP32 RMS of each rotated output | fitted to the codes, per output, FP32 |
 | `fitq_srow` of FITQ plain8 | FP32 absmax / 127 of each rotated output | fitted inside `ldlq_plain8`, FP32 |
 | codes, markers, FITQ suh / svh | | unchanged, byte for byte |
 
