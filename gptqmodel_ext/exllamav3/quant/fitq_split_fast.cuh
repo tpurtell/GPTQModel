@@ -1126,12 +1126,18 @@ __device__ __noinline__ void eval_hits_split_fast() {
       qn0 += cm;
       q_wr_b += (uint32_t)(cm << 2);
       if (qn0 >= 64) {
+        // Producers reserve compacted slots by ballot, while the readers
+        // below own fixed lane indices. Order that exchange and the reuse
+        // of both the drained prefix and the copied tail across lanes.
+        __syncwarp(FULL);
         flush_err4m_2x_split_fast<QMODE, HT_N_V, BUF_UNIQ_V, NT>(wid * L::Q_PER_WARP, 64);
+        __syncwarp(FULL);
         qn0 -= 64;
         if (lane < qn0) {
           uint32_t* const qb = L::qlow_base() + wid * L::Q_PER_WARP;
           qb[lane] = qb[64 + lane];
         }
+        __syncwarp(FULL);
         q_wr_b = q0_off + ((uint32_t)qn0 << 2);
       }
       m = __ballot_sync(FULL, any_h != 0u);
@@ -1246,6 +1252,7 @@ __device__ __noinline__ void eval_hits_split_fast() {
     }
   }
 
+  __syncwarp(FULL);
   if (qn0 > 0) flush_err4m_2x_split_fast<QMODE, HT_N_V, BUF_UNIQ_V, NT>(wid * L::Q_PER_WARP, qn0);
   __syncthreads();
   if (wid == 0) {
