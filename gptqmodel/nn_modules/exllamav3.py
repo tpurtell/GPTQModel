@@ -350,7 +350,12 @@ class ExllamaV3Linear(nn.Module):
 
     def _apply(self, fn, recurse=True):
         self._drop_inner()
+        # FITQ row scales are FP32 in the format: a model-wide cast moves them but never rounds them.
+        srow = self._buffers.get("fitq_srow")
         result = super()._apply(fn, recurse=recurse)
+        moved = self._buffers.get("fitq_srow")
+        if srow is not None and moved is not None and moved.dtype != srow.dtype:
+            self._buffers["fitq_srow"] = srow.to(device=moved.device)
         self._coerce_buffer_dtypes()
         return result
 

@@ -23,7 +23,7 @@ flowchart TD
     E -- OutOfMemoryError --> O["keep scales; record out_of_memory"]
     F0["_fitq_finish<br/>codes fixed"] --> R{"Hessian built?"}
     R -- no --> K["keep scales; record skipped_fallback"]
-    R -- "yes, every trellis code" --> J["fitq.refit_row_scales: closed form, factor 0.8 to 1.25,<br/>FP16 cast, per-column accept"]
+    R -- "yes, every trellis code" --> J["fitq.refit_row_scales: closed form, factor 0.8 to 1.25,<br/>FP32 rounding, per-column accept"]
     J --> P3["pack fitq_srow"]
     R -- "plain8" --> K8["unchanged: ldlq_plain8 already refits"]
     classDef kept fill:#eeeeee,stroke:#888888,color:#333333
@@ -33,8 +33,8 @@ flowchart TD
 | | Chosen before the LDLQ | After the refit |
 | --- | --- | --- |
 | `suh`, `svh` of mcg, mul1, 3inst | FP16 cast of the scales the LDLQ used | fitted to the codes, kept only if the error drops |
-| `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | RMS of each rotated output | fitted to the codes, per output |
-| `fitq_srow` of FITQ plain8 | absmax / 127 of each rotated output | fitted inside `ldlq_plain8` |
+| `fitq_srow` of every FITQ trellis code (FITQp, Q2, SyAv) | FP32 RMS of each rotated output | fitted to the codes, per output, FP32 |
+| `fitq_srow` of FITQ plain8 | FP32 absmax / 127 of each rotated output | fitted inside `ldlq_plain8`, FP32 |
 | codes, markers, FITQ suh / svh | | unchanged, byte for byte |
 
 ## Trellis codebooks
@@ -55,19 +55,19 @@ LDLQ Hessian with its diagonal regularizer removed.
 ## FITQ
 
 The refit changes only `fitq_srow`: `suh` and `svh` are left as the encode stored them. Each entry takes its closed-form
-minimum, limited to 0.8 to 1.25 times the old scale and rounded to FP16, if that strictly lowers its column's error to a
-value not below zero. The limits are a cheap guard; on Qwen4-35B-A3B they acted on 4 of 1.18 million columns (#836).
+minimum, limited to 0.8 to 1.25 times the old scale and rounded once to FP32 (a finite normal value), if that strictly
+lowers its column's error to a value not below zero; this is FITQ 2.0's FP32 refit. The limits are a cheap guard; on Qwen4-35B-A3B they acted on 4 of 1.18 million columns (#836).
 The columns are independent, so one pass is enough. Padded or dead outputs couple the columns, so
 for such a matrix the new scales are kept only if they also strictly lower the error of the delivered outputs. Every FITQ code goes through the one finish step,
 `fitq._fitq_finish`, after every LDLQ variant, so batched and single-matrix calls agree; plain8 refits inside its own
-LDLQ. FITQ refuses `refit_scales` and `plain_scales`.
+LDLQ, with the same factor limits and FP32 rounding (FITQ 2.0 `Plain8Quantizer` with FP32 scales). FITQ refuses `refit_scales` and `plain_scales`.
 
 ## Metrics and identity
 
 `error_metrics["scale_refit"]` holds the status and, for the trellis codebooks, the error before and after (null when
 the cast overflows and there is none). When a refit was kept, `hessian_proxy_precision` is `fp16_refit_scales`: the
 reported relative error is that of the serialized `suh` / `svh`. Without one it is `fp32_pre_fp16_cast`. FITQ always
-reports `fp32_fp16_row_scales`, because its row scales are FP16 values from the start. A `dynamic` rule can set
+reports `fp32_row_scales`, because its row scales are FP32 values from the start. A `dynamic` rule can set
 `refit_scales` for some modules only. A non-zero value is also part of the checkpoint metadata, the projection
 checkpoint request and the remote worker request, so a resumed run never mixes refitted and plain projections.
 `scale_refit["plain"]` holds the error fields that the same encode reports differently with the option off.

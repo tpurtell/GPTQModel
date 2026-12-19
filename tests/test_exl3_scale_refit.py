@@ -396,7 +396,7 @@ def _fitq_oracle(p, codes, srow):
 
 @pytest.mark.parametrize("code", FITQ_CODES, ids=lambda code: code.name)
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
-def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code, device):
+def test_fitq_row_refit_is_the_fp32_oracle_minimum_or_the_old_scale(code, device):
     g = torch.Generator().manual_seed(int(10 * code.rate))
     k, n = 128, 128
     trellis, decode = _fitq_tiles(code, k, n, g), _fitq_decoder(code)
@@ -404,7 +404,7 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     codes = decode(trellis, torch.ones(n))
     true = torch.exp(torch.randn(n, generator=g)) * 0.01
     weight = (codes * true + 0.1 * codes.std() * true * torch.randn(k, n, generator=g)).float()
-    srow = F.fp16_round(true * (1 + 0.05 * torch.randn(n, generator=g)))       # within the refit's factor limits
+    srow = (true * (1 + 0.05 * torch.randn(n, generator=g))).float()          # within the refit's factor limits
     H = base["H"]
     p = {"weight": weight, "G": H.double() - base["reg"] * torch.eye(k, dtype=torch.float64)}
     new, decoded, accepted = F.refit_row_scales(weight.to(device), trellis.to(device), srow.to(device), H.to(device),
@@ -414,16 +414,20 @@ def test_fitq_row_refit_is_the_fp16_rounded_oracle_minimum_or_the_old_scale(code
     before, after = _fitq_oracle(p, codes, srow), _fitq_oracle(p, codes, new)
     num = (codes.double() * (p["G"] @ weight.double())).sum(0)
     den = (codes.double() * (p["G"] @ codes.double())).sum(0)
-    expected = (num / den).half().float()
+    expected = num / den
     changed = new != srow
-    assert accepted == int(changed.sum()) > 0 and _is_fp16(new) and bool((new > 0).all())
-    assert torch.equal(new[changed], expected[changed])
+    assert accepted == int(changed.sum()) > 0 and new.dtype == torch.float32
+    assert bool((new >= F.FP32_NORMAL_MIN).all() & torch.isfinite(new).all())
+    # The refit minimizes the error of the decoded (FP32-rounded) matrix, so its scale is the oracle's within a few
+    # FP32 ulps, and FP32 itself: no coarser rounding.
+    torch.testing.assert_close(new[changed].double(), expected[changed], rtol=4e-7, atol=0)
     assert bool((after[changed] < before[changed]).all()) and torch.equal(after[~changed], before[~changed])
-    kept = ~changed & (expected != srow)                    # rounding the minimizer did not help these columns
-    assert bool((_fitq_oracle(p, codes, expected)[kept] >= before[kept] * (1 - 1e-9)).all())
+    kept = ~changed & (expected.float() != srow)            # the minimizer did not help these columns measurably
+    assert bool((_fitq_oracle(p, codes, expected.float())[kept] >= before[kept] * (1 - 1e-6)).all())
     assert torch.equal(decoded, decode(trellis, new))
+    # In FP32 a second refit may still find an ulp that lowers the error a little more, and nothing beyond that.
     again = F.refit_row_scales(weight, trellis, new, H, base["reg"], torch.ones(1, n), decode, rotation_out=128)
-    assert again[2] == 0 and again[1] is None and torch.equal(again[0], new)
+    torch.testing.assert_close(again[0], new, rtol=4e-7, atol=0)
 
 
 @pytest.mark.parametrize("code", [F.T4, F.Q3K2, F.Q3K3, F.Q2K2], ids=lambda code: code.name)
@@ -437,7 +441,7 @@ def test_fitq_refit_is_judged_on_the_delivered_outputs(code):
         g = torch.Generator().manual_seed(seed)
         trellis, decode = _fitq_tiles(code, k, n, g), _fitq_decoder(code)
         codes = decode(trellis, torch.ones(n))
-        srow = F.fp16_round(torch.full((n,), 0.01) * (1 + 0.002 * torch.randn(n, generator=g)))
+        srow = torch.full((n,), 0.01) * (1 + 0.002 * torch.randn(n, generator=g))
         weight = (codes * 0.01 + 0.3 * 0.01 * codes.std() * torch.randn(k, n, generator=g)).float()
         sv = torch.ones(1, n)
         sv[:, 1:] = 0                                                       # one delivered output
@@ -481,10 +485,11 @@ def test_fitq_refit_does_not_depend_on_the_chunk_size(monkeypatch):
 
 
 def test_fitq_refit_counts_against_the_serialized_scale():
-    """Row scales that are not FP16 yet: the baseline is their cast, so a column whose cast is kept is not accepted."""
+    """Row scales that are not FP32 yet: the baseline is their cast, so a column whose cast is kept is not accepted."""
     weight, trellis, srow, H, reg, sv = _row_case(dead=0)
-    new, _, accepted = F.refit_row_scales(weight, trellis, srow, H, reg, sv, ROW_DECODE, rotation_out=128)
-    assert accepted == int((new != F.fp16_round(srow)).sum())
+    wide = srow.double() * (1 + 2.0 ** -40)
+    new, _, accepted = F.refit_row_scales(weight, trellis, wide, H, reg, sv, ROW_DECODE, rotation_out=128)
+    assert new.dtype == torch.float32 and accepted == int((new != wide.float()).sum())
 
 
 def _no_refit(monkeypatch):
@@ -494,13 +499,13 @@ def _no_refit(monkeypatch):
 
 def _finish_refit(case, **options):
     weight, trellis, srow, H, reg, sv = case
-    return F._refit_finished(weight, ROW_DECODE(trellis, srow.half()), trellis, srow, H, sv, reg=reg,
+    return F._refit_finished(weight, ROW_DECODE(trellis, srow), trellis, srow, H, sv, reg=reg,
                              decode=ROW_DECODE, rotation_out=128, **options)
 
 
 def test_the_fitq_refit_moves_no_scale_outside_its_factor_range():
     """Columns whose best scale is 0.5, 0.9, 1.1 and 2 times the stored one: the outer two stop at the limits, which
-    still lowers their error; the inner two reach the FP16 rounding of their minimum."""
+    still lowers their error; the inner two reach the FP32 rounding of their minimum."""
     g = torch.Generator().manual_seed(5)
     n = 128
     base, trellis = _problem(128, n, seed=21), _fitq_tiles(ROW_CODE, 128, n, g)
@@ -627,7 +632,7 @@ def test_fitq_refit_never_takes_a_step_below_zero(negative, accepted):
                                             decode=lambda trellis, srow: codes * srow.float(), rotation_out=128)
     assert kept == accepted and (decoded is None) == (not accepted)
     if accepted:
-        assert torch.equal(new, torch.full((n,), 1.2).half().float())
+        assert torch.equal(new, torch.full((n,), 1.2))                     # the FP32 minimizer itself
 
 
 # ------------------------------------------------------------------------------------------ shipped quantizers

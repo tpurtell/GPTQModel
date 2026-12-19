@@ -77,7 +77,7 @@ def test_fused_plain8_reads_a_column_major_factor():
     from gptqmodel.exllamav3.ext import exllamav3_ext as ext
     n_out, n_in = weight.shape[1], weight.shape[0]
     W = weight.T.contiguous().clone()
-    s = F._row_scale(W.abs().amax(1, keepdim=True) / 127.0)
+    s = F._floor_row_scale(W.abs().amax(1, keepdim=True) / 127.0)
     U = torch.randn(n_in, n_in, device="cuda").triu_() + 4 * torch.eye(n_in, device="cuda")
     outs = []
     for factor in (U.contiguous(), U.T.contiguous().T):

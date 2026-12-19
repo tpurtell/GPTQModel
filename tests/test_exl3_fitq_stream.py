@@ -100,7 +100,7 @@ def _golden_tiles(code):
     d = _gold(code)["decode"]
     tk, tn, width = d["shape"]
     return (_arr(d["trellis_i16_b64"], np.int16, (tk, tn, width)), _arr(d["q_u8_b64"], np.uint8, (tk, tn, 256)),
-            _arr(d["srow_f16_b64"], np.float16, (16 * tn,)), _arr(d["rotated_f32_b64"], np.float32, (16 * tk, 16 * tn)))
+            _arr(d["srow_f32_b64"], np.float32, (16 * tn,)), _arr(d["rotated_f32_b64"], np.float32, (16 * tk, 16 * tn)))
 
 
 @pytest.mark.parametrize("name", FACTS)
@@ -286,7 +286,7 @@ def test_block_ldlq_on_the_cpu_decodes_to_its_weights(code):
     W = torch.randn(128, 32, generator=g) * 0.05
     L = torch.tril(torch.randn(128, 128, generator=g) * 0.01, diagonal=-1)
     q, trellis, srow = S.ldlq_many([W], [L], code, 16)[0]
-    assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), code), q)
+    assert torch.equal(F.reconstruct_rotated(trellis, srow, code), q)
     assert float((q - W).square().sum() / W.square().sum()) < 4 * 4.0 ** -code.bits       # 6 dB above the bound: beam 16
 
 
@@ -568,7 +568,7 @@ def test_cuda_block_ldlq_equals_the_reference_and_its_batch(code):
         for (q, trellis, srow), (q_ref, trellis_ref, srow_ref) in zip(results, want):
             assert torch.equal(trellis, trellis_ref) and torch.equal(srow, srow_ref)
             assert torch.equal(q.view(torch.int32), q_ref.view(torch.int32))
-            assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), code).view(torch.int32), q.view(torch.int32))
+            assert torch.equal(F.reconstruct_rotated(trellis, srow, code).view(torch.int32), q.view(torch.int32))
     Ls[0][200, 3] = float("nan")                                 # the weights are checked before; this reaches the targets
     with pytest.raises(RuntimeError, match="non-finite targets in block LDLQ"):
         S.ldlq_many([Ws[0]], [Ls[0]], code, 256)

@@ -193,7 +193,7 @@ def test_reconstruct_rotated_value_arithmetic(bits):
     code = SYAV[bits]
     words = torch.tensor(_xorshift(code.words), dtype=torch.int64)
     tile = F._words_to_trellis(words).reshape(1, 1, SYAV[bits].tile_width)
-    srow = torch.tensor([0x3555] * 16, dtype=torch.int16).view(torch.float16)
+    srow = torch.tensor([0x3EAAAAAB] * 16, dtype=torch.int32).view(torch.float32)
     w = F.reconstruct_rotated(tile, srow, code)
     q = F.decode_tiles(tile, code).reshape(-1).tolist()
     s, c, u = np.float32(float(srow[0])), np.float32(code.centre), np.float32(code.unit)

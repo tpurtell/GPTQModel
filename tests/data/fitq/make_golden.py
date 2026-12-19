@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regenerate tests/data/fitq/mc_fitq_golden.json.
 
-    python tests/data/fitq/make_golden.py --fitq-src <clone of github.com/Morrowmake/fitq> [--out FILE]
+    python tests/data/fitq/make_golden.py --fitq-src <FITQ 2.0-dev tree (dev 69de9c4)> [--out FILE]
 
 Needs a CUDA device (the encode goldens are the states of the vendored FITQ pmsplit *reference* kernel) and a
-FITQ source tree (the plain8 goldens come from FITQ's own Plain8Quantizer and ldlq, run on the CPU; nothing of
-FITQ is built or installed). The decode goldens are the FORMAT.md 6.8 streams repacked in the MC tile order.
+FITQ 2.0-dev source tree (the plain8 goldens come from FITQ 2.0's own Plain8Quantizer with FP32 row scales and its
+ldlq, run on the CPU; nothing of FITQ is built or installed). The decode goldens are the FORMAT.md 6.8 streams
+repacked in the MC tile order.
 """
 import argparse
 import base64
@@ -37,7 +38,7 @@ def main():
     ap.add_argument("--fitq-src", required=True)
     ap.add_argument("--out", default=str(Path(__file__).with_name("mc_fitq_golden.json")))
     a = ap.parse_args()
-    gold = {"fitq_commit": "ba9646c", "decode": {}, "encode": {}, "plain8": {}}
+    gold = {"fitq_commit": "ba9646c", "plain8_fitq_commit": "69de9c4", "decode": {}, "encode": {}, "plain8": {}}
 
     for bits in (4, 6):
         words = torch.tensor(xorshift(8 * bits), dtype=torch.int64)
@@ -73,16 +74,16 @@ def main():
     A = torch.randn(n_in, n_in, generator=g)
     acts = torch.randn(4 * n_in, n_in, generator=g) @ (A * torch.linspace(0.05, 2.0, n_in)) / n_in ** 0.5
     H = (acts.T @ acts) / acts.shape[0]
-    q0 = Plain8Quantizer("gold")
+    q0 = Plain8Quantizer("gold", fp32_scales=True)
     q0.fit(W, None)
     q0.fit_group(W, 0)
     Q0 = q0.quantize(W, 0)
-    q1 = Plain8Quantizer("gold")
+    q1 = Plain8Quantizer("gold", fp32_scales=True)
     Q1 = ldlq(W, H, q1, damp=damp, lazy=128, what="gold")
     gold["plain8"] = {
         "shape": [n_out, n_in], "damp": damp, "w_f32_b64": b64(W), "h_f32_b64": b64(H),
-        "round_u8_b64": b64(q0._u8), "round_s_f16_b64": b64(q0.s.half()), "round_q_f32_b64": b64(Q0),
-        "ldlq_u8_b64": b64(q1._u8), "ldlq_s_f16_b64": b64(q1.s.half()), "ldlq_q_f32_b64": b64(Q1),
+        "round_u8_b64": b64(q0._u8), "round_s_f32_b64": b64(q0.s.float()), "round_q_f32_b64": b64(Q0),
+        "ldlq_u8_b64": b64(q1._u8), "ldlq_s_f32_b64": b64(q1.s.float()), "ldlq_q_f32_b64": b64(Q1),
     }
     Path(a.out).write_text(json.dumps(gold, indent=1) + "\n")
     print("wrote", a.out)

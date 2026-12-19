@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""FITQ in the MC tensor layout: marker ``fitq`` (the code id), one fp16 row scale per output feature in
+"""FITQ in the MC tensor layout: marker ``fitq`` (the code id), one fp32 row scale per output feature in
 ``fitq_srow``, and sign records ``suh`` [in / R_in, R_in] / ``svh`` [out / R_out, R_out] that carry the matrix's
 rotation block widths (``states_rotation``). One codebook, ``fitq``, reads and writes it:
 

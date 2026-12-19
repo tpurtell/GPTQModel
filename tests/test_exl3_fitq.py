@@ -128,7 +128,7 @@ def test_plain8_tile_and_value_arithmetic():
     q = F.decode_tiles(tile, F.PLAIN8)
     assert q.tolist() == _arr(gold["q_i16_b64"], np.int16).tolist()
     assert q.tolist() == [b - 128 for b in tile.numpy().tobytes()]   # byte p of the tile is value p
-    srow = torch.tensor([0x3555] * 16, dtype=torch.int16).view(torch.float16)
+    srow = torch.tensor([0x3EAAAAAB] * 16, dtype=torch.int32).view(torch.float32)
     w = F.reconstruct_rotated(tile.reshape(1, 1, 128), srow, F.PLAIN8)
     s = float(srow[0])
     perm = F._untile(torch.arange(256).reshape(1, 1, 256))
@@ -197,7 +197,7 @@ def test_plain8_matches_fitq_quantizer():
     # plain rounding (Plain8Quantizer.fit_group + quantize)
     q, u, s = F.ldlq_plain8(W.T.contiguous(), None)
     assert torch.equal(u.T, _arr(g["round_u8_b64"], np.uint8, (n_out, n_in)))
-    assert torch.equal(s.half(), _arr(g["round_s_f16_b64"], np.float16))
+    assert s.dtype == torch.float32 and torch.equal(s, _arr(g["round_s_f32_b64"], np.float32))
     assert torch.equal(q.T, _arr(g["round_q_f32_b64"], np.float32, (n_out, n_in)))
     assert int(u.min()) >= 1
     # LDLQ + row-scale refit (rounding.ldlq): FITQ damps with damp * mean(diag) in fp64 and refits on the raw H
@@ -206,7 +206,7 @@ def test_plain8_matches_fitq_quantizer():
     Hd.diagonal().add_(g["damp"] * torch.diagonal(Hd).mean())
     q, u, s = F.ldlq_plain8(W.T.contiguous(), Hd, H_refit=H)
     assert torch.equal(u.T, _arr(g["ldlq_u8_b64"], np.uint8, (n_out, n_in)))
-    assert torch.equal(s.half(), _arr(g["ldlq_s_f16_b64"], np.float16))
+    assert s.dtype == torch.float32 and torch.equal(s, _arr(g["ldlq_s_f32_b64"], np.float32))
     assert torch.equal(q.T, _arr(g["ldlq_q_f32_b64"], np.float32, (n_out, n_in)))
     assert float(s[5]) == F.SCALE_FLOOR and bool((u.T[5] == 128).all())   # all-zero row: floor scale, code 0
 
@@ -236,7 +236,7 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
     assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
     assert int(tensors["fitq"]) == F.FITQP_CODES[bits].code_id and tensors["fitq"].dtype == torch.int32
-    assert tensors["fitq_srow"].dtype == torch.float16 and tensors["fitq_srow"].shape == (256,)
+    assert tensors["fitq_srow"].dtype == torch.float32 and tensors["fitq_srow"].shape == (256,)
     assert bool((tensors["suh"].abs() == 1).all()) and bool((tensors["svh"].abs() == 1).all())
     m = metrics["proj"]
     assert m["codebook"] == F.FITQP_CODES[bits].name and m["hessian_metric_status"] == "ok"
@@ -251,6 +251,52 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     assert rel == pytest.approx(m["hessian_weighted_relative_error"], rel=2e-2)
     nmse = float(dW.square().sum() / W.double().square().sum())
     assert rel < ROUND_TRIP_BARS[bits][0] and nmse < ROUND_TRIP_BARS[bits][1]
+
+
+def _code_table(code):
+    """(code table, width key) that encodes `code`."""
+    return next((codes, bits) for codes in (F.FITQP_CODES, F.Q2_CODES, F.SYAV_CODES, F.T6_CODES)
+                for bits, entry in codes.items() if entry is code)
+
+
+@pytest.mark.parametrize("code", list(F.CODES_BY_ID.values()), ids=lambda code: code.name)
+def test_every_fitq_code_stores_fp32_row_scales(code):
+    """FITQ 2.0 stores every linear matrix's s_row in FP32 (FORMAT_2_DEV.md §1.2 rule 9): every code we encode writes
+    fitq_srow as FP32 [out] of finite normal values. Readers also take the FP16 row scales of the packages encoded
+    before, and decode them exactly as their FP32 values."""
+    codes, bits = _code_table(code)
+    g = torch.Generator().manual_seed(code.code_id)
+    k, n, rows = 128, 128, 2048
+    acts = torch.randn(rows, k, generator=g) * torch.logspace(-1, 0.5, k)
+    weight = torch.randn(k, n, generator=g) * 0.02
+    args = {"K": bits, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq",
+            "rotation": (128, 128), "fitq_keep": 8}
+    H = {"H": acts.T @ acts, "count": rows, "finalized": False, "single_use": True}
+    _, _, packed = F.quantize_fitq(weight, H, args, False, codes=codes)
+    srow = packed["fitq_srow"]
+    assert srow.dtype == torch.float32 and srow.shape == (n,)
+    assert bool((torch.isfinite(srow) & (srow >= F.FP32_NORMAL_MIN)).all())
+    assert not torch.equal(srow, srow.half().float())               # FP32 values, not FP16 ones stored wide
+    assert F.validate_fitq_tensors(packed) is code
+    old = dict(packed, fitq_srow=srow.half())
+    assert F.validate_fitq_tensors(old) is code
+    assert torch.equal(F.reconstruct_fitq_tensors(old), F.reconstruct_fitq_tensors(dict(packed, fitq_srow=srow.half().float())))
+    with pytest.raises(ValueError, match="fitq_srow` must be fp32"):
+        F.validate_fitq_tensors(dict(packed, fitq_srow=srow.bfloat16()))
+
+
+def test_a_model_cast_keeps_the_fp32_row_scales():
+    from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+
+    packed = _packed(4)
+    layer = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=packed)
+    for cast in (torch.float16, torch.bfloat16):
+        layer = layer.to(cast)
+        assert torch.equal(layer.fitq_srow, packed["fitq_srow"]) and layer.suh.dtype == torch.float16
+    F.validate_fitq_tensors(dict(layer.named_buffers()))
+    old = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p",
+                                       tensors=dict(packed, fitq_srow=packed["fitq_srow"].half()))
+    assert old.to(torch.bfloat16).fitq_srow.dtype == torch.float16      # an FP16 package keeps its FP16 scales
 
 
 def _packed(bits, seed=3):
@@ -286,7 +332,7 @@ def test_fitq_storage_entry_meta_shell(bits):
         "p.suh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.svh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
-        "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
+        "p.fitq_srow": {"shape": [128], "torch_dtype": "float32"},
     }
     # The storage map names the code (32- and 48-int16 tiles are shared by SyAv and Q codes) and the rotation.
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
@@ -394,7 +440,10 @@ def _malformed():
         "srow negative": edit("fitq_srow", poke(5, -1.0)),
         "srow nan": edit("fitq_srow", poke(5, float("nan"))),
         "srow inf": edit("fitq_srow", poke(5, float("inf"))),
-        "srow dtype": edit("fitq_srow", lambda x: x.float()),
+        "srow subnormal": edit("fitq_srow", poke(5, 2.0 ** -127)),
+        "srow dtype bf16": edit("fitq_srow", lambda x: x.bfloat16()),
+        "srow dtype fp64": edit("fitq_srow", lambda x: x.double()),
+        "srow fp16 zero": edit("fitq_srow", lambda x: poke(5, 0.0)(x.half())),
         "srow shape": edit("fitq_srow", lambda x: x[:-1]),
         "srow missing": lambda t: t.pop("fitq_srow"),
         "suh zero": edit("suh", poke(0, 0.0)),
@@ -705,7 +754,7 @@ def test_cuda_large_magnitude_retry_path():
 
     # Fused LDLQ transparent retry on |x| > 1e15 via large feedback L (squared error still finite in fp32).
     Wd = (torch.randn(32, 256, generator=g) + 0.5).cuda()
-    srow_16 = F._row_scale(Wd[:16].square().mean(dim=0).sqrt())
+    srow_16 = F.rms_row_scale(Wd[:16])
     comp_big = torch.zeros_like(Wd[:16])
     comp_big[0, 0] = 2e15
     bq_tmp = torch.empty_like(Wd[:16])

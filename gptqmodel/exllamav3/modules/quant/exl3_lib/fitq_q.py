@@ -550,7 +550,7 @@ def ldlq_q(
     if k % 16 or n % 16:
         raise ValueError(f"ldlq_q expects 16-aligned dimensions, got {(k, n)}")
     tn = n // 16
-    srow = _fitq()._row_scale(weight.square().mean(dim=0).sqrt())
+    srow = _fitq().rms_row_scale(weight)
     buf_k = 128 if k % 128 == 0 else 16
     prod_cache = torch.zeros((k, n), dtype=torch.float32, device=device)
     weight_q = torch.empty((k, n), dtype=torch.float32, device=device)
@@ -647,7 +647,7 @@ def ldlq_q_batch(
     tn, buf_k = n // 16, 128
     ext = _ext()
     fv_cpu = _STD_FV_CPU
-    srows = [_fitq()._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srows = [_fitq().rms_row_scale(w) for w in weights]
     has_L = any(L is not None for L in Ls)
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
     quant = torch.empty_like(prod)

@@ -75,7 +75,7 @@ def _golden_tiles():
     d = GOLD["decode"]
     tk, tn, width = d["shape"]
     return (_arr(d["trellis_i16_b64"], np.int16, (tk, tn, width)), _arr(d["q_u8_b64"], np.uint8, (tk, tn, 256)),
-            _arr(d["srow_f16_b64"], np.float16, (16 * tn,)), _arr(d["rotated_f32_b64"], np.float32, (16 * tk, 16 * tn)))
+            _arr(d["srow_f32_b64"], np.float32, (16 * tn,)), _arr(d["rotated_f32_b64"], np.float32, (16 * tk, 16 * tn)))
 
 
 def test_the_code_and_its_golden_header():
@@ -358,7 +358,7 @@ def test_cuda_fused_ldlq_equals_the_tile_encoder(keep):
         q, packed, srow = F._ldlq_split_impl(W, L, CODE, keep, direct_trellis=direct, use_beam=True)
         trellis = packed if direct else F._words_to_trellis(packed)
         assert torch.equal(trellis, want[1]) and torch.equal(q.view(torch.int32), want[0].view(torch.int32))
-        assert torch.equal(F.reconstruct_rotated(trellis, srow.half(), CODE).view(torch.int32), q.view(torch.int32))
+        assert torch.equal(F.reconstruct_rotated(trellis, srow, CODE).view(torch.int32), q.view(torch.int32))
     pair = F._ldlq_split_batch([W, W * 2], [L, L], CODE, keep)
     assert all(torch.equal(a, b) for a, b in zip(pair[0], want))
 

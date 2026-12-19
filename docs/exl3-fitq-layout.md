@@ -59,7 +59,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
 | `<name>.fitq` | int32 | `[]` (scalar) | codebook marker, the analogue of `.mcg` / `.mul1`. Value = the **code id** (section 2.1). `trellis.shape[-1]` must equal `16*K` of that code. |
-| `<name>.fitq_srow` | fp16 | `[out]` | FITQ `s_row`: one scale per output feature, **in the rotated basis** (it multiplies `Wr`, before the output Hadamard and `svh`). Finite and `> 0` for every entry. |
+| `<name>.fitq_srow` | fp32 | `[out]` | FITQ `s_row`: one scale per output feature, **in the rotated basis** (it multiplies `Wr`, before the output Hadamard and `svh`). IEEE-754 FP32, a finite normal value `>= 2^-126` for every entry: FITQ 2.0 stores every linear matrix's `s_row` in FP32 (`FORMAT_2_DEV.md` §1.2 rule 9), and every encode writes it so. Readers also take fp16 `[out]`, finite and `> 0`: the packages encoded before FITQ 2.0 (CuteAFD `fitq_format` 2), which decode with that value converted exactly to fp32. |
 
 - A tensor carries exactly one of `.mcg`, `.mul1`, `.fitq` (none = 3INST).
 - Config marker: the per-module `tensor_storage` entry carries `"codebook":` the code name (`"fitq_q3k2"`,
@@ -120,7 +120,7 @@ flowchart TD
     G -- no --> X
     G -- yes --> H["code"]
     F -- yes --> H
-    H --> I{"dims 128-aligned; suh fp16 [in] of +-1;<br/>svh fp16 [out] of +-1 / 0; fitq_srow fp16 [out] finite > 0?"}
+    H --> I{"dims 128-aligned; suh fp16 [in] of +-1;<br/>svh fp16 [out] of +-1 / 0; fitq_srow fp32 [out] finite normal > 0<br/>(or fp16 [out] finite > 0)?"}
     I -- no --> X
     I -- yes --> J["return the code"]
 ```
@@ -351,8 +351,8 @@ The value word `r = sc * c + delta * f` (the column `q`) has no carry between by
 
 ## 4. Value arithmetic (rotated weight)
 
-With `s = fp32(fitq_srow[16*tj + c])` (the fp16 value converted exactly), evaluated left to right in fp32, as in
-`FORMAT.md` §6.7 / §5.2:
+With `s = fp32(fitq_srow[16*tj + c])` (FP32 as stored; an fp16 scale converted exactly), evaluated left to right in fp32, as in `FORMAT_2_DEV.md` §1.3 and §2
+(`FORMAT.md` §6.7 / §5.2):
 
     every code but plain8:  Wr[16*ti + r, 16*tj + c] = fl32( fl32( fl32( fl32(q) - centre ) * unit ) * s )
     fitq_plain8:             Wr[16*ti + r, 16*tj + c] = fl32( s * fl32(u - 128) )
@@ -369,13 +369,15 @@ not part of this format.
   MCG / MUL1 path). No GSS global scale.
 - `suh` holds the input signs alone, as in FITQ 1.0 and the 2.0 draft (no `s_in`). Every matrix of one input width
   stores the same `suh` (one seed), so a layer's routed experts share their rotation.
-- `fitq_srow` for every trellis code: `fp16(RMS over the input features of each output column of Wr)`, taken before any
-  LDLQ feedback (FITQ `fit_group` rule); a value that rounds to 0 becomes `2^-14`. After the LDLQ
-  every trellis code gets a closed-form refit on the fixed codes (`refit_row_scales`): the factor is limited to 0.8 to
-  1.25 (a guard that rarely acts), and a column takes it only where it lowers the weighted error.
-- `fitq_srow` for `plain8`: `fp16(absmax / 127)` per output column of `Wr` (same floor), then FITQ's closed-form
-  Hessian-weighted refit `s = fp16((q H w) / (q H q))` on the fixed codes, kept only where it does not raise the
-  weighted error.
+- `fitq_srow` for every trellis code: `fp32(sqrt(mean(w^2)))` over the input features of each output column of `Wr`,
+  the sum taken in FP64 and rounded once to FP32 (FITQ 2.0 `trellis._row_rms_fp64`), before any LDLQ feedback (FITQ
+  `fit_group` rule); a value below the smallest normal FP32 (`2^-126`, an all-zero output) becomes `2^-14`. After the
+  LDLQ every trellis code gets FITQ 2.0's closed-form refit on the fixed codes (`refit_row_scales`): the factor
+  `(q H w) / (q H q)` is evaluated in FP64, limited to 0.8 to 1.25 (a guard that rarely acts), the new scale
+  `fp32(s * factor)` must be a finite normal FP32, and a column takes it only where it lowers the weighted error.
+- `fitq_srow` for `plain8`: `fp32(absmax / 127)` per output column of `Wr` (same floor), then FITQ 2.0's closed-form
+  Hessian-weighted refit on the fixed codes: `fp32((q H w) / (q H q))`, limited to 0.8 to 1.25 times the old scale in
+  FP32, kept only where it is a finite normal FP32 and does not raise the weighted error.
 - Rounding for `t4` / `t6` / `q4k6`: our block LDLQ (16 input features per block, last block first, the
   Hadamard-conjugated calibration Hessian with our `sigma_reg`), unchanged from MCG / MUL1. The tile encoder is
   FITQ's split-trellis beam Viterbi (vendored `pmsplit.cu`, Apache-2.0; `keep` = 1024 by default, tail-biting in
@@ -446,8 +448,8 @@ The tile layout and row scales stay unchanged.
 
 ## 6. Size
 
-Per weight: exactly `K` bits in `trellis` (also where it is no integer), plus 16 bits per output feature for `fitq_srow` (and the unchanged
-`suh` / `svh`). A `fitq_t4` tensor is the same size as a K4 MCG / MUL1 tensor plus `2 * out` bytes.
+Per weight: exactly `K` bits in `trellis` (also where it is no integer), plus 32 bits per output feature for `fitq_srow` (and the unchanged
+`suh` / `svh`). A `fitq_t4` tensor is the same size as a K4 MCG / MUL1 tensor plus `4 * out` bytes.
 
 ## Benchmark FITQ encoders
 

@@ -380,7 +380,7 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     tn, buf_k = n // 16, 128 if k % 128 == 0 else 16
     kernel = _kernel(code)
     fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and kernel is not None
-    srows = [fitq._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srows = [fitq.rms_row_scale(w) for w in weights]
     scales = torch.cat(srows)
     feedback = any(L is not None for L in Ls)
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)

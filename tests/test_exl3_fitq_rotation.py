@@ -127,7 +127,7 @@ def test_the_reference_decoder_inverts_the_encoder_rotation(monkeypatch, rotatio
     rotated, su, sv = state["weight"], state["su"], state["sv"]
     tensors = {"trellis": torch.zeros(k // 16, n // 16, F.T4.tile_width, dtype=torch.int16),
                "suh": su.reshape(k // rotation[0], rotation[0]).half(), "svh": sv.reshape(n // rotation[1], rotation[1]).half(),
-               "fitq": torch.tensor(F.T4.code_id, dtype=torch.int32), "fitq_srow": torch.ones(n, dtype=torch.float16)}
+               "fitq": torch.tensor(F.T4.code_id, dtype=torch.int32), "fitq_srow": torch.ones(n, dtype=torch.float32)}
     assert torch.equal(tensors["suh"].float().flatten(), su.flatten())     # the stored suh is exactly the encoder's
     monkeypatch.setattr(F, "reconstruct_rotated", lambda trellis, srow, code: rotated.clone())
     torch.testing.assert_close(F.reconstruct_fitq_tensors(tensors), weight, rtol=1e-5, atol=2e-7)

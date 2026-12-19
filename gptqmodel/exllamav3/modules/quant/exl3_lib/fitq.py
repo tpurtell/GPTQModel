@@ -43,7 +43,9 @@ _CACHE_LOCK = threading.Lock()
 _UNIT_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
 _EMPTY_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _BEAM_MAX_KEEP = 2048
-SCALE_FLOOR = 2.0 ** -14  # smallest normal fp16 (FITQ tables.SCALE_FLOOR)
+SCALE_FLOOR = 2.0 ** -14  # the scale of an output whose scale vanishes (FITQ tables.SCALE_FLOOR)
+FP32_NORMAL_MIN = 2.0 ** -126  # the least row scale the format admits: finite normal FP32 (FITQ 2.0 §1.2 rule 9)
+_RMS_TEMP_BYTES = 16 << 20     # FP64 bytes per chunk of the row-scale RMS (FITQ trellis._row_rms_fp64)
 DEFAULT_KEEP = 1024       # FITQ effort "1x"
 _L, _KSC, _LG = 32, 8, 24
 _MASKG = (1 << _LG) - 1
@@ -397,6 +399,10 @@ def _codebook_markers() -> list[str]:
     return list(dict.fromkeys(m for m in (get_codebook(n).marker_suffix for n in codebook_names()) if m is not None))
 
 
+SROW_RULE = ("`fitq_srow` must be fp32 [out] of finite normal values > 0 (FITQ 2.0; every encode writes it), or fp16 "
+             "[out] of finite values > 0 (packages encoded before FITQ 2.0)")
+# The least stored row scale by dtype: FP32 scales are normal (FITQ 2.0); FP16 ones only positive (as written then).
+SROW_LEAST = {torch.float32: FP32_NORMAL_MIN, torch.float16: 2.0 ** -24}
 FORMAT_1_REFUSED = ("this is FITQ format 1 (flat sign records, no rotation record: FITQ 1.0 and every package without "
                     "`fitq_format`), which is not read here; only format 2 is")
 
@@ -414,7 +420,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         [out / R_out, R_out] of exactly +-1 or 0: each sign record carries its rotation block width R as its row
         length, a power of two >= 128 (`fitq_rotation`); with `rotation` = (R_in, R_out) given (the matrix record's
         widths), they must agree;
-      - `fitq_srow` is fp16 [out], finite and > 0;
+      - `fitq_srow` is fp32 [out] of finite normal values > 0 (FITQ 2.0 §1.2 rule 9, what every encode writes), or
+        fp16 [out] of finite values > 0 (the packages encoded before FITQ 2.0, which stay readable);
       - all of them are materialized on one device.
 
     Only storage metadata callers may pass allow_meta=True. With a meta marker the code is `declared` (the storage
@@ -477,14 +484,14 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         stated.append(block)
     if rotation is not None and tuple(rotation) != tuple(stated):
         fail(f"the sign records' rotation {tuple(stated)} disagrees with the matrix record's {tuple(rotation)}")
-    if srow.dtype != torch.float16 or tuple(srow.shape) != (outputs,):
-        fail("`fitq_srow` must be fp16 [out], finite and positive")
+    if srow.dtype not in SROW_LEAST or tuple(srow.shape) != (outputs,):
+        fail(SROW_RULE)
     if suh.device.type != "meta" and not bool((suh.abs() == 1).all()):
         fail("`suh` must be fp16 [in / R, R] of +-1: FITQ stores input signs alone, no input-channel scales")
     if svh.device.type != "meta" and not bool(((svh.abs() == 1) | (svh == 0)).all()):
         fail("`svh` must be fp16 [out / R, R] of +-1 or 0")
-    if srow.device.type != "meta" and not bool((torch.isfinite(srow) & (srow > 0)).all()):
-        fail("`fitq_srow` must be fp16 [out], finite and positive")
+    if srow.device.type != "meta" and not bool((torch.isfinite(srow) & (srow >= SROW_LEAST[srow.dtype])).all()):
+        fail(SROW_RULE)
     return code
 
 
@@ -929,17 +936,22 @@ def _encode_syav(X: torch.Tensor, code: SyavCode, keep: int, reference: bool, ch
 
 
 # --------------------------------------------------------------------------------------------- rounding
-def fp16_round(x: torch.Tensor) -> torch.Tensor:
-    return x.to(torch.float16).to(x.dtype)
+def _floor_row_scale(s: torch.Tensor) -> torch.Tensor:
+    """An FP32 row scale with FITQ's floor: a scale below the smallest normal FP32 (an all-zero or vanishing output)
+    becomes SCALE_FLOOR, so every stored scale is a finite normal FP32."""
+    if not bool(torch.isfinite(s).all()):
+        raise ValueError("FITQ row scale is not finite (overflow or non-finite weights)")
+    return torch.where(s < FP32_NORMAL_MIN, torch.full_like(s, SCALE_FLOOR), s)
 
 
-def _row_scale(raw: torch.Tensor) -> torch.Tensor:
-    """fp16 row scale with FITQ's floor: a scale that rounds to 0 becomes 2^-14."""
-    s = fp16_round(raw)
-    s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
-    if not bool((torch.isfinite(s) & (s > 0)).all()):
-        raise ValueError("FITQ row scale is not representable in fp16 (overflow or non-finite weights)")
-    return s
+def rms_row_scale(weight: torch.Tensor) -> torch.Tensor:
+    """The row scale of a trellis code, FP32 [n]: the RMS over the input features of each output column of the rotated
+    weight [k, n], reduced in FP64 and rounded once to FP32 (FITQ 2.0 `trellis._row_rms_fp64`, op for op: rows of
+    the [n, k] orientation in chunks of at most 16 MiB of FP64), then floored (`_floor_row_scale`)."""
+    k, n = weight.shape
+    chunk = max(1, min(n, _RMS_TEMP_BYTES // max(1, k * 8)))
+    rms = [weight[:, c:c + chunk].T.contiguous().double().pow_(2).mean(1).sqrt().float() for c in range(0, n, chunk)]
+    return _floor_row_scale(torch.cat(rms))
 
 
 @torch.no_grad()
@@ -960,7 +972,7 @@ def _ldlq_syav_many(weights: list, Ls: list, code: SyavCode, keep: int, pb=None,
         raise ValueError(why)
     tn = n // 16
     buf_k = 128 if k % 128 == 0 else 16
-    srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srows = [rms_row_scale(w) for w in weights]
     scales = torch.stack(srows)[:, None, :]
     prods = torch.zeros((count, k, n), dtype=torch.float32, device=device)
     quants = torch.empty_like(prods)
@@ -1007,7 +1019,7 @@ def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCo
     device = weight.device
     k, n = weight.shape
     tn = n // 16
-    srow = _row_scale(weight.square().mean(dim=0).sqrt())
+    srow = rms_row_scale(weight)
     buf_k = 128 if k % 128 == 0 else 16
     prod_cache = torch.zeros((k, n), dtype=torch.float32, device=device)
     weight_q = torch.empty((k, n), dtype=torch.float32, device=device)
@@ -1107,7 +1119,7 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
         raise ValueError("batched FITQ LDLQ needs CUDA matrices of one geometry, each with its L")
     tn, buf_k = n // 16, 128
     ext = _ext()
-    srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srows = [rms_row_scale(w) for w in weights]
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
     quant = torch.empty_like(prod)
     diffs = torch.empty((count, buf_k, n), dtype=torch.float32, device=device)
@@ -1180,10 +1192,10 @@ def _plain8_fused(W: torch.Tensor, lazy: int) -> bool:
 @torch.no_grad()
 def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H_refit: torch.Tensor | None = None,
                 *, reference: bool = False):
-    """FITQ plain8, op for op (quantizers.Plain8Quantizer driven by rounding._ldlq_steps with 1-feature
-    blocks): symmetric absmax / 127 row scale, u = clamp(round(w / s) + 128, 1, 255), GPTQ feedback through the
-    upper Cholesky factor of H^-1 (fp64 reverse Cholesky), then the closed-form Hessian-weighted row-scale
-    refit on the fixed codes.
+    """FITQ 2.0 plain8, op for op (quantizers.Plain8Quantizer with fp32_scales, driven by rounding._ldlq_steps with
+    1-feature blocks): symmetric FP32 absmax / 127 row scale, u = clamp(round(w / s) + 128, 1, 255), GPTQ feedback
+    through the upper Cholesky factor of H^-1 (fp64 reverse Cholesky), then the closed-form Hessian-weighted FP32
+    row-scale refit on the fixed codes (its factor limited to REFIT_FACTOR).
 
     weight [k, n] rotated (our [in, out] orientation); H [k, k] the already damped Hessian, or None (plain
     rounding, no refit); H_refit the Hessian of the refit (default H). Returns (weight_q [k, n],
@@ -1196,7 +1208,7 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
     W = weight.T.contiguous().clone()          # FITQ orientation [out, in]
     n_out, n_in = W.shape
     W_ref = W.clone()
-    s = _row_scale(W.abs().amax(1, keepdim=True) / 127.0)
+    s = _floor_row_scale(W.abs().amax(1, keepdim=True) / 127.0)
     z = 128.0
     U = None
     if H is not None:
@@ -1242,8 +1254,9 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
         num = (qH.double() * W_ref.double()).sum(dim=1, keepdim=True)
         den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
         valid = (den > 0) & (num > 0)
-        s_cand = fp16_round(torch.where(valid, (num / den.clamp_min(1e-30)).float(), s))
-        ok = valid & torch.isfinite(s_cand) & (s_cand > 0)
+        raw = torch.where(valid, (num / den.clamp_min(1e-30)).float(), s)
+        s_cand = s * (raw / s).clamp(*REFIT_FACTOR)
+        ok = valid & torch.isfinite(s_cand) & (s_cand >= FP32_NORMAL_MIN)
         delta = (s_cand.double() - s.double()) * ((s_cand.double() + s.double()) * den - 2.0 * num)
         s = torch.where(ok & (delta <= 0.0), s_cand, s)
         Qm = s * q
@@ -1257,14 +1270,14 @@ REFIT_FACTOR = (0.8, 1.25)           # the refit moves no row scale by a factor 
 @torch.no_grad()
 def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, H: torch.Tensor,
                      reg_addend: float, sv: torch.Tensor, decode, *, rotation_out: int):
-    """Closed-form FP16-aware refit of the row scales of a FITQ trellis code on fixed codes: plain8's refit
-    (`ldlq_plain8`) for the codes that have no refit of their own.
+    """Closed-form FP32 refit of the row scales of a FITQ trellis code on fixed codes (FITQ 2.0
+    `TrellisQuantizer.refit_row_scales`).
 
     weight [k, n] the rotated matrix, trellis its packed tiles, srow [n] the row scales the LDLQ used, H [k, k]
     the finished conjugated Hessian and reg_addend its diagonal regularizer; ``decode(trellis, srow)`` is the
     code's reference decoder. Output column j decodes to srow_j * c_j, so with the undamped Hessian
     G = H - reg_addend I its error under scale s is the quadratic (w_j - s c_j)^T G (w_j - s c_j). Each column takes
-    the FP16 rounding of its minimizer only when that rounded scale is finite, positive and strictly lowers the
+    the FP32 rounding of its minimizer only when that rounded scale is a finite normal FP32 and strictly lowers the
     column's error to a value not below zero (G can be slightly indefinite after its FP32 storage), evaluated in
     FP64 as a difference from the current scale. The sign records suh and svh are left untouched.
 
@@ -1283,8 +1296,8 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     rotation_width(n, rotation_out)
     device = weight.device
     f64 = torch.float64
-    half = srow.to(device=device, dtype=torch.float16).flatten()      # what is serialized, and the baseline
-    base = decode(trellis, half)
+    stored = srow.to(device=device, dtype=torch.float32).flatten()      # what is serialized, and the baseline
+    base = decode(trellis, stored)
     G = H.to(device=device, dtype=f64, copy=True)
     G.diagonal().sub_(float(reg_addend))
     G = (G + G.T).mul_(0.5)
@@ -1299,11 +1312,11 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
         e[c] = (X * GX).sum(dim=0)
         g[c] = (Wc * GX).sum(dim=0)
         a[c] = (Wc * (G @ Wc)).sum(dim=0)
-    s = half.to(f64)
+    s = stored.to(f64)
     live = (a > 0) & torch.isfinite(a) & torch.isfinite(g)
     target = s * (1.0 + g / torch.where(live, a, torch.ones_like(a))).clamp(*REFIT_FACTOR)
-    s_cand = target.to(torch.float16).to(f64)
-    ok = live & torch.isfinite(s_cand) & (s_cand > 0)
+    s_cand = target.to(torch.float32).to(f64)
+    ok = live & torch.isfinite(s_cand) & (s_cand >= FP32_NORMAL_MIN)
     delta = s_cand / s - 1.0
     # error(s_cand) - error(s) for the column, as a function of the step alone (no cancellation)
     change = delta * (delta * a - 2.0 * g)
@@ -1312,7 +1325,7 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     if not accepted:
         return srow, None, 0
     new_srow = torch.where(accept, s_cand, s).to(torch.float32)
-    new = decode(trellis, new_srow.to(torch.float16))
+    new = decode(trellis, new_srow)
     dropped = (sv == 0).to(device=device).reshape(1, n)
     if bool(dropped.any()):
         # error(new) - error(base) over the delivered outputs: tr((Xn - Xb)^T G (Xn + Xb))
@@ -1483,7 +1496,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
                                  else "hessian_weighted_relative_error"),
         "reported_metric_value": error_metrics["mse"] if q_fallback else ratio,
         "hessian_domain": "dequantized_weight_space",
-        "hessian_proxy_precision": None if q_fallback else "fp32_fp16_row_scales",
+        "hessian_proxy_precision": None if q_fallback else "fp32_row_scales",
         "hessian_sample_count": count,
         "hessian_regularization_sigma": float(quant_args.get("sigma_reg", 0.025)),
         "hessian_numerical_contract": quant_args.get("hessian_numerical_contract"),
@@ -1513,7 +1526,7 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "svh": sv.reshape(n // rotation[1], rotation[1]).contiguous().to(dtype=torch.half, copy=True),
         "trellis": trellis.contiguous(),
         "fitq": torch.tensor(code.code_id, dtype=torch.int32),
-        "fitq_srow": srow.flatten().contiguous().to(dtype=torch.half, copy=True),
+        "fitq_srow": srow.flatten().contiguous().to(dtype=torch.float32, copy=True),
     }
     if return_weight_q:
         weight_q = Q.preapply_had_l(weight_q, rotation[0])

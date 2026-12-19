@@ -87,7 +87,7 @@ def test_pack_unpack_and_reconstruct_cpu(code):
 
     # Full 128 x 256 rotated matrix check
     tr_mat = S.words_to_trellis(torch.randint(0, 1 << 32, (8, 16, code.words), generator=g, dtype=torch.int64))
-    srow = (torch.rand(256, generator=g) * 0.05 + 1e-3).to(torch.float16)
+    srow = torch.rand(256, generator=g) * 0.05 + 1e-3
     wr = F.reconstruct_rotated(tr_mat, srow, code)
     assert wr.shape == (128, 256) and wr.dtype == torch.float32 and bool(torch.isfinite(wr).all())
 
@@ -380,7 +380,7 @@ def test_meta_storage_names_shared_width_code_by_declared_name():
         "p.suh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.svh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
-        "p.fitq_srow": {"shape": [128], "torch_dtype": "float16"},
+        "p.fitq_srow": {"shape": [128], "torch_dtype": "float32"},
     }
     for cls in (ExllamaV3Linear, ExllamaV3TorchLinear):
         for declared in ("fitq_q3k2", "fitq_q2k2", "fitq_t2"):

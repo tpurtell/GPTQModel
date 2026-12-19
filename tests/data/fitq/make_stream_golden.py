@@ -45,11 +45,11 @@ def main():
     words[0, 0] = torch.tensor(xorshift(code.words))
     words[0, 1], words[0, 2] = 0, F.M32
     trellis = F._words_to_trellis(words)
-    srow = (torch.rand(128, generator=g) * 0.05 + 1e-3).to(torch.float16)
+    srow = torch.rand(128, generator=g) * 0.05 + 1e-3
     q = F.decode_tiles(trellis, code)
     gold = {"code": code.name, "marker": code.code_id, "centre": code.centre, "unit_f32_hex": f"{code.unit_bits:08X}",
             "decode": {"shape": list(trellis.shape), "words_tile0_hex": [f"{w:08X}" for w in words[0, 0].tolist()],
-                       "trellis_i16_b64": b64(trellis), "q_u8_b64": b64(q.to(torch.uint8)), "srow_f16_b64": b64(srow),
+                       "trellis_i16_b64": b64(trellis), "q_u8_b64": b64(q.to(torch.uint8)), "srow_f32_b64": b64(srow),
                        "rotated_f32_b64": b64(F.reconstruct_rotated(trellis, srow, code))}}
 
     X = torch.cat([torch.randn(5, 64, 4, generator=g), torch.randn(1, 64, 4, generator=g) * 3.0,
