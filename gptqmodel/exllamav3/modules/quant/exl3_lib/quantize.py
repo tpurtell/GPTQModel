@@ -658,7 +658,7 @@ def _host_copy(tensor: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def block_ldl(H: torch.Tensor, b: int, verbose: bool):
+def block_ldl(H: torch.Tensor, b: int, verbose: bool, *, retain_device=False):
 
     n, _ = H.shape
     assert (n % b == 0)
@@ -671,13 +671,14 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
         if H.is_cuda:
             _ensure_cuda_linalg_initialized(H.device)
         L = torch.linalg.cholesky(H)
-        # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
-        # free up that VRAM as the tensor is referenced by the parent frame. A CPU input keeps its own copy:
-        # ``_host_copy(H)`` would alias it and the overwrite below would return L as H.
-        H_cpu = _host_copy(H) if H.is_cuda else H.clone()
-        H.copy_(L)  # VRAM copy, tiny overhead
-        L = H
-        H = H_cpu
+        if retain_device:
+            # FITQ consumes both H and the factor on this device. Preserve
+            # the original strides of the factor used by the block GEMMs.
+            L = L.contiguous()
+        else:
+            H_cpu = _host_copy(H) if H.is_cuda else H.clone()
+            H.copy_(L)
+            L, H = H, H_cpu
 
     # Fall back on CPU factorization
     except Exception as e:
@@ -1386,6 +1387,7 @@ def finalize_capture_H(
     verbose: bool,
     generator: torch.Generator | None = None,
     su_scale: torch.Tensor | None = None,
+    *, retain_device=False, need_ldl=True,
 ):
     with _capture_H_lock(H_data):
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
@@ -1486,17 +1488,20 @@ def finalize_capture_H(
             quant_args=quant_args,
         )
 
-        # Get block LDL decomposition of H, zero diagonal
-        if q_fallback:
+        # Only a private capture may dispense with the factor (plain8
+        # uses its own fp64 inverse factor). Shared captures must cache L.
+        private = H_data.get("single_use", False)
+        retain_device = retain_device and private and H.is_cuda
+        if q_fallback or (private and not need_ldl):
             L = None
         else:
-            L, H = block_ldl(H, 16, verbose)
+            L, H = block_ldl(H, 16, verbose, retain_device=retain_device)
             L.diagonal().zero_()
 
         H_data["L"] = L
 
-        # H is no longer needed except to compute proxy error so move to CPU
-        H = _host_copy(H)
+        if not retain_device:
+            H = _host_copy(H)
         H_data["H"] = H
 
         single_use = bool(H_data.get("single_use"))

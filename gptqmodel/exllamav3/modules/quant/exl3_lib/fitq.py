@@ -1179,7 +1179,7 @@ def _plain8_fused(W: torch.Tensor, lazy: int) -> bool:
 
 @torch.no_grad()
 def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H_refit: torch.Tensor | None = None,
-                *, reference: bool = False):
+                *, reference: bool = False, _pair=None):
     """FITQ plain8, op for op (quantizers.Plain8Quantizer driven by rounding._ldlq_steps with 1-feature
     blocks): symmetric absmax / 127 row scale, u = clamp(round(w / s) + 128, 1, 255), GPTQ feedback through the
     upper Cholesky factor of H^-1 (fp64 reverse Cholesky), then the closed-form Hessian-weighted row-scale
@@ -1199,7 +1199,9 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
     s = _row_scale(W.abs().amax(1, keepdim=True) / 127.0)
     z = 128.0
     U = None
-    if H is not None:
+    if _pair is not None and "U" in _pair:
+        U = _pair.pop("U")
+    elif H is not None:
         Hd = H.to(device=W.device, dtype=torch.float64)
         Lrev = torch.linalg.cholesky(Hd.flip(-2, -1))
         eye = torch.eye(n_in, dtype=torch.float64, device=W.device)
@@ -1207,6 +1209,8 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
         del Hd, Lrev, eye
         if not bool(torch.isfinite(U).all()):
             raise RuntimeError("FITQ plain8: non-finite Hessian inverse factor")
+        if _pair is not None:
+            _pair["U"] = U
     u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device=W.device)
     Qm = torch.empty_like(W)
     fused = not reference and _plain8_fused(W, lazy)
@@ -1465,7 +1469,17 @@ def _finish_fitq_prepare(state, H_data, quant_args, verbose):
     if not state.pop("fresh") and not (cached is not None and torch.equal(cached, state["su"].detach().cpu())):
         raise ValueError("FITQ needs a Hessian it can conjugate with this matrix's suh: pass the raw capture, or one "
                          "that keeps H_mean; this one was finalized with another suh and holds no H_mean")
-    q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, su_scale=state["su"])
+    pair = H_data.pop("_fitq_pair", None)
+    if pair is not None and "factor" in pair:
+        q_fallback, H, L, meta = pair.pop("factor")
+        quant_args.update(meta)
+    else:
+        q_fallback, H, L, _su, _diag = Q.finalize_capture_H(
+            H_data, quant_args, verbose, su_scale=state["su"], retain_device=True, need_ldl=state["code"] is not PLAIN8)
+        if pair is not None:
+            pair["factor"] = q_fallback, H, L, Q._snapshot_hessian_meta(quant_args)
+    if pair is not None and state["code"] is PLAIN8:
+        state["pair"] = pair
     if H_data.get("L") is not None and H_data.get("single_use"):
         H_data["L"] = None
     state.update(H=None if q_fallback else H.to(device), L=None if q_fallback or L is None else L.to(device),
@@ -1481,7 +1495,7 @@ def _fitq_ldlq(state: dict, pb=None):
         del L
         # FITQ's rule with the feedback running from the last input feature to the first, the direction of
         # our block LDLQ (ldlq_split, quantize.ldlq), so K8 sees the Hessian the way K4 / K6 do.
-        weight_q, u8, srow = ldlq_plain8(weight.flip(0), None if H is None else H.flip(0, 1))
+        weight_q, u8, srow = ldlq_plain8(weight.flip(0), None if H is None else H.flip(0, 1), _pair=state.get("pair"))
         weight_q, u8 = weight_q.flip(0), u8.flip(0)
         return weight_q, _tile(u8).contiguous().view(torch.int16), srow
     if isinstance(code, QCode):
@@ -1508,9 +1522,19 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     # One refit for every FITQ code (Q codes included), decoded by the code itself; it changes only fitq_srow, never
     # suh. plain8 refits its scales inside ldlq_plain8.
+    unscaled = None
+
+    def decode(tiles, scale):
+        nonlocal unscaled
+        if unscaled is None:
+            values = _untile(decode_tiles(tiles, code)).float()
+            unscaled = (values - code.centre) * code.unit
+        return unscaled * scale.float().reshape(1, -1)
+
     srow, weight_q, refit_metrics = _refit_finished(
         weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8, rotation_out=rotation[1],
-        decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
+        decode=decode)
+    del unscaled
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)

@@ -215,12 +215,23 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
             del weight, raw_hessian
             continue
         entries, staged = [], []
+        previous = None
         while chunk:
             weight, raw_hessian = chunk.pop(0)
             working, raw, args, *meta = _projection_inputs(weight, raw_hessian, **arguments)
+            # Gate and up projections often share the same capture. Within
+            # this call their sign streams, damping and rotation are equal.
+            # Pair only adjacent uses to keep temporary factor ownership bounded.
+            if codebook == "fitq" and not fitq_input_scales and raw["H"].is_cuda:
+                if raw_hessian is previous:
+                    entries[-1][1]["_fitq_pair"] = raw["_fitq_pair"] = {}
+                    previous = None
+                else:
+                    previous = raw_hessian
             entries.append((working, raw, args))
             staged.append((args, *meta))
             del weight, raw_hessian, working, raw
+        del previous
         # The quantizer clears ``entries`` as it takes each one: no staged copy outlives its turn.
         quantized = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
         for index, (_, _, packed) in enumerate(quantized):

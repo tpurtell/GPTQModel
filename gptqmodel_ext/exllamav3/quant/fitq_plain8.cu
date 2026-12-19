@@ -3,7 +3,7 @@
 //
 // The Python loop issues ~10 small launches per input column (2048 columns per projection: ~20k launches),
 // which on a launch-bound host costs seconds per matrix. Rows are independent inside a lazy block (the block
-// update reads only the row's own values and U), so one thread runs one row's whole block. Every arithmetic
+// update reads only the row's own values and U), so one warp runs one row's whole block. Every arithmetic
 // step is the IEEE single-precision operation PyTorch performs for the same expression, with explicit
 // round-to-nearest intrinsics so nothing is contracted into an FMA:
 //   torch.round(w / s) + 128      -> __fadd_rn(rintf(__fdiv_rn(w, s)), 128)
@@ -24,37 +24,60 @@
 
 namespace {
 
-constexpr int PLAIN8_ROWS = 64;       // rows per CTA, one thread each
+constexpr int PLAIN8_ROWS = 4;        // rows per CTA, one warp each
 constexpr int PLAIN8_MAX_BLOCK = 128; // widest lazy block
 
-__global__ void __launch_bounds__(PLAIN8_ROWS) fitq_plain8_block_kernel(
+template<bool Full>
+__global__ void fitq_plain8_block_kernel(
     const float* __restrict__ W, const float* __restrict__ s, const float* __restrict__ U,
     int64_t u_row, int64_t u_col, uint8_t* __restrict__ u8, float* __restrict__ Q, float* __restrict__ E,
     int rows, int cols, int i1, int width, bool has_u)
 {
-    // Column-major per CTA ([column][row]) so a warp's rows hit distinct banks.
-    __shared__ float w1[PLAIN8_MAX_BLOCK * PLAIN8_ROWS];
-    const int t = threadIdx.x;
-    const int r = blockIdx.x * PLAIN8_ROWS + t;
+    constexpr int parts = PLAIN8_MAX_BLOCK / 32;
+    const int lane = threadIdx.x % 32;
+    const int r = blockIdx.x * PLAIN8_ROWS + threadIdx.x / 32;
     if (r >= rows) return;
-    const int64_t row = (int64_t) r * cols;
-    for (int c = 0; c < width; ++c) w1[c * PLAIN8_ROWS + t] = W[row + i1 + c];
+    const int64_t row = (int64_t) r * cols + i1;
     const float sr = s[r];
-    for (int j = 0; j < width; ++j)
-    {
-        const float wb = w1[j * PLAIN8_ROWS + t];
-        float u = __fadd_rn(rintf(__fdiv_rn(wb, sr)), 128.0f);
-        if (!isnan(u)) u = fminf(fmaxf(u, 1.0f), 255.0f);
-        const float qb = __fmul_rn(sr, __fsub_rn(u, 128.0f));
-        u8[row + i1 + j] = (uint8_t) u;
-        Q[row + i1 + j] = qb;
-        if (has_u)
-        {
-            const float* urow = U + (int64_t) (i1 + j) * u_row + (int64_t) i1 * u_col;
-            const float e = __fdiv_rn(__fsub_rn(wb, qb), urow[j * u_col]);
-            for (int c = j + 1; c < width; ++c)
-                w1[c * PLAIN8_ROWS + t] = __fsub_rn(w1[c * PLAIN8_ROWS + t], __fmul_rn(e, urow[c * u_col]));
-            E[(int64_t) r * width + j] = e;
+    // Keep four columns per lane live. Broadcast the next pivot to the row,
+    // then apply exactly one rounded rank-one update to every later column.
+    float w[parts];
+    #pragma unroll
+    for (int p = 0; p < parts; ++p) {
+        const int c = 32 * p + lane;
+        w[p] = Full || c < width ? W[row + c] : 0.0f;
+    }
+    #pragma unroll
+    for (int p = 0; p < parts; ++p) {
+        float out_u = 0, out_q = 0, out_e = 0;
+        #pragma unroll 1
+        for (int l = 0; l < 32 && (Full || 32 * p + l < width); ++l) {
+            const int j = 32 * p + l;
+            const float wb = __shfl_sync(0xffffffff, w[p], l);
+            float u = __fadd_rn(rintf(__fdiv_rn(wb, sr)), 128.0f);
+            if (!isnan(u)) u = fminf(fmaxf(u, 1.0f), 255.0f);
+            const float qb = __fmul_rn(sr, __fsub_rn(u, 128.0f));
+            if (lane == l) {
+                out_u = u;
+                out_q = qb;
+            }
+            if (has_u) {
+                const float* urow = U + (int64_t) (i1 + j) * u_row + (int64_t) i1 * u_col;
+                const float e = __fdiv_rn(__fsub_rn(wb, qb), urow[j * u_col]);
+                if (lane == l) out_e = e;
+                #pragma unroll
+                for (int k = p; k < parts; ++k) {
+                    const int c = 32 * k + lane;
+                    if (c > j && (Full || c < width))
+                        w[k] = __fsub_rn(w[k], __fmul_rn(e, urow[c * u_col]));
+                }
+            }
+        }
+        const int c = 32 * p + lane;
+        if (Full || c < width) {
+            u8[row + c] = (uint8_t) out_u;
+            Q[row + c] = out_q;
+            if (has_u) E[(int64_t) r * width + c] = out_e;
         }
     }
 }
@@ -95,7 +118,8 @@ void fitq_plain8_block(
     const at::cuda::OptionalCUDAGuard guard(W.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int grid = (int) ((rows + PLAIN8_ROWS - 1) / PLAIN8_ROWS);
-    fitq_plain8_block_kernel<<<grid, PLAIN8_ROWS, 0, stream>>>(
+    auto kernel = width == PLAIN8_MAX_BLOCK ? fitq_plain8_block_kernel<true> : fitq_plain8_block_kernel<false>;
+    kernel<<<grid, PLAIN8_ROWS * 32, 0, stream>>>(
         W.data_ptr<float>(), s.data_ptr<float>(), has_u ? U.data_ptr<float>() : nullptr,
         has_u ? U.stride(0) : 0, has_u ? U.stride(1) : 0, u8.data_ptr<uint8_t>(), Q.data_ptr<float>(), has_u ? E.data_ptr<float>() : nullptr,
         (int) rows, (int) cols, (int) i1, (int) width, has_u);
