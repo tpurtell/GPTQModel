@@ -1525,7 +1525,7 @@ __device__ __noinline__ void dedup_large_step_split_fast() {
         }
         if (!local_ht_ovf) sf_smem_red_min_u32(&ht_uc[slot], cl.x);
       }
-      if (__any_sync(FULL, local_ht_ovf)) { if (sf_elect_one()) F->tile_ok = 0; }
+      if (__any_sync(FULL, local_ht_ovf)) { if (sf_elect_one()) atomicExch(&F->tile_ok, 0); }
       __syncthreads();
       if (!F->tile_ok) return;
 
@@ -2609,15 +2609,15 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
         const float sr = __ldg(&io.srow[col]);
         const float xv = (__ldg(&io.b_w[idx]) + __ldg(&io.comp[idx])) / sr;
         x_local[p] = xv;
-        if (!isfinite(xv)) F->bad_nf = 1;
-        else if (fabsf(xv) > X_LIMIT) F->bad_x = 1;
+        if (!isfinite(xv)) atomicExch(&F->bad_nf, 1);
+        else if (fabsf(xv) > X_LIMIT) atomicExch(&F->bad_x, 1);
       }
     } else {
       const float* const xp = F->x_tile;
       if (tid < 256) {
         const float xv = __ldg(&xp[tid]);
-        if (!isfinite(xv)) F->bad_nf = 1;
-        else if (fabsf(xv) > X_LIMIT) F->bad_x = 1;
+        if (!isfinite(xv)) atomicExch(&F->bad_nf, 1);
+        else if (fabsf(xv) > X_LIMIT) atomicExch(&F->bad_x, 1);
       }
     }
     __syncthreads();
@@ -2691,8 +2691,9 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
           io.diff_out[idx] = __fsub_rn(__ldg(&io.b_w[idx]), bq);
         }
       }
-      __syncthreads();
     }
+    // Finish every warp's tile_ok read before the leader resets the shared flags.
+    __syncthreads();
   }
 }
 
