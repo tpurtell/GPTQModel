@@ -404,7 +404,8 @@ SROW_RULE = ("`fitq_srow` must be fp32 [out] of finite normal values > 0 (FITQ 2
 # The least stored row scale by dtype: FP32 scales are normal (FITQ 2.0); FP16 ones only positive (as written then).
 SROW_LEAST = {torch.float32: FP32_NORMAL_MIN, torch.float16: 2.0 ** -24}
 FORMAT_1_REFUSED = ("this is FITQ format 1 (flat sign records, no rotation record: FITQ 1.0 and every package without "
-                    "`fitq_format`), which is not read here; only format 2 is")
+                    "`fitq_format`), which is not read here; only block-shaped sign records with a rotation record are "
+                    "(format 2 with fp16 row scales, format 3 with fp32 ones)")
 
 
 def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = False, declared: str | None = None,
@@ -1254,8 +1255,10 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
         num = (qH.double() * W_ref.double()).sum(dim=1, keepdim=True)
         den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
         valid = (den > 0) & (num > 0)
+        # FITQ 2.0 `Plain8Quantizer.ldlq` (fp32_scales): the FP64 optimum rounded to FP32, its ratio to the old scale
+        # (FP32) limited to the refit range, times the old scale (FP32).
         raw = torch.where(valid, (num / den.clamp_min(1e-30)).float(), s)
-        s_cand = s * (raw / s).clamp(*REFIT_FACTOR)
+        s_cand = torch.where(s > 0, s * (raw / s.clamp_min(1e-30)).clamp(*REFIT_FACTOR), s)
         ok = valid & torch.isfinite(s_cand) & (s_cand >= FP32_NORMAL_MIN)
         delta = (s_cand.double() - s.double()) * ((s_cand.double() + s.double()) * den - 2.0 * num)
         s = torch.where(ok & (delta <= 0.0), s_cand, s)

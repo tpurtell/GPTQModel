@@ -21,7 +21,7 @@ from ..utils.env import env_flag
 from ..utils.logger import setup_logger
 from ..utils.torch import TORCH_HAS_COMPILE, torch_compile
 from ..exllamav3.modules.quant.exl3_lib.codebooks import get_codebook
-from .exllamav3 import _torch_dtype, exl3_buffer_names, stored_codebook
+from .exllamav3 import _torch_dtype, apply_keeping_row_scales, exl3_buffer_names, stored_codebook
 
 
 log = setup_logger()
@@ -720,7 +720,7 @@ class ExllamaV3TorchLinear(nn.Module):
         self.optimized = False
 
     def _apply(self, fn, recurse=True):
-        result = super()._apply(fn, recurse=recurse)
+        result = apply_keeping_row_scales(self, super()._apply, fn, recurse)
         self._invalidate_compiled()
         return result
 

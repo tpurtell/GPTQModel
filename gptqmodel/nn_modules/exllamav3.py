@@ -35,6 +35,18 @@ def exl3_buffer_names() -> tuple[str, ...]:
     return ("trellis", "suh", "svh", "su", "sv", "bias", *codebook_tensor_suffixes())
 
 
+def apply_keeping_row_scales(module: nn.Module, apply, fn, recurse):
+    """``nn.Module._apply`` that moves a FITQ ``fitq_srow`` but never changes its dtype: the row scales are FP32 in the
+    format (FP16 in packages encoded before FITQ 2.0), and a model-wide ``.half()`` or ``.to(bfloat16)`` would round
+    them to values no encoder wrote."""
+    srow = module._buffers.get("fitq_srow")
+    result = apply(fn, recurse=recurse)
+    moved = module._buffers.get("fitq_srow")
+    if srow is not None and moved is not None and moved.dtype != srow.dtype:
+        module._buffers["fitq_srow"] = srow.to(device=moved.device)
+    return result
+
+
 def stored_codebook(module: nn.Module) -> Codebook:
     """The codebook of a module's stored buffers: the one whose marker or extra
     tensors it holds (3INST when it holds none). Buffers of two codebooks are
@@ -350,12 +362,7 @@ class ExllamaV3Linear(nn.Module):
 
     def _apply(self, fn, recurse=True):
         self._drop_inner()
-        # FITQ row scales are FP32 in the format: a model-wide cast moves them but never rounds them.
-        srow = self._buffers.get("fitq_srow")
-        result = super()._apply(fn, recurse=recurse)
-        moved = self._buffers.get("fitq_srow")
-        if srow is not None and moved is not None and moved.dtype != srow.dtype:
-            self._buffers["fitq_srow"] = srow.to(device=moved.device)
+        result = apply_keeping_row_scales(self, super()._apply, fn, recurse)
         self._coerce_buffer_dtypes()
         return result
 

@@ -209,6 +209,13 @@ def test_plain8_matches_fitq_quantizer():
     assert s.dtype == torch.float32 and torch.equal(s, _arr(g["ldlq_s_f32_b64"], np.float32))
     assert torch.equal(q.T, _arr(g["ldlq_q_f32_b64"], np.float32, (n_out, n_in)))
     assert float(s[5]) == F.SCALE_FLOOR and bool((u.T[5] == 128).all())   # all-zero row: floor scale, code 0
+    # Row scales below 1e-30: FITQ 2.0 limits the ratio of the optimum to max(s, 1e-30), so these rows keep their scale.
+    tiny = GOLD["plain8_tiny"]
+    q, u, s = F.ldlq_plain8((W * 2.0 ** -110).T.contiguous(), Hd, H_refit=H)
+    assert int((s < 1e-30).sum()) == n_out - 1 and bool((s >= F.FP32_NORMAL_MIN).all())
+    assert torch.equal(u.T, _arr(tiny["ldlq_u8_b64"], np.uint8, (n_out, n_in)))
+    assert torch.equal(s, _arr(tiny["ldlq_s_f32_b64"], np.float32))
+    assert torch.equal(q.T, _arr(tiny["ldlq_q_f32_b64"], np.float32, (n_out, n_in)))
 
 
 def _synthetic(seed=0, n=256, rows=4096):
@@ -285,18 +292,24 @@ def test_every_fitq_code_stores_fp32_row_scales(code):
         F.validate_fitq_tensors(dict(packed, fitq_srow=srow.bfloat16()))
 
 
-def test_a_model_cast_keeps_the_fp32_row_scales():
+@pytest.mark.parametrize("kind", ["native", "torch"])
+def test_a_model_cast_keeps_the_fp32_row_scales(kind):
+    """``.half()``, ``.to(bfloat16)`` and ``.float()`` on either module class move the row scales but never round them."""
     from gptqmodel.nn_modules.exllamav3 import ExllamaV3Linear
+    from gptqmodel.nn_modules.exllamav3_torch import ExllamaV3TorchLinear
 
+    cls = {"native": ExllamaV3Linear, "torch": ExllamaV3TorchLinear}[kind]
     packed = _packed(4)
-    layer = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p", tensors=packed)
-    for cast in (torch.float16, torch.bfloat16):
-        layer = layer.to(cast)
-        assert torch.equal(layer.fitq_srow, packed["fitq_srow"]) and layer.suh.dtype == torch.float16
+    assert packed["fitq_srow"].dtype == torch.float32
+    assert not torch.equal(packed["fitq_srow"].half().float(), packed["fitq_srow"])    # FP16 would round them
+    layer = cls.from_tensors(in_features=128, out_features=128, name="p", tensors=packed)
+    for cast in (lambda m: m.half(), lambda m: m.to(torch.bfloat16), lambda m: m.float(), lambda m: m.to(torch.float16)):
+        layer = cast(layer)
+        assert layer.fitq_srow.dtype == torch.float32 and torch.equal(layer.fitq_srow, packed["fitq_srow"])
     F.validate_fitq_tensors(dict(layer.named_buffers()))
-    old = ExllamaV3Linear.from_tensors(in_features=128, out_features=128, name="p",
-                                       tensors=dict(packed, fitq_srow=packed["fitq_srow"].half()))
-    assert old.to(torch.bfloat16).fitq_srow.dtype == torch.float16      # an FP16 package keeps its FP16 scales
+    old = cls.from_tensors(in_features=128, out_features=128, name="p",
+                           tensors=dict(packed, fitq_srow=packed["fitq_srow"].half()))
+    assert old.to(torch.bfloat16).float().fitq_srow.dtype == torch.float16      # an FP16 package keeps its FP16 scales
 
 
 def _packed(bits, seed=3):

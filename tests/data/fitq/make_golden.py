@@ -85,6 +85,12 @@ def main():
         "round_u8_b64": b64(q0._u8), "round_s_f32_b64": b64(q0.s.float()), "round_q_f32_b64": b64(Q0),
         "ldlq_u8_b64": b64(q1._u8), "ldlq_s_f32_b64": b64(q1.s.float()), "ldlq_q_f32_b64": b64(Q1),
     }
+    # The same matrix times 2^-110: all row scales but the zero row's lie below 1e-30, where FITQ 2.0's refit takes its
+    # ratio to the old scale against 1e-30 (`s_old.clamp_min(1e-30)`).
+    q2 = Plain8Quantizer("gold", fp32_scales=True)
+    Q2 = ldlq(W * 2.0 ** -110, H, q2, damp=damp, lazy=128, what="gold")
+    gold["plain8_tiny"] = {"scale": "2^-110", "ldlq_u8_b64": b64(q2._u8), "ldlq_s_f32_b64": b64(q2.s.float()),
+                           "ldlq_q_f32_b64": b64(Q2)}
     Path(a.out).write_text(json.dumps(gold, indent=1) + "\n")
     print("wrote", a.out)
 

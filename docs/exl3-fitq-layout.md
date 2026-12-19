@@ -376,8 +376,11 @@ not part of this format.
   `(q H w) / (q H q)` is evaluated in FP64, limited to 0.8 to 1.25 (a guard that rarely acts), the new scale
   `fp32(s * factor)` must be a finite normal FP32, and a column takes it only where it lowers the weighted error.
 - `fitq_srow` for `plain8`: `fp32(absmax / 127)` per output column of `Wr` (same floor), then FITQ 2.0's closed-form
-  Hessian-weighted refit on the fixed codes: `fp32((q H w) / (q H q))`, limited to 0.8 to 1.25 times the old scale in
-  FP32, kept only where it is a finite normal FP32 and does not raise the weighted error.
+  Hessian-weighted refit on the fixed codes, in FITQ 2.0's FP32 steps (`Plain8Quantizer` with FP32 scales):
+  `raw = fp32((q H w) / (q H q))` (sums in FP64), `s' = fl32(s * clamp(fl32(raw / max(s, 1e-30)), 0.8, 1.25))` (two
+  FP32 roundings, unlike the trellis refit's one; below 1e-30 the ratio is taken against 1e-30, as in FITQ 2.0), kept
+  only where `s'` is a finite normal FP32 and does not raise the weighted error. A non-positive `q H w` or `q H q`
+  keeps `s`.
 - Rounding for `t4` / `t6` / `q4k6`: our block LDLQ (16 input features per block, last block first, the
   Hadamard-conjugated calibration Hessian with our `sigma_reg`), unchanged from MCG / MUL1. The tile encoder is
   FITQ's split-trellis beam Viterbi (vendored `pmsplit.cu`, Apache-2.0; `keep` = 1024 by default, tail-biting in

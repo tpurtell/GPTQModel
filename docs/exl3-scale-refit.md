@@ -60,7 +60,8 @@ lowers its column's error to a value not below zero; this is FITQ 2.0's FP32 ref
 The columns are independent, so one pass is enough. Padded or dead outputs couple the columns, so
 for such a matrix the new scales are kept only if they also strictly lower the error of the delivered outputs. Every FITQ code goes through the one finish step,
 `fitq._fitq_finish`, after every LDLQ variant, so batched and single-matrix calls agree; plain8 refits inside its own
-LDLQ, with the same factor limits and FP32 rounding (FITQ 2.0 `Plain8Quantizer` with FP32 scales). FITQ refuses `refit_scales` and `plain_scales`.
+LDLQ, with the same factor limits in FITQ 2.0 `Plain8Quantizer`'s FP32 steps: the optimum rounded to FP32, its ratio to
+the old scale and the product each rounded in FP32 (`docs/exl3-fitq-layout.md` section 5). FITQ refuses `refit_scales` and `plain_scales`.
 
 ## Metrics and identity
 
