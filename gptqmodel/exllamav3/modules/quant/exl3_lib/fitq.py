@@ -1105,6 +1105,12 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
             or any(L is None for L in Ls) or len(Ls) != count or device.type != "cuda"
             or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128):
         raise ValueError("batched FITQ LDLQ needs CUDA matrices of one geometry, each with its L")
+    if code in (T4, Q4K6) and keep == 1024:
+        results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
+        if results is None:
+            return None
+        return [(q, _words_to_trellis(interleave_words(states_to_fitq_words(states, code), code)), srow)
+                for q, states, srow in results]
     tn, buf_k = n // 16, 128
     ext = _ext()
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]

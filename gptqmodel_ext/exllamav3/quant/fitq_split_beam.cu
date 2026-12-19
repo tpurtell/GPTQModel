@@ -87,8 +87,16 @@ static __device__ const uint8_t c_sym_rank_q3[4][256] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 2, 1, 0, 0, 3, 0, 1, 1, 1, 0, 2, 1, 0, 1, 1, 1, 2, 1, 2, 0, 3, 0, 2, 1, 1, 4, 3, 3, 0, 2, 1, 0, 2, 1, 2, 0, 2, 2, 1, 3, 1, 4, 2, 4, 1, 2, 0, 5, 4, 1, 3, 2, 1, 3, 2, 3, 1, 3, 1, 3, 4, 2, 5, 4, 6, 2, 3, 5, 0, 0, 2, 4, 3, 2, 2, 2, 0, 2, 4, 3, 5, 5, 2, 3, 6, 0, 3, 4, 6, 1, 2, 3, 0, 4, 3, 3, 4, 4, 3, 4, 5, 2, 6, 3, 6, 7, 7, 4, 1, 7, 2, 3, 4, 1, 5, 5, 4, 3, 5, 2, 5, 6, 6, 8, 3, 7, 0, 9, 5, 2, 8, 7, 4, 5, 2, 6, 6, 5, 5, 7, 4, 5, 7, 8, 10, 4, 8, 8, 0, 0, 3, 9, 8, 5, 5, 6, 1, 7, 6, 7, 9, 5, 6, 8, 10, 0, 5, 9, 9, 1, 4, 4, 1, 9, 6, 6, 8, 7, 8, 6, 9, 1, 6, 7, 9, 0, 7, 6, 4, 10, 2, 5, 7, 2, 10, 6, 8, 3, 8, 4, 7, 10, 9, 8, 6, 10, 1, 3, 7, 5, 11, 11, 6, 5, 10, 11, 7, 9, 11, 10, 9, 7, 11, 11, 9, 7, 11, 11, 4},
 };
 
+#include "fitq_q4_tables.cuh"
+
 template <int QMODE>
 struct QTraits;
+
+template <>
+struct QTraits<4> {
+  static constexpr int CMAX = 60;
+  static constexpr int NC = 61;
+};
 
 template <>
 struct QTraits<2> {
@@ -122,18 +130,21 @@ __device__ __forceinline__ uint32_t pair_weight_q(int c0, int c1) {
 template <int QMODE>
 __device__ __forceinline__ int c0_cnt_q(int ph, int c0) {
   if constexpr (QMODE == 2) return (int)__ldg(&c_c0_cnt_q2[ph][c0]);
+  else if constexpr (QMODE == 4) return (int)__ldg(&c_c0_cnt_q4[ph][c0]);
   else return (int)__ldg(&c_c0_cnt_q3[ph][c0]);
 }
 
 template <int QMODE>
 __device__ __forceinline__ int sym_c0_q(int ph, int s) {
   if constexpr (QMODE == 2) return (int)__ldg(&c_sym_c0_q2[ph][s]);
+  else if constexpr (QMODE == 4) return (int)__ldg(&c_sym_c0_q4[ph][s]);
   else return (int)__ldg(&c_sym_c0_q3[ph][s]);
 }
 
 template <int QMODE>
 __device__ __forceinline__ int sym_rank_q(int ph, int s) {
   if constexpr (QMODE == 2) return (int)__ldg(&c_sym_rank_q2[ph][s]);
+  else if constexpr (QMODE == 4) return (int)__ldg(&c_sym_rank_q4[ph][s]);
   else return (int)__ldg(&c_sym_rank_q3[ph][s]);
 }
 
@@ -1748,21 +1759,21 @@ static void dispatch_split_one(
 
 #include "fitq_split_fast.cuh"
 
-template <int QMODE, bool BIMODAL, bool LDLQ_MODE>
+template <int QMODE, int SCREEN, bool LDLQ_MODE>
 static void dispatch_split_fast_one(
     int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
     SplitBeamWorkspace& ws,
     const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
     int B, int K, int out_dim, const SplitBeamArgs& a,
     int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
-  constexpr int HT_N = (QMODE == 2) ? 1536 : 1408;
+  constexpr int HT_N = (QMODE == 2) ? 1536 : (QMODE == 4 ? 1344 : 1408);
   constexpr int BUF_UNIQ = 4480;
   constexpr int NT = 320;
   constexpr int NSP = 8;
   constexpr int MIN_BLKS = 3;
   using L = split_fast::LaySplitFast<QMODE, HT_N, BUF_UNIQ, NT>;
   constexpr int smem = L::total;
-  auto kern = split_fast::split_fast_kern<QMODE, BIMODAL, LDLQ_MODE, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  auto kern = split_fast::split_fast_kern<QMODE, SCREEN, LDLQ_MODE, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
   const int active_blks = configure_split_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
   const int nres = max(1, di.sm_count * active_blks);
   const bool persistent = (B > nres);
@@ -1814,6 +1825,15 @@ static void dispatch_split_qmode(
     const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
     int B, int n, int K, int out_dim, const SplitBeamArgs& a,
     int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
+  if constexpr (QMODE == 3) {
+    if (n == 64 && K == 1024 && ((a.f_bits == 3 && a.sc == 4 && a.delta == 7) ||
+                                 (a.f_bits == 2 && a.sc == 1 && a.delta == 4))) {
+      dispatch_split_fast_one<QMODE, 2, LDLQ_MODE>(
+          dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+          states_p, bq_p, diff_p, status_acc_p);
+      return;
+    }
+  }
   if (n == 64 && K <= 2048 && a.f_bits <= 1) {
     if (a.f_bits == 1 && a.delta > 0) {
       dispatch_split_fast_one<QMODE, true, LDLQ_MODE>(
@@ -1854,7 +1874,11 @@ static bool launch_split_best(
   SplitBeamArgs a = make_split_args(qmode, f_bits, sc, delta, fv, centre, unit, 1.30f);
   if (!a.is_std_fv) return false;
   const SplitDevInfo di = get_split_dev_info(dev);
-  if (qmode == 2) {
+  if (qmode == 4) {
+    dispatch_split_fast_one<4, 2, LDLQ_MODE>(
+        dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+        states_p, bq_p, diff_p, status_acc_p);
+  } else if (qmode == 2) {
     dispatch_split_qmode<2, LDLQ_MODE>(
         dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
         states_p, bq_p, diff_p, status_acc_p);
@@ -1886,7 +1910,9 @@ std::vector<at::Tensor> fitq_split_encode_tiles(
               "fitq_split_encode_tiles: n must be a multiple of 4 in 8..64");
   const int B = static_cast<int>(X.size(0));
   const int n = static_cast<int>(X.size(1));
-  TORCH_CHECK(qmode == 2 || qmode == 3, "fitq_split_encode_tiles: qmode must be 2 (Q2) or 3 (Q3)");
+  TORCH_CHECK(qmode == 2 || qmode == 3 ||
+              (qmode == 4 && n == 64 && K == 1024 && f_bits == 4 && sc == 3 && delta == 4),
+              "fitq_split_encode_tiles: expected Q2, Q3 or Q4K6 with 64 steps and keep 1024");
   TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq_split_encode_tiles: f_bits must be in 0..4");
   TORCH_CHECK(sc >= 1 && delta >= 0, "fitq_split_encode_tiles: sc must be >= 1 and delta >= 0");
   TORCH_CHECK(std::isfinite(centre) && std::isfinite(unit) && unit > 0.0,
@@ -1970,7 +1996,9 @@ void fitq_split_encode_ldlq_block(
   TORCH_CHECK(status_acc.is_cuda() && status_acc.device() == b_w.device() && status_acc.dtype() == torch::kInt32
                   && status_acc.is_contiguous() && status_acc.numel() >= 1,
               "fitq_split_encode_ldlq_block: bad status_acc");
-  TORCH_CHECK(qmode == 2 || qmode == 3, "fitq_split_encode_ldlq_block: qmode must be 2 (Q2) or 3 (Q3)");
+  TORCH_CHECK(qmode == 2 || qmode == 3 ||
+              (qmode == 4 && K == 1024 && f_bits == 4 && sc == 3 && delta == 4),
+              "fitq_split_encode_ldlq_block: expected Q2, Q3 or Q4K6 with 64 steps and keep 1024");
   TORCH_CHECK(K >= 1 && K <= 2048 && f_bits >= 0 && f_bits <= 4,
               "fitq_split_encode_ldlq_block: bad K or f_bits");
   TORCH_CHECK(sc >= 1 && delta >= 0, "fitq_split_encode_ldlq_block: sc must be >= 1 and delta >= 0");

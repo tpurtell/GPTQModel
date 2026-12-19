@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Stage 2 SM120 Zero-Ring Supernova + Folded-Bimodal DP4A fast path for
-// FITQ Q2 / Q3 split-trellis encoders (n = 64, K <= 2048, f_bits in {0, 1}).
+// FITQ Q2 / Q3 split-trellis encoders (n = 64, K <= 2048, f_bits in 0..3).
 //
 // Key architectural features:
 // - <= 32,768 B SMEM -> 3 active CTAs/SM on 99 KiB SMEM GPUs (NT = 320, 10 warps).
 // - Zero-multiply inner loop: precomputes ro_sc (sym*K0p[, sym*K1p]) and parent hi once.
 // - Generalized 1-instruction DP4A screen for BOTH 2-bit and 3-bit:
 //     * Q2 (0..30): S = 4 -> 4c in 0..120; Q3 (0..45): S = 2 -> 2c in 0..90.
-//     * 2-bit (BIMODAL=false): SWAR signed diff d = (S*c - q) in [-127, +120], 1 dp4a.s32.s32.
-//     * 3-bit (BIMODAL=true):  SWAR folded bimodal |S*c - q| - r in [-127, +127], 1 dp4a.s32.s32.
+//     * 2-bit (SCREEN=0): SWAR signed diff d = (S*c - q) in [-127, +120], 1 dp4a.s32.s32.
+//     * 3-bit (SCREEN=1):  SWAR folded bimodal |S*c - q| - r in [-127, +127], 1 dp4a.s32.s32.
 //     * 100% sound per-T exact slack_v over {c : tab_err[v][c] <= e_lim_v} (zero false negatives).
 // - SMEM-resident tab_err[4][CSTRIDE] for exact 2x-ILP flush_err4m_2x (3 LDS + 4 FADD, bit-exact).
 // - 32-bin 8-warp 16-tap tree predict_T overlapped with ro/ro_sc/e0s scatter.
@@ -126,26 +126,38 @@ template <>
 struct RoScType<2> { using T = uint32_t; };
 template <>
 struct RoScType<3> { using T = uint2; };
+template <>
+struct RoScType<4> { using T = uint2; };
 
 template <int QMODE>
 __device__ __forceinline__ uint32_t sf_coarse_from_ab(uint32_t r0, uint32_t r1) {
   const uint32_t h0 = (r0 >> 4) & 0x0F0F0F0Fu;
   uint32_t c = r0 - 15u * h0;
-  if constexpr (QMODE == 3) {
+  if constexpr (QMODE == 4) {
+    c += r1 - 15u * ((r1 >> 4) & 0x0F0F0F0Fu);
+  } else if constexpr (QMODE == 3) {
     c += (r1 & 0x0F0F0F0Fu);
   }
   return c;
 }
 
-template <int QMODE, bool BIMODAL>
+template <int QMODE, int SCREEN>
 __device__ __forceinline__ int sf_dp4a_eval(
     uint32_t r0, uint32_t r1, uint32_t bias_minus_q, uint32_t bias_minus_r, int neg_thr) {
   const uint32_t c = sf_coarse_from_ab<QMODE>(r0, r1);
   const uint32_t w = (QMODE == 2) ? (c << 2) : (c << 1);
   const uint32_t u = w + bias_minus_q;  // per byte: w_v - q_v + 128 in [1, 248], bit 7 == (w_v >= q_v)
   uint32_t err_b;
-  if constexpr (!BIMODAL) {
+  if constexpr (!SCREEN) {
     err_b = u ^ 0x80808080u;
+  } else if constexpr (SCREEN == 2) {
+    // Distance to a closed interval of coarse values. Bias the two
+    // subtractions by 128 to avoid cross-byte borrows, then use each high
+    // bit to mask out negative distances. At most one side is positive.
+    const uint32_t lo = bias_minus_r - w;
+    const uint32_t a = u & 0x80808080u;
+    const uint32_t b = lo & 0x80808080u;
+    err_b = (u & (a - (a >> 7))) | (lo & (b - (b >> 7)));
   } else {
     // SWAR folded bimodal signed error |w_v - q_v| - r_v in [-127, +127] directly from u (saves 1 LOP3):
     //   pos byte (u_7=1): sb=0, s1=0, m_lo=0x00 -> dm = u & 0x7F = |d_v|
@@ -182,7 +194,7 @@ template <int QMODE>
 struct alignas(16) FixedSplitFast {
   static constexpr int CMAX = QTraits<QMODE>::CMAX;
   static constexpr int NC = QTraits<QMODE>::NC;
-  static constexpr int CSTRIDE = (QMODE == 2) ? 32 : 48;
+  static constexpr int CSTRIDE = QMODE * 16;
 
   // Per-CTA pointers (64 B)
   const float* x_tile;
@@ -249,7 +261,7 @@ struct LaySplitFast {
   static constexpr int S_SCALE = (QMODE == 2) ? 4 : 2;
   static constexpr int CMAX = QTraits<QMODE>::CMAX;
   static constexpr int NC = QTraits<QMODE>::NC;
-  static constexpr int CSTRIDE = (QMODE == 2) ? 32 : 48;
+  static constexpr int CSTRIDE = QMODE * 16;
   using RoScT = typename RoScType<QMODE>::T;
 
   static_assert((HT_N & 3) == 0, "HT_N must be a multiple of 4 for uint4 zeroing");
@@ -324,7 +336,7 @@ struct LaySplitFast {
 // Exact per-T sound DP4A slack computed by one warp (32 lanes, zero extra __syncthreads).
 // Guarantees: for every (c0..c3) with exact cost < T,
 //   sum_v I_v(c_v) < __fadd_ru(__fmul_ru(__fsub_ru(T, M), dp_A_mul), dp_slack_sum).
-template <int QMODE, bool BIMODAL>
+template <int QMODE, int SCREEN>
 __device__ __forceinline__ void sf_compute_dp_slack_warp(FixedSplitFast<QMODE>* const F, float T, int lane) {
   constexpr int CMAX = QTraits<QMODE>::CMAX;
   constexpr int S = (QMODE == 2) ? 4 : 2;
@@ -352,7 +364,8 @@ __device__ __forceinline__ void sf_compute_dp_slack_warp(FixedSplitFast<QMODE>* 
       const float ev = F->tab_err[v][lane];
       if (ev <= e_lim_v) {
         int d = S * lane - qv;
-        if constexpr (BIMODAL) d = (d < 0 ? -d : d) - rv;
+        if constexpr (SCREEN == 1) d = (d < 0 ? -d : d) - rv;
+        if constexpr (SCREEN == 2) d = max(0, max(d, rv - S * lane));
         const float Ic = (float)(d * d);
         smax = fmaxf(smax, __fsub_ru(Ic, __fmul_rd(A, ev)));
       }
@@ -363,7 +376,8 @@ __device__ __forceinline__ void sf_compute_dp_slack_warp(FixedSplitFast<QMODE>* 
         const float ev = F->tab_err[v][c2];
         if (ev <= e_lim_v) {
           int d = S * c2 - qv;
-          if constexpr (BIMODAL) d = (d < 0 ? -d : d) - rv;
+          if constexpr (SCREEN == 1) d = (d < 0 ? -d : d) - rv;
+          if constexpr (SCREEN == 2) d = max(0, max(d, rv - S * c2));
           const float Ic = (float)(d * d);
           smax = fmaxf(smax, __fsub_ru(Ic, __fmul_rd(A, ev)));
         }
@@ -401,7 +415,7 @@ __device__ __forceinline__ int sf_dp4a_neg_thr(
   return -t;
 }
 
-template <int QMODE, bool BIMODAL>
+template <int QMODE, int SCREEN>
 __device__ __forceinline__ void sf_conv32_finish(
     FixedSplitFast<QMODE>* const F, float q, float target, float D, int try_idx, int lane, bool init_eval) {
   float acc = q;
@@ -413,7 +427,8 @@ __device__ __forceinline__ void sf_conv32_finish(
   // Lane 0 uses exact c_c0_cnt (sum = 256 = 2^8); lanes 1..3 use c_n (sum = 256 for Q2, 4096 for Q3).
   // Total weight = Kcur * 2^8 * (2^8)^3 = Kcur * 2^32 (Q2) or Kcur * 2^8 * (2^12)^3 = Kcur * 2^44 (Q3).
   // Actual transition count = Kcur * 256 -> scale factor = 2^24 (Q2) or 2^36 (Q3).
-  constexpr float THR_MUL = (QMODE == 2) ? 16777216.0f : 68719476736.0f;
+  // Q4 uses halved weights (sum 32776), i.e. approximately 2^45.
+  constexpr float THR_MUL = QMODE == 2 ? 0x1p24f : QMODE == 3 ? 0x1p36f : 0x1p45f;
   const float thr = target * THR_MUL;
   const unsigned hb = __ballot_sync(FULL, acc >= thr);
   const int k = hb ? (__ffs(hb) - 1) : 32;
@@ -466,11 +481,11 @@ __device__ __forceinline__ void sf_conv32_finish(
   done_T = __shfl_sync(FULL, done_T, 0);
   if (done_T) {
     T_out = __shfl_sync(FULL, T_out, 0);
-    sf_compute_dp_slack_warp<QMODE, BIMODAL>(F, T_out, lane);
+    sf_compute_dp_slack_warp<QMODE, SCREEN>(F, T_out, lane);
   }
 }
 
-template <int QMODE, bool BIMODAL>
+template <int QMODE, int SCREEN>
 __device__ __forceinline__ void sf_warp_conv32_1w(
     FixedSplitFast<QMODE>* const F, const int* __restrict__ pred_H,
     float target, float D, int try_idx, int lane) {
@@ -502,10 +517,10 @@ __device__ __forceinline__ void sf_warp_conv32_1w(
     const float b23 = __shfl_sync(FULL, h23, (lane - i) & 31);
     if (lane >= i) q = fmaf(ap, b23, q);
   }
-  sf_conv32_finish<QMODE, BIMODAL>(F, q, target, D, try_idx, lane, true);
+  sf_conv32_finish<QMODE, SCREEN>(F, q, target, D, try_idx, lane, true);
 }
 
-template <int QMODE, bool BIMODAL, int HT_N_V, int BUF_UNIQ_V, int NT>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT>
 __device__ __noinline__ void predict_T32_split_fast() {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   constexpr int NC = L::NC;
@@ -542,7 +557,7 @@ __device__ __noinline__ void predict_T32_split_fast() {
       if (fa < 32.0f) {
         const int w = (v == 0)
             ? c0_cnt_q<QMODE>(ph, c)
-            : (int)((QMODE == 2) ? __ldg(&c_n_q2[c]) : __ldg(&c_n_q3[c]));
+            : (QMODE == 2 ? __ldg(&c_n_q2[c]) : QMODE == 4 ? __ldg(&c_n4[c]) : __ldg(&c_n_q3[c]));
         if (w > 0) sf_smem_red_add_s32(&pred_H[v * 32 + ((fa > 0.0f) ? (int)fa : 0)], w);
       }
     }
@@ -561,7 +576,7 @@ __device__ __noinline__ void predict_T32_split_fast() {
       }
     }
     __syncthreads();
-    if (wid == 0) sf_warp_conv32_1w<QMODE, BIMODAL>(F, pred_H, target, D, tr, lane);
+    if (wid == 0) sf_warp_conv32_1w<QMODE, SCREEN>(F, pred_H, target, D, tr, lane);
     __syncthreads();
     if (!F->flag) return;
   }
@@ -578,7 +593,7 @@ __device__ __noinline__ void predict_T32_split_fast() {
 //   Phase 1: compute tab_err[4][NC] + per-lane emin + DP4A static params (q_pack, r_pack, A).
 //   Phase 2: wid 0 bitonic-sorts c0 (31 or 46 entries) + prefix scan; warps 1..9 fill pred_H.
 //   Phase 3: wid 0..1 scatter ro/ro_sc/e0s WHILE wid 2..9 run 8-warp conv32 + exact slack_sum(T).
-template <int QMODE, bool BIMODAL, int HT_N_V, int BUF_UNIQ_V, int NT>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT>
 __device__ __noinline__ void prepare_split_fast() {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   constexpr int CMAX = L::CMAX;
@@ -620,7 +635,7 @@ __device__ __noinline__ void prepare_split_fast() {
     float be = QINF;
     const int base_q = sc * c;
     #pragma unroll
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < (QMODE == 4 ? 16 : SCREEN == 2 ? 8 : 2); f++) {
       if (f < nf) {
         const float d = fmaf(-((float)(base_q + delta * f) - centre), unit, xv);
         const float e = d * d;
@@ -632,9 +647,9 @@ __device__ __noinline__ void prepare_split_fast() {
 
   if (tid == 256) {
     const float eff_u = unit * (float)sc;
-    const float r_sc = BIMODAL ? (0.5f * (float)(S * delta) / (float)sc) : 0.0f;
-    const int r_int = BIMODAL ? (int)rintf(r_sc) : 0;
-    const bool ok = (eff_u > 1e-6f) && (!BIMODAL || (r_int >= 0 && r_int <= 127)) &&
+    const float r_sc = SCREEN ? (0.5f * (float)(S * delta) / (float)sc) : 0.0f;
+    const int r_int = SCREEN ? (int)rintf(r_sc) : 0;
+    const bool ok = (eff_u > 1e-6f) && (!SCREEN || (r_int >= 0 && r_int <= 127)) &&
                     isfinite(x0) && isfinite(x1) && isfinite(x2) && isfinite(x3);
     if (ok) {
       const float inv_eu = 1.0f / eff_u;
@@ -646,7 +661,12 @@ __device__ __noinline__ void prepare_split_fast() {
       for (int v = 0; v < 4; v++) {
         const float cd_mid = fmaf(xv[v], inv_eu, mid_c);
         int qv, rv;
-        if constexpr (!BIMODAL) {
+        if constexpr (SCREEN == 2) {
+          // The exact slack calculation above uses these same integer
+          // endpoints, including any rounding and clamping error.
+          qv = (int)rintf(fminf(fmaxf(S * (cd_mid + r_c), 0.0f), 127.0f));
+          rv = (int)rintf(fminf(fmaxf(S * (cd_mid - r_c), 0.0f), 127.0f));
+        } else if constexpr (!SCREEN) {
           qv = (int)rintf(fminf(fmaxf((float)S * cd_mid, 0.0f), (float)(S * CMAX)));
           rv = 0;
         } else {
@@ -670,7 +690,7 @@ __device__ __noinline__ void prepare_split_fast() {
       F->dp_q_pack = qp;
       F->dp_bias_minus_q = 0x80808080u - qp;
       F->dp_r_pack = rp;
-      F->dp_bias_minus_r = 0x80808080u - rp;
+      F->dp_bias_minus_r = SCREEN == 2 ? 0x80808080u + rp : 0x80808080u - rp;
       F->dp_A = A;
       F->dp_A_mul = __fmul_ru(A, 1.00001f);
       F->dp4a_ok = 1;
@@ -760,7 +780,7 @@ __device__ __noinline__ void prepare_split_fast() {
       if (fa < 32.0f) {
         const int w = (v == 0)
             ? c0_cnt_q<QMODE>(ph, c)
-            : (int)((QMODE == 2) ? __ldg(&c_n_q2[c]) : __ldg(&c_n_q3[c]));
+            : (QMODE == 2 ? __ldg(&c_n_q2[c]) : QMODE == 4 ? __ldg(&c_n4[c]) : __ldg(&c_n_q3[c]));
         if (w > 0) sf_smem_red_add_s32(&pred_H[v * 32 + ((fa > 0.0f) ? (int)fa : 0)], w);
       }
     }
@@ -868,7 +888,7 @@ __device__ __noinline__ void prepare_split_fast() {
         const float s23 = cbuf[4 * 32 + lane] + cbuf[5 * 32 + lane];
         const float s45 = cbuf[6 * 32 + lane] + cbuf[7 * 32 + lane];
         const float s67 = cbuf[8 * 32 + lane] + cbuf[9 * 32 + lane];
-        sf_conv32_finish<QMODE, BIMODAL>(F, (s01 + s23) + (s45 + s67), ptarget, D0, 0, lane, true);
+        sf_conv32_finish<QMODE, SCREEN>(F, (s01 + s23) + (s45 + s67), ptarget, D0, 0, lane, true);
       }
     } else if (wid == 2 && lane == 0) {
       F->cnt = 0; F->next = 0; F->nraw = 0; F->p_ovf = 0; F->ecur = 0;
@@ -920,8 +940,8 @@ __device__ __noinline__ void flush_err4m_2x_split_fast(int q_off_words, int qn) 
   } else {
     const uint2 sc0 = L::ro_sc()[ki0];
     const uint2 sc1 = v1 ? L::ro_sc()[ki1] : sc0;
-    c0 = sf_coarse_from_ab<3>(sc0.x + g0 * K0p8, sc0.y + g0 * K1p8);
-    c1 = sf_coarse_from_ab<3>(sc1.x + g1 * K0p8, sc1.y + g1 * K1p8);
+    c0 = sf_coarse_from_ab<QMODE>(sc0.x + g0 * K0p8, sc0.y + g0 * K1p8);
+    c1 = sf_coarse_from_ab<QMODE>(sc1.x + g1 * K0p8, sc1.y + g1 * K1p8);
   }
 
   const float s0_01 = __fadd_rn(e0_0, F->tab_err[1][(c0 >> 8) & 0xFFu]);
@@ -954,7 +974,7 @@ __device__ __noinline__ void flush_err4m_2x_split_fast(int q_off_words, int qn) 
   }
 }
 
-template <int QMODE, bool BIMODAL, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP>
 __device__ __noinline__ void eval_hits_split_fast() {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   FixedSplitFast<QMODE>* const F = L::F();
@@ -973,7 +993,7 @@ __device__ __noinline__ void eval_hits_split_fast() {
     if (tid < 256) {
       const uint32_t s = (uint32_t)tid;
       const uint32_t r0 = s * K0p + gm0.x * K0p8;
-      const uint32_t r1 = (QMODE == 3) ? (s * K1p + gm0.x * K1p8) : 0u;
+      const uint32_t r1 = (QMODE >= 3) ? (s * K1p + gm0.x * K1p8) : 0u;
       const uint32_t c = sf_coarse_from_ab<QMODE>(r0, r1);
       const float se = __fadd_rn(
           __fadd_rn(__fadd_rn(F->tab_err[0][c & 0xFFu], F->tab_err[1][(c >> 8) & 0xFFu]),
@@ -1020,10 +1040,10 @@ __device__ __noinline__ void eval_hits_split_fast() {
   const int n_tasks = nw + ns_p;
 
   auto score4_q2 = [&](uint4 sc, uint32_t hi0, int neg_thr, uint32_t& hmask) __attribute__((always_inline)) {
-    const int s0 = sf_dp4a_eval<2, BIMODAL>(sc.x + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
-    const int s1 = sf_dp4a_eval<2, BIMODAL>(sc.y + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
-    const int s2 = sf_dp4a_eval<2, BIMODAL>(sc.z + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
-    const int s3 = sf_dp4a_eval<2, BIMODAL>(sc.w + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
+    const int s0 = sf_dp4a_eval<2, SCREEN>(sc.x + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
+    const int s1 = sf_dp4a_eval<2, SCREEN>(sc.y + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
+    const int s2 = sf_dp4a_eval<2, SCREEN>(sc.z + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
+    const int s3 = sf_dp4a_eval<2, SCREEN>(sc.w + hi0, 0u, bias_minus_q, bias_minus_r, neg_thr);
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s2, hmask, 1);
@@ -1031,10 +1051,10 @@ __device__ __noinline__ void eval_hits_split_fast() {
   };
 
   auto score4_q3 = [&](uint4 sc01, uint4 sc23, uint32_t hi0, uint32_t hi1, int neg_thr, uint32_t& hmask) __attribute__((always_inline)) {
-    const int s0 = sf_dp4a_eval<3, BIMODAL>(sc01.x + hi0, sc01.y + hi1, bias_minus_q, bias_minus_r, neg_thr);
-    const int s1 = sf_dp4a_eval<3, BIMODAL>(sc01.z + hi0, sc01.w + hi1, bias_minus_q, bias_minus_r, neg_thr);
-    const int s2 = sf_dp4a_eval<3, BIMODAL>(sc23.x + hi0, sc23.y + hi1, bias_minus_q, bias_minus_r, neg_thr);
-    const int s3 = sf_dp4a_eval<3, BIMODAL>(sc23.z + hi0, sc23.w + hi1, bias_minus_q, bias_minus_r, neg_thr);
+    const int s0 = sf_dp4a_eval<QMODE, SCREEN>(sc01.x + hi0, sc01.y + hi1, bias_minus_q, bias_minus_r, neg_thr);
+    const int s1 = sf_dp4a_eval<QMODE, SCREEN>(sc01.z + hi0, sc01.w + hi1, bias_minus_q, bias_minus_r, neg_thr);
+    const int s2 = sf_dp4a_eval<QMODE, SCREEN>(sc23.x + hi0, sc23.y + hi1, bias_minus_q, bias_minus_r, neg_thr);
+    const int s3 = sf_dp4a_eval<QMODE, SCREEN>(sc23.z + hi0, sc23.w + hi1, bias_minus_q, bias_minus_r, neg_thr);
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s2, hmask, 1);
@@ -1155,7 +1175,7 @@ __device__ __noinline__ void eval_hits_split_fast() {
 
     const uint32_t jb_sh = j << 8;
     const uint32_t hi0 = lane_act ? (gm.x * K0p8) : 0u;
-    const uint32_t hi1 = (QMODE == 3 && lane_act) ? (gm.x * K1p8) : 0u;
+    const uint32_t hi1 = (QMODE >= 3 && lane_act) ? (gm.x * K1p8) : 0u;
     const int neg_thr = lane_act ? sf_dp4a_neg_thr(T, mj, use_dp4a, dp_A_mul, dp_slack_sum) : 1;
 
     int kc = k_beg;
@@ -1590,7 +1610,7 @@ __device__ __noinline__ void dedup_large_step_split_fast() {
 }
 
 // Cold mate-ring fallback (10,240 B overlay: ring[2048] + rhead[512] + nxt[2048]).
-template <int QMODE, bool BIMODAL, int HT_N_V, int BUF_UNIQ_V, int NT>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT>
 __device__ __noinline__ void eval_and_dedup_ring_split_fast() {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   static_assert(L::total - L::o_after_ro >= 10240, "ring+rhead512+nxt must fit in SMEM overlay");
@@ -1674,7 +1694,7 @@ __device__ __noinline__ void eval_and_dedup_ring_split_fast() {
     const int k_lim = c_ch * 32 + __popc(__ballot_sync(FULL, L::e0s()[c_ch * 32 + lane] <= e0_lim));
 
     const uint32_t hi0 = lane_act ? (g_raw * K0p8) : 0u;
-    const uint32_t hi1 = (QMODE == 3 && lane_act) ? (g_raw * K1p8) : 0u;
+    const uint32_t hi1 = (QMODE >= 3 && lane_act) ? (g_raw * K1p8) : 0u;
     const int neg_thr = lane_act ? sf_dp4a_neg_thr(T, mj, use_dp4a, dp_A_mul, dp_slack_sum) : 1;
     const uint32_t rj = lane_act ? (uint32_t)ring[j] : j;
 
@@ -1689,7 +1709,7 @@ __device__ __noinline__ void eval_and_dedup_ring_split_fast() {
       }
       bool hit = lane_act;
       if (hit && use_dp4a) {
-        hit = (sf_dp4a_eval<QMODE, BIMODAL>(sc0 + hi0, sc1 + hi1, bias_minus_q, bias_minus_r, neg_thr) < 0);
+        hit = (sf_dp4a_eval<QMODE, SCREEN>(sc0 + hi0, sc1 + hi1, bias_minus_q, bias_minus_r, neg_thr) < 0);
       }
       float cost = QINF;
       if (hit) {
@@ -1709,7 +1729,7 @@ __device__ __noinline__ void eval_and_dedup_ring_split_fast() {
         while (m != j) {
           const uint2 gm_m = bGM[m];
           const uint32_t gm_x = gm_m.x & 0xFFFFFFu;
-          const uint32_t cwm = sf_coarse_from_ab<QMODE>(sc0 + gm_x * K0p8, (QMODE == 3) ? (sc1 + gm_x * K1p8) : 0u);
+          const uint32_t cwm = sf_coarse_from_ab<QMODE>(sc0 + gm_x * K0p8, (QMODE >= 3) ? (sc1 + gm_x * K1p8) : 0u);
           const float sem = __fadd_rn(
               __fadd_rn(__fadd_rn(e0, F->tab_err[1][(cwm >> 8) & 0xFFu]), F->tab_err[2][(cwm >> 16) & 0xFFu]),
               F->tab_err[3][cwm >> 24]);
@@ -2192,7 +2212,7 @@ __device__ __forceinline__ SplitFastCloseKey sf_warp_reduce_close(SplitFastClose
 
 // Exact 4-step tail closure (steps 60, 61, 62, 63) matching ref_beam.py bit-for-bit,
 // accelerated by precomputed SMEM tab_tail[4][4][CSTRIDE] + exact branch-and-bound pruning.
-template <int QMODE, int HT_N_V, int BUF_UNIQ_V, int NT>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT>
 __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base) {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   constexpr int NW = L::NW;
@@ -2224,7 +2244,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
     float be = QINF;
     const int base_q = sc * c;
     #pragma unroll
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < (QMODE == 4 ? 16 : SCREEN == 2 ? 8 : 2); f++) {
       if (f < nf) {
         const float d = fmaf(-((float)(base_q + delta * f) - centre), unit, xv);
         const float e = d * d;
@@ -2287,7 +2307,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
       const uint32_t gj = gm.x & 0xFFFFFFu;
       const uint32_t s0 = (gj << 8) | sym;
       const uint32_t cw0 = sf_coarse_from_ab<QMODE>(sym * K0_0 + gj * K0_0_8,
-                                                    (QMODE == 3) ? (sym * K1_0 + gj * K1_0_8) : 0u);
+                                                    (QMODE >= 3) ? (sym * K1_0 + gj * K1_0_8) : 0u);
       const float se0 = __fadd_rn(
           __fadd_rn(__fadd_rn(e0_0, tab_tail[1 * CSTRIDE + ((cw0 >> 8) & 0xFFu)]),
                     tab_tail[2 * CSTRIDE + ((cw0 >> 16) & 0xFFu)]),
@@ -2297,7 +2317,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
       if (lb_c0 > cur_ub) continue;
 
       const uint32_t s1 = ((s0 & 0xFFFFFFu) << 8) | sf0;
-      const uint32_t cw1 = sf_coarse_from_ab<QMODE>(s1 * K0_1, (QMODE == 3) ? (s1 * K1_1) : 0u);
+      const uint32_t cw1 = sf_coarse_from_ab<QMODE>(s1 * K0_1, (QMODE >= 3) ? (s1 * K1_1) : 0u);
       const float se1 = __fadd_rn(
           __fadd_rn(__fadd_rn(tab_tail[4 * CSTRIDE + (cw1 & 0xFFu)], tab_tail[5 * CSTRIDE + ((cw1 >> 8) & 0xFFu)]),
                     tab_tail[6 * CSTRIDE + ((cw1 >> 16) & 0xFFu)]),
@@ -2305,7 +2325,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
       const float c1 = __fadd_rn(c0, se1);
 
       const uint32_t s2 = ((s1 & 0xFFFFFFu) << 8) | sf1;
-      const uint32_t cw2 = sf_coarse_from_ab<QMODE>(s2 * K0_2, (QMODE == 3) ? (s2 * K1_2) : 0u);
+      const uint32_t cw2 = sf_coarse_from_ab<QMODE>(s2 * K0_2, (QMODE >= 3) ? (s2 * K1_2) : 0u);
       const float se2 = __fadd_rn(
           __fadd_rn(__fadd_rn(tab_tail[8 * CSTRIDE + (cw2 & 0xFFu)], tab_tail[9 * CSTRIDE + ((cw2 >> 8) & 0xFFu)]),
                     tab_tail[10 * CSTRIDE + ((cw2 >> 16) & 0xFFu)]),
@@ -2313,7 +2333,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
       const float c2 = __fadd_rn(c1, se2);
 
       const uint32_t s3 = ((s2 & 0xFFFFFFu) << 8) | sf2;
-      const uint32_t cw3 = sf_coarse_from_ab<QMODE>(s3 * K0_3, (QMODE == 3) ? (s3 * K1_3) : 0u);
+      const uint32_t cw3 = sf_coarse_from_ab<QMODE>(s3 * K0_3, (QMODE >= 3) ? (s3 * K1_3) : 0u);
       const float se3 = __fadd_rn(
           __fadd_rn(__fadd_rn(tab_tail[12 * CSTRIDE + (cw3 & 0xFFu)], tab_tail[13 * CSTRIDE + ((cw3 >> 8) & 0xFFu)]),
                     tab_tail[14 * CSTRIDE + ((cw3 >> 16) & 0xFFu)]),
@@ -2380,7 +2400,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
     uint64_t f_pack = 0ull;
     if (nf > 1) {
       const int ph = tid & 3;
-      const uint32_t cw = sf_coarse_from_ab<QMODE>(x * F->K0[ph], (QMODE == 3) ? (x * F->K1[ph]) : 0u);
+      const uint32_t cw = sf_coarse_from_ab<QMODE>(x * F->K0[ph], (QMODE >= 3) ? (x * F->K1[ph]) : 0u);
       const float* const xt = F->x_tile + 4 * tid;
       #pragma unroll
       for (int v = 0; v < 4; v++) {
@@ -2390,7 +2410,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
         float be = QINF;
         int bf = 0;
         #pragma unroll
-        for (int f = 0; f < 2; f++) {
+        for (int f = 0; f < (QMODE == 4 ? 16 : SCREEN == 2 ? 8 : 2); f++) {
           if (f < nf) {
             const float d = fmaf(-((float)(base_q + delta * f) - centre), unit, xv);
             const float e = d * d;
@@ -2405,7 +2425,7 @@ __device__ __noinline__ void close_and_trace_split_fast(int64_t* states_out_base
   __syncthreads();
 }
 
-template <int QMODE, bool BIMODAL, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP>
+template <int QMODE, int SCREEN, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP>
 __device__ __noinline__ void run_pass_split_fast() {
   using L = LaySplitFast<QMODE, HT_N_V, BUF_UNIQ_V, NT>;
   constexpr int BUF_UNIQ = L::BUF_UNIQ;
@@ -2423,24 +2443,24 @@ __device__ __noinline__ void run_pass_split_fast() {
 
   #pragma unroll 1
   while (F->step_t < F->pass_n_loop) {
-    prepare_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT>();
+    prepare_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT>();
 
     while (true) {
       if (!F->cur_all_fit && F->Kcur > 1) {
         if (F->attempt > 0 || F->flag) {
           if (tid == 0) F->pred_start_try = (F->attempt == 0) ? 1 : 0;
           __syncthreads();
-          predict_T32_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT>();
+          predict_T32_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT>();
         }
       }
       if (F->fail) { if (tid == 0) F->tile_ok = 0; __syncthreads(); return; }
 
       if (!F->step_use_ring) {
-        eval_hits_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT, NSP>();
+        eval_hits_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT, NSP>();
         if (F->p_ovf) {
           if (tid == 0) F->step_use_ring = 1;
           __syncthreads();
-          eval_and_dedup_ring_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT>();
+          eval_and_dedup_ring_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT>();
         } else if (F->Kcur > 1 && F->nraw > 0) {
           if (!F->p_large) {
             dedup_smem_split_fast<QMODE, HT_N_V, BUF_UNIQ_V, NT>();
@@ -2450,7 +2470,7 @@ __device__ __noinline__ void run_pass_split_fast() {
           }
         }
       } else {
-        eval_and_dedup_ring_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT>();
+        eval_and_dedup_ring_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT>();
       }
 
       const int raw_cnt = F->nraw;
@@ -2525,7 +2545,7 @@ __device__ __noinline__ void run_pass_split_fast() {
   }
 }
 
-template <int QMODE, bool BIMODAL, bool LDLQ_MODE, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP, int MIN_BLKS>
+template <int QMODE, int SCREEN, bool LDLQ_MODE, int HT_N_V, int BUF_UNIQ_V, int NT, int NSP, int MIN_BLKS>
 __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
     const __grid_constant__ SplitBeamArgs a,
     const __grid_constant__ SplitFastIO io) {
@@ -2616,7 +2636,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
       F->pass_is2 = 0; F->pass_shift = 32; F->pass_n_loop = 64;
     }
     __syncthreads();
-    run_pass_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT, NSP>();
+    run_pass_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT, NSP>();
     if (F->tile_ok) pass0_pick_best_split_fast<QMODE, HT_N_V, BUF_UNIQ_V, NT>();
 
     // Pass 2: unrolled, start = o_state, end = o_state (60 beam steps + exact 4-step closure)
@@ -2625,10 +2645,10 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
         F->pass_is2 = 1; F->pass_shift = 0; F->pass_n_loop = 60;
       }
       __syncthreads();
-      run_pass_split_fast<QMODE, BIMODAL, HT_N_V, BUF_UNIQ_V, NT, NSP>();
+      run_pass_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT, NSP>();
     }
     if (F->tile_ok) {
-      close_and_trace_split_fast<QMODE, HT_N_V, BUF_UNIQ_V, NT>(io.states_out);
+      close_and_trace_split_fast<QMODE, SCREEN, HT_N_V, BUF_UNIQ_V, NT>(io.states_out);
     }
 
     if (!F->tile_ok) {
@@ -2649,7 +2669,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
         const uint32_t x = (uint32_t)st;
         const int fv = (int)((st >> (32 + 4 * v)) & 0xFu);
         const int ph = t & 3;
-        const uint32_t cw = sf_coarse_from_ab<QMODE>(x * a.K0[ph], (QMODE == 3) ? (x * a.K1[ph]) : 0u);
+        const uint32_t cw = sf_coarse_from_ab<QMODE>(x * a.K0[ph], (QMODE >= 3) ? (x * a.K1[ph]) : 0u);
         const int cv = (int)((cw >> (8 * v)) & 0xFFu);
         const int qv = a.sc * cv + a.delta * fv;
         const int r = 8 * ((p >> 1) & 1) + 2 * ((p >> 3) & 3) + (p & 1);
