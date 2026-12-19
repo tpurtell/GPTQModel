@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Experimental fused class-list beam encoder for FITQ Q2 / Q3 split-trellis codes
+// Experimental fused class-list beam encoder for FITQ Q2 / Q3 / Q4K6 split-trellis codes
 // (L = 32, kS_c = 8, 4 values/step, f_bits in 0..4; runtime sc, delta, centre, unit, K).
 //
-// Templated over QMODE in {2=Q2 (0..30), 3=Q3 (0..45)}:
+// Templated over QMODE in {2=Q2 (0..30), 3=Q3 (0..45), 4=Q4K6 (0..60)}:
 //   A = x * K0[ph], B = x * K1[ph]  (Q2 omits B)
 //   nib(a) = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F)
 //   Q2: c = nib(A)
 //   Q3: c = nib(A) + (B & 0x0F0F0F0F)
+//   Q4: c = nib(A) + nib(B)  (interval path with 64 steps and keep 1024)
 //   q = sc * c + delta * f,   value = (q - centre) * unit
 //
 // Produces bit-identical states and scores to the exact split-trellis beam rule

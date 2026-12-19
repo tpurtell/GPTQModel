@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Stage 2 SM120 Zero-Ring Supernova + Folded-Bimodal DP4A fast path for
-// FITQ Q2 / Q3 split-trellis encoders (n = 64, K <= 2048, f_bits in 0..3).
+// FITQ Q2 / Q3 split-trellis encoders and Q4K6 (n = 64, K <= 2048).
 //
 // Key architectural features:
 // - <= 32,768 B SMEM -> 3 active CTAs/SM on 99 KiB SMEM GPUs (NT = 320, 10 warps).
 // - Zero-multiply inner loop: precomputes ro_sc (sym*K0p[, sym*K1p]) and parent hi once.
-// - Generalized 1-instruction DP4A screen for BOTH 2-bit and 3-bit:
+// - DP4A screens with one signed dot product:
 //     * Q2 (0..30): S = 4 -> 4c in 0..120; Q3 (0..45): S = 2 -> 2c in 0..90.
 //     * 2-bit (SCREEN=0): SWAR signed diff d = (S*c - q) in [-127, +120], 1 dp4a.s32.s32.
 //     * 3-bit (SCREEN=1):  SWAR folded bimodal |S*c - q| - r in [-127, +127], 1 dp4a.s32.s32.
+//     * 4, 5 and 6-bit (SCREEN=2, keep 1024): distance to [lo, hi] for 2*c, at most 120 for Q4.
 //     * 100% sound per-T exact slack_v over {c : tab_err[v][c] <= e_lim_v} (zero false negatives).
 // - SMEM-resident tab_err[4][CSTRIDE] for exact 2x-ILP flush_err4m_2x (3 LDS + 4 FADD, bit-exact).
 // - 32-bin 8-warp 16-tap tree predict_T overlapped with ro/ro_sc/e0s scatter.

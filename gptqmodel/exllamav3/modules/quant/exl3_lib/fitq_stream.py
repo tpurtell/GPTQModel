@@ -307,7 +307,7 @@ def encode_tiles_ref(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP
 # --------------------------------------------------------------------------------------------- CUDA encoder
 def _kernel(code: StreamCode) -> str | None:
     """The fused CUDA encoder of a code: `q2_l24` (fitq_q2_l24.cu, with its own exact retry), `split` (fitq_split_beam.cu, which
-    hands unsettled tiles back), `v4` (fitq_v4.cu, tiles only, with its own exact kernel) or None."""
+    hands unsettled tiles back), `v4` (fitq_v4.cu, tiles and LDLQ, with its own exact kernel) or None."""
     return {("q2", 24, 6): "q2_l24", ("q3", 32, 8): "split", ("q3", 32, 10): "v4", ("q3", 24, 6): "v4"}.get(
         (code.coarse, code.L, code.kS))
 

@@ -499,7 +499,7 @@ class _ExllamaV3TorchOpsFacade:
         centre: float,
         unit: float,
     ):
-        """Experimental tail-biting FITQ Q2/Q3 split-trellis encode (bit-packing kept separate): returns (states, retry_idx)."""
+        """Experimental tail-biting FITQ Q2/Q3/Q4K6 split-trellis encode (bit-packing kept separate): returns (states, retry_idx)."""
         states, retry_idx = _runtime_op("fitq_split_encode_tiles")(
             X, int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
@@ -523,7 +523,7 @@ class _ExllamaV3TorchOpsFacade:
         centre: float,
         unit: float,
     ) -> None:
-        """Experimental zero-sync fused two-pass FITQ Q2/Q3 LDLQ 16-row block quantizer outputting raw states."""
+        """Experimental zero-sync fused two-pass FITQ Q2/Q3/Q4K6 LDLQ 16-row block quantizer outputting raw states."""
         _runtime_op("fitq_split_encode_ldlq_block")(
             b_w, comp, srow, b_q_out, diff_out, states_out, status_acc,
             int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),

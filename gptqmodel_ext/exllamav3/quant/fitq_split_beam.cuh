@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Host entry points of the experimental FITQ Q2/Q3 split-trellis beam encoder (fitq_split_beam.cu).
+// Host entry points of the experimental FITQ Q2/Q3/Q4K6 split-trellis beam encoder (fitq_split_beam.cu).
 // Research-only additive kernel: bit-packing is kept completely separate from beam search.
 #pragma once
 
@@ -8,6 +8,7 @@
 
 // Tail-biting encode (both passes) of targets X [B, n, 4] (CUDA fp32) with an experimental
 // split-trellis code (L = 32, kS_c = 8, qmode in {2=Q2, 3=Q3}, f_bits in 0..4).
+// qmode 4 accepts Q4K6 only (n=64, K=1024, f_bits=4, sc=3, delta=4).
 // Returns {states [B, n] int64, retry_idx [M] int32}.
 // State format: bits 0..31 = 32-bit coarse state x_t; bits 32 + 4*v .. 35 + 4*v = fine value of lane v
 // (upper 32 bits are zero when f_bits == 0).
@@ -23,7 +24,7 @@ std::vector<at::Tensor> fitq_split_encode_tiles(
     double centre,
     double unit);
 
-// Zero-sync fused LDLQ 16-row block quantizer for experimental Q2/Q3 split-trellis codes.
+// Zero-sync fused LDLQ 16-row block quantizer for experimental Q2/Q3/Q4K6 split-trellis codes.
 // Reads (b_w + comp) / srow directly in tensor-core tile order, runs both tail-biting beam passes,
 // writes dequantized b_q_out [16, out], optional diff_out = b_w - b_q_out [16, out], and raw unpacked
 // states_out [out/16, 64] int64 (decoupled from tile word packing).
