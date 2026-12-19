@@ -35,8 +35,8 @@
     "fitq-k4": {
       "apply_out_scales": false,
       "g_scale": "0x1.0000000000000p+0",
-      "packed_sha256": "19bb6f34739e38d8e192c2daab83d53a60828f37b8736533c1e8ecdb2c051e9f",
-      "reconstruct_fp16_sha256": "eaa964cb59f93db355045160afc6bb2f99a68d45c0d31d2e47a6581e38585318",
+      "packed_sha256": "d68cf0532fa5ded6aac648bdab270ab2b28b38e743039220fc25edefcb878c5a",
+      "reconstruct_fp16_sha256": "3b53e0b6a0bd990e30a699d28ef2905c9a6f39b3cc2f7a40cf0d51f97b1776a6",
       "tensors": {
         "fitq": {
           "dtype": "torch.int32",
@@ -44,8 +44,8 @@
           "shape": []
         },
         "fitq_srow": {
-          "dtype": "torch.float16",
-          "sha256": "fbc88fedb8147824e62add97bd57f4f889083b81c8df736e78fb8a6a8e06efc1",
+          "dtype": "torch.float32",
+          "sha256": "f4a03ccafdf0664b3283e1178283d79862674ae0f75f65ece3c8c62911bc526e",
           "shape": [
             128
           ]
@@ -68,7 +68,7 @@
         },
         "trellis": {
           "dtype": "torch.int16",
-          "sha256": "185788c853fd5e8e7084f7131b4021c62129367d643efe17d6c6ac22e8d0aaea",
+          "sha256": "18b3d7b54f839e4f2c3cc7cbfe416a96c2144548c4ce9d02f3767b7747ce7044",
           "shape": [
             16,
             8,
@@ -76,13 +76,13 @@
           ]
         }
       },
-      "weight_q_sha256": "51cbc53571b02094f046e0a11956f7540a246daaf4b5b0212002c0e10f9145b9"
+      "weight_q_sha256": "69ab6ac2d1e077c94bd344702941ad34e9664489c8b61eeba2bacb1b26572900"
     },
     "fitq-k6": {
       "apply_out_scales": false,
       "g_scale": "0x1.0000000000000p+0",
-      "packed_sha256": "0d7b61652352bdfd3024228871519c70aecabfe1f2abb35aac6900f6ba253008",
-      "reconstruct_fp16_sha256": "cda3a10be6a89131fe416ec5396127f72c00ba345cb885dd229f9bf9fd7a3402",
+      "packed_sha256": "15d890bdccb500e6e1488617635ca36f7e3e84d46ceb4e57b7a44ef469addaa3",
+      "reconstruct_fp16_sha256": "96d34afdbf6bfc64840e61dfd30fbdbbe073f5d8c538b4af81d0edae3bbd15a6",
       "tensors": {
         "fitq": {
           "dtype": "torch.int32",
@@ -90,8 +90,8 @@
           "shape": []
         },
         "fitq_srow": {
-          "dtype": "torch.float16",
-          "sha256": "2630be7ff05cf402d6255f22598cb0f0f3ab0bd0fbaae7bc9743ca4ee595088d",
+          "dtype": "torch.float32",
+          "sha256": "e3da66a7d39c26a71a5b03eeaa4a60d8c40a6ba6fa1f8db20fd536fbec49f1d3",
           "shape": [
             128
           ]
@@ -114,7 +114,7 @@
         },
         "trellis": {
           "dtype": "torch.int16",
-          "sha256": "5e93cbfddf8a098dd61955edf606979b93bae51c8dd2a0677398e357983c4773",
+          "sha256": "228449f34716f0e73565b6fc3b7233c1d5620b5dedbfee767496d557591da590",
           "shape": [
             16,
             8,
@@ -122,13 +122,13 @@
           ]
         }
       },
-      "weight_q_sha256": "4f491c7b26d6ee14505e6ba018367205f39ee56d425ca80420a2b7d059092409"
+      "weight_q_sha256": "fbc0019fae1b9e317bf2f1d9e057fb24f82755d39e8e3e2d44d167070e0a6a93"
     },
     "fitq-k8": {
       "apply_out_scales": false,
       "g_scale": "0x1.0000000000000p+0",
-      "packed_sha256": "cbb5124316f644ed0a6f012933edf25272f4ba5616b0713051b6687e76ba7652",
-      "reconstruct_fp16_sha256": "09e194bd118e678060dc59786d6e10fa718984e9d6c1ed091f0572fe05ccb65b",
+      "packed_sha256": "b762c9db419fa34e7c4fc805f1fd0935f4e10f1a9e2c99afbbf2e58d0226d8af",
+      "reconstruct_fp16_sha256": "7a67709acf47f77d6696f236c247ccb128d0839d2ed5305dfda24f4fd46711c6",
       "tensors": {
         "fitq": {
           "dtype": "torch.int32",
@@ -136,8 +136,8 @@
           "shape": []
         },
         "fitq_srow": {
-          "dtype": "torch.float16",
-          "sha256": "695de3bb0e62d95cf35bb578ac4057e57db6ec579ab066ec03ab01cae4f730b1",
+          "dtype": "torch.float32",
+          "sha256": "0aea99869e188844d54830dd8a758c90b5af014c7366f65d4fb25a5a1fa49db0",
           "shape": [
             128
           ]
@@ -160,7 +160,7 @@
         },
         "trellis": {
           "dtype": "torch.int16",
-          "sha256": "9fc58440538b84160dc3a97798071c270b0485070408dbd857179c4d1d07a26f",
+          "sha256": "5a3922145a4c5f2198beeaa3b213eb0576ba9582fe075f2676004742c60ba68d",
           "shape": [
             16,
             8,
@@ -168,13 +168,13 @@
           ]
         }
       },
-      "weight_q_sha256": "99c8daebb90435160be643946e0517e512bf80584edb4e32d49d157bc2034674"
+      "weight_q_sha256": "62380601cdf459526bd41faeff6130402ca01056f95f4162cf15add6c6ae4fdc"
     },
     "fitq_t6-k6": {
       "apply_out_scales": false,
       "g_scale": "0x1.0000000000000p+0",
-      "packed_sha256": "adebed7f8a3b17ad03cbf3f107476b3fb6432b8707607381bb72d8c0d0a09fec",
-      "reconstruct_fp16_sha256": "3ee352b260412b701aa91aeb0ce874993001e860fbd585483c5e634a0fca3cf3",
+      "packed_sha256": "76ab6223ea7ac29c107f0e90dcd849b1ade1e74517e8700c2320e9646f9e3ff0",
+      "reconstruct_fp16_sha256": "56410740271e613834c189002af945ef4d8dcb38e23cc92591f6a33ffea2dcfc",
       "tensors": {
         "fitq": {
           "dtype": "torch.int32",
@@ -182,8 +182,8 @@
           "shape": []
         },
         "fitq_srow": {
-          "dtype": "torch.float16",
-          "sha256": "11b1c8c1f5e0481faa6949af115db7d54f1a0e017e122e525e3496ee8b66c3a7",
+          "dtype": "torch.float32",
+          "sha256": "6b6a970df10070e1a3f8b4bc7b5dddb62e926ba14df33bd7687e28fef4676a7c",
           "shape": [
             128
           ]
@@ -206,7 +206,7 @@
         },
         "trellis": {
           "dtype": "torch.int16",
-          "sha256": "bf3e9d98fa02d7f866a147e48d10bf5cd25fda046edb6d4acc72aa502f9133ee",
+          "sha256": "b5bb60dd9f366902040542e20c6e321f5afef5d8e64925c0ae55b25072274c21",
           "shape": [
             16,
             8,
@@ -214,7 +214,7 @@
           ]
         }
       },
-      "weight_q_sha256": "169169208db5d434973595a9d5be46e3d32c9deeab5bf6f75f6aacc5ccad7a6d"
+      "weight_q_sha256": "4339199dc5bcdbc3048551be231071b78db7eebdf0f2d4b74e159f895f71cabc"
     },
     "mcg-k4": {
       "apply_out_scales": true,
