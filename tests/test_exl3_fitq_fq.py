@@ -194,3 +194,72 @@ def test_cuda_split_kernel_is_thread_safe():
         for th in threads:
             th.join()
         assert not errors, f"own_stream={own_stream}: {errors!r}"
+
+
+SPLIT = [code for code in (F.FQ2, F.FQ3, F.Q3K5) if S._kernel(code) == "split"]
+split = pytest.mark.parametrize("code", SPLIT, ids=lambda code: code.name)
+
+
+class _UnsettledFirstTile:
+    """The split kernel's block LDLQ, except that tile 0 of the first block it encodes is left as the kernel leaves a tile
+    it did not settle: status bit 1, and neither its weights nor its error written (NaN here, as reused memory may hold).
+    The blocks after it take that error as feedback, so their targets are not finite and the kernel adds bit 0."""
+
+    def __init__(self, ext):
+        self.ext, self.calls, self.flags = ext, 0, None
+
+    def __getattr__(self, name):
+        return getattr(self.ext, name)
+
+    def fitq_split_encode_ldlq_block(self, b_w, comp, srow, q_out, diff_out, states_out, status, *args):
+        self.ext.fitq_split_encode_ldlq_block(b_w, comp, srow, q_out, diff_out, states_out, status, *args)
+        if self.calls == 0:
+            q_out[:, :16] = float("nan")
+            diff_out[:, :16] = float("nan")
+            status.bitwise_or_(2)
+        self.calls += 1
+        self.flags = int(status.item())
+
+
+def _ldlq_case(seed):
+    g = torch.Generator().manual_seed(seed)
+    W = (torch.randn(256, 128, generator=g) * 0.05).cuda()
+    L = torch.tril(torch.randn(256, 256, generator=g) * 0.01, diagonal=-1).cuda()
+    return W, L
+
+
+@cuda
+@split
+def test_cuda_block_ldlq_redoes_an_unsettled_tile_from_its_inputs(code, monkeypatch):
+    """Status 3 (an unsettled tile, then targets made non-finite by its unwritten error) is not a non-finite input: the
+    matrix is redone on the reference search, and comes out exactly as the reference LDLQ."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_q
+
+    W, L = _ldlq_case(code.code_id)
+    want = S.ldlq_many([W], [L], code, 256, reference=True)[0]
+    proxy = _UnsettledFirstTile(fitq_q._ext())
+    monkeypatch.setattr(fitq_q, "_ext", lambda: proxy)
+    got = S.ldlq_many([W], [L], code, 256)[0]
+    assert proxy.calls == 256 // 16 and proxy.flags == 3
+    for a, b in zip(got, want):
+        assert torch.equal(a.view(torch.int32) if a.is_floating_point() else a,
+                           b.view(torch.int32) if b.is_floating_point() else b)
+
+
+@cuda
+@split
+@pytest.mark.parametrize("unsettled", [False, True])
+def test_cuda_block_ldlq_still_rejects_non_finite_targets(code, unsettled, monkeypatch):
+    """A non-finite target is rejected by the kernel alone (status 1) and by the reference search the matrix is redone on
+    when a tile is also unsettled (status 3)."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_q
+
+    W, L = _ldlq_case(code.code_id + 1)
+    L[200, 3] = float("nan")                                      # the weights are checked before; this reaches the targets
+    if unsettled:
+        proxy = _UnsettledFirstTile(fitq_q._ext())
+        monkeypatch.setattr(fitq_q, "_ext", lambda: proxy)
+    with pytest.raises(RuntimeError, match="non-finite targets"):
+        S.ldlq_many([W], [L], code, 256)
+    if unsettled:
+        assert proxy.flags == 3

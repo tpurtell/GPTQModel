@@ -434,7 +434,11 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
                 if L is not None:
                     prod[m][:i].addmm_(L[i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)
     flags = int(status.item())
-    if fused and kernel == "split" and flags & 3 == 2:                    # a tile its pruned search did not settle
+    if fused and kernel == "split" and flags & 2:
+        # A tile the split kernel did not settle (its pruned search found no path, or a target above X_LIMIT) writes
+        # neither its weights nor its error, so every later block took stale feedback from it, and may have reported
+        # non-finite targets (bit 0) because of that. Redo every matrix from its inputs on the reference search, which
+        # also rejects genuinely non-finite targets.
         return ldlq_many(weights, Ls, code, keep, pb, reference=True)
     _raise_for(flags, "block LDLQ")
     if (not fused or kernel == "v4") and not bool(torch.isfinite(quant).all()):
