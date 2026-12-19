@@ -277,5 +277,5 @@ def test_fitq_batch_packed_signs_and_fallback(monkeypatch, device):
     for index, (_, _, packed) in enumerate(results):
         assert args[index]["q_fallback"] == bool(index)
         assert (packed["svh"].abs() == 1).all() and torch.equal(packed["svh"], results[0][2]["svh"])
-        # suh: the shared sign stream times each matrix's own input scales
-        assert torch.equal(packed["suh"].sign(), results[0][2]["suh"].sign())
+        # suh: the shared input sign stream, stored as is
+        assert (packed["suh"].abs() == 1).all() and torch.equal(packed["suh"], results[0][2]["suh"])

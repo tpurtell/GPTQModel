@@ -487,20 +487,20 @@ def test_fitq_refuses_the_refit_options_of_the_other_codebooks(option):
         F.quantize_fitq(torch.randn(128, 128), H, args, False)
 
 
-def test_fitq_refuses_a_hessian_finalized_with_another_matrix_suh():
-    """A matrix of another seed has another sign stream: a Hessian finalized for one matrix (single use, no H_mean)
-    cannot encode it; a fresh capture still can."""
+def test_fitq_refuses_to_reuse_a_finalized_single_use_hessian():
+    """A single-use Hessian, once finalized for one matrix, keeps neither H_mean nor the suh it was conjugated with
+    (su_scale): it encodes no other matrix, even one of the same seed and sign stream; a fresh capture still can."""
     g = torch.Generator().manual_seed(4)
     A, B = (torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[:, None] for _ in range(2))
     X = torch.randn(512, 128, generator=g)
-    args = lambda seed: {"K": 4, "seed": seed, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq",
-                         "rotation": (128, 128), "fitq_keep": 8}
+    args = lambda: {"K": 4, "seed": 787, "sigma_reg": 0.025, "devices": ["cpu"], "codebook": "fitq",
+                    "rotation": (128, 128), "fitq_keep": 8}
     H = {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}
-    F.quantize_fitq(A.clone(), H, args(787), False)
-    assert H["finalized"] and "H_mean" not in H
+    F.quantize_fitq(A.clone(), H, args(), False)
+    assert H["finalized"] and "H_mean" not in H and H.get("su_scale") is None
     with pytest.raises(ValueError, match="finalized with another suh"):
-        F.quantize_fitq(B.clone(), H, args(788), False)
-    F.quantize_fitq(B.clone(), {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}, args(788), False)
+        F.quantize_fitq(B.clone(), H, args(), False)
+    F.quantize_fitq(B.clone(), {"H": X.T @ X, "count": 512, "finalized": False, "single_use": True}, args(), False)
 
 
 def test_native_linear_refuses_valid_fitq():
