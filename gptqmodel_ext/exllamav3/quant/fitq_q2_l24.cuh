@@ -18,3 +18,8 @@ std::vector<at::Tensor> fitq_q2_l24_encode_tiles(
 void fitq_q2_l24_encode_ldlq_block(
     at::Tensor b_w, at::Tensor comp, at::Tensor srow, at::Tensor b_q_out, at::Tensor diff_out, at::Tensor states_out,
     at::Tensor status_acc, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit);
+
+// Same as fitq_q2_l24_encode_ldlq_block, but packs stream-order tile words directly into trellis_u32_out [out/16, 12 + 8*f_bits].
+void fitq_q2_l24_encode_ldlq_block_packed(
+    at::Tensor b_w, at::Tensor comp, at::Tensor srow, at::Tensor b_q_out, at::Tensor diff_out, at::Tensor trellis_u32_out,
+    at::Tensor status_acc, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit);

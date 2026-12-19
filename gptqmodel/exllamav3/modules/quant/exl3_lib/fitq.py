@@ -42,6 +42,22 @@ _FV_CPU = torch.tensor(FITQ_K0 + FITQ_K1, dtype=torch.int64)
 _CACHE_LOCK = threading.Lock()
 _UNIT_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
 _EMPTY_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_PLAIN8_TLS = threading.local()
+
+
+def _plain8_aux_streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
+    """Per-thread auxiliary CUDA streams for concurrent bit-exact FP64 Cholesky+TRSM across unique Hessians."""
+    by_dev = getattr(_PLAIN8_TLS, "streams", None)
+    if by_dev is None:
+        by_dev = {}
+        _PLAIN8_TLS.streams = by_dev
+    pool = by_dev.get(device)
+    if pool is None:
+        pool = []
+        by_dev[device] = pool
+    while len(pool) < count:
+        pool.append(torch.cuda.Stream(device=device))
+    return pool[:count]
 _BEAM_MAX_KEEP = 2048
 SCALE_FLOOR = 2.0 ** -14  # smallest normal fp16 (FITQ tables.SCALE_FLOOR)
 DEFAULT_KEEP = 1024       # FITQ effort "1x"
@@ -381,8 +397,31 @@ def _tile(rows: torch.Tensor) -> torch.Tensor:
     return rows.reshape(tk, 2, 4, 2, tn, 2, 8).permute(0, 4, 6, 2, 5, 1, 3).reshape(tk, tn, 256)
 
 
+def _cuda_decode_available(trellis: torch.Tensor) -> bool:
+    if not trellis.is_cuda or trellis.dtype != torch.int16 or trellis.ndim != 3:
+        return False
+    from ..... import extension
+    from ....ext import exllamav3_runtime_available
+    return not extension._host_is_rocm() and exllamav3_runtime_available()
+
+
 def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor, code) -> torch.Tensor:
     """Reference decode of the rotated matrix Wr [in, out] (fp32) from packed tiles of `code` and fitq_srow."""
+    if code is not PLAIN8 and not isinstance(code, SyavCode) and _cuda_decode_available(trellis):
+        if int(trellis.shape[-1]) != code.tile_width:
+            raise ValueError(f"{code.name} tiles are {code.tile_width} int16 wide, not {int(trellis.shape[-1])}")
+        if isinstance(code, QCode):
+            layout, qmode, L_bits, kS = 0, code.qmode, 32, 8
+        elif isinstance(code, StreamCode):
+            layout = 1
+            qmode = {"q2": 2, "q3": 3, "q4": 4}[code.coarse]
+            L_bits, kS = code.L, code.kS
+        else:
+            layout, qmode, L_bits, kS = 2, code.qmode, 32, 8
+        sr = srow.to(device=trellis.device, dtype=torch.float16 if srow.dtype == torch.float16 else torch.float32).flatten()
+        return _ext().fitq_decode_rotated(
+            trellis, sr, layout, qmode, L_bits, kS, code.f_bits, code.sc, code.delta, code.centre, code.unit
+        )
     codes = _untile(decode_tiles(trellis, code)).to(torch.float32)
     s = srow.to(device=trellis.device, dtype=torch.float32).reshape(1, -1)
     if code is PLAIN8:
@@ -1107,23 +1146,25 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
         raise ValueError("batched FITQ LDLQ needs CUDA matrices of one geometry, each with its L")
     tn, buf_k = n // 16, 128
     ext = _ext()
+    # Keep exact [count, k, n] layout for prod/diffs so baddbmm/addmm_ match solo strides bit-for-bit.
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srow_cat = torch.cat(srows)
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
-    quant = torch.empty_like(prod)
-    diffs = torch.empty((count, buf_k, n), dtype=torch.float32, device=device)
+    quant = torch.empty((count, k, n), dtype=torch.float32, device=device)
+    diffs = torch.zeros((count, buf_k, n), dtype=torch.float32, device=device)
     trellises = torch.empty((count, k // 16, tn, code.tile_width), dtype=torch.int16, device=device)
     status_acc = torch.zeros(1, dtype=torch.int32, device=device)
     empty_i64 = _empty_cached(device, torch.int64)
-    srow_cat = torch.cat(srows)
-    w_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    comp_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    q_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    diff_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    trellis_cat = torch.empty((count * tn, code.tile_width), dtype=torch.int16, device=device)
-    trellis_cat_u32 = trellis_cat.view(torch.int32)
+    if count > 1:
+        w_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        comp_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        q_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        diff_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        trellis_cat = torch.empty((count * tn, code.tile_width), dtype=torch.int16, device=device)
+        trellis_cat_u32 = trellis_cat.view(torch.int32)
     for j in range(k, 0, -buf_k):
         i = j - buf_k
-        span = torch.stack([w[i:j] for w in weights])
+        span = torch.stack([w[i:j] for w in weights]) if count > 1 else None
         diagonal = torch.stack([L[i:j, i:j] for L in Ls])
         for bj in range(buf_k, 0, -16):
             bi = bj - 16
@@ -1131,16 +1172,22 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
             comp = prod[:, i + bi:i + bj]
             if bj < buf_k:
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
-            # The fused encoder expects matrices side by side along the column axis.
-            w_cat.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
-            comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
-            ext.fitq_encode_ldlq_block(
-                w_cat, comp_cat, srow_cat, q_cat, diff_cat, empty_i64, trellis_cat_u32, status_acc,
-                code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
-            )
-            quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
-            diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
-            trellises[:, blk_idx].copy_(trellis_cat.view(count, tn, -1))
+            if count == 1:
+                ext.fitq_encode_ldlq_block(
+                    weights[0][i + bi:i + bj], comp[0], srow_cat, quant[0, i + bi:i + bj],
+                    diffs[0, bi:bj], empty_i64, trellises[0, blk_idx].view(torch.int32), status_acc,
+                    code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+                )
+            else:
+                w_cat.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
+                comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
+                ext.fitq_encode_ldlq_block(
+                    w_cat, comp_cat, srow_cat, q_cat, diff_cat, empty_i64, trellis_cat_u32, status_acc,
+                    code.qmode, code.f_bits, code.sc, code.delta, keep, _FV_CPU, code.centre, code.unit,
+                )
+                quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
+                diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
+                trellises[:, blk_idx].copy_(trellis_cat.view(count, tn, code.tile_width))
         if i > 0:
             for m in range(count):
                 prod[m][:i].addmm_(Ls[m][i:j][:, :i].T, diffs[m], alpha=1.0, beta=1.0)
@@ -1152,7 +1199,8 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
     if st_err & 4:
         raise RuntimeError("FITQ ldlq produced non-finite weights")
     # Packed projections outlive the batch and may be serialized independently.
-    return [(q, tr.clone(), sr) for q, tr, sr in zip(quant, trellises, srows)]
+    return [(quant[m].clone() if count > 1 else quant[m], trellises[m].clone() if count > 1 else trellises[m], srows[m])
+            for m in range(count)]
 
 
 @torch.no_grad()
@@ -1208,15 +1256,20 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
         if not bool(torch.isfinite(U).all()):
             raise RuntimeError("FITQ plain8: non-finite Hessian inverse factor")
     u8 = torch.empty((n_out, n_in), dtype=torch.uint8, device=W.device)
-    Qm = torch.empty_like(W)
     fused = not reference and _plain8_fused(W, lazy)
+    Qm = None if (fused and H is not None) else torch.empty_like(W)
+    E1 = torch.empty((n_out, lazy), dtype=W.dtype, device=W.device) if (fused and U is not None) else None
+    upd_buf = torch.empty(n_out * max(0, n_in - lazy), dtype=W.dtype, device=W.device) if (fused and U is not None and n_in > lazy) else None
     for i1 in range(0, n_in, lazy):
         i2 = min(i1 + lazy, n_in)
         if fused:
-            E1 = None if U is None else torch.empty((n_out, i2 - i1), dtype=W.dtype, device=W.device)
-            _ext().fitq_plain8_block(W, s, U, u8, Qm, E1, i1, i2)
-            if U is not None:
-                W[:, i2:] -= E1 @ U[i1:i2, i2:]
+            E_cur = None if E1 is None else E1[:, :i2 - i1].contiguous()
+            _ext().fitq_plain8_block(W, s, U, u8, Qm, E_cur, i1, i2)
+            if U is not None and i2 < n_in:
+                rem = n_in - i2
+                upd = upd_buf[:n_out * rem].view(n_out, rem)
+                torch.matmul(E_cur, U[i1:i2, i2:], out=upd)
+                W[:, i2:].sub_(upd)
             continue
         W1 = W[:, i1:i2].clone()
         E1 = torch.empty_like(W1)
@@ -1239,15 +1292,153 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
         Hf = 0.5 * (Hf + Hf.T)
         q = u8.to(torch.float32) - z
         qH = q @ Hf
-        num = (qH.double() * W_ref.double()).sum(dim=1, keepdim=True)
-        den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
-        valid = (den > 0) & (num > 0)
-        s_cand = fp16_round(torch.where(valid, (num / den.clamp_min(1e-30)).float(), s))
-        ok = valid & torch.isfinite(s_cand) & (s_cand > 0)
-        delta = (s_cand.double() - s.double()) * ((s_cand.double() + s.double()) * den - 2.0 * num)
-        s = torch.where(ok & (delta <= 0.0), s_cand, s)
+        if fused:
+            s = _ext().fitq_plain8_refit_reduce(qH, W_ref, u8, s)
+        else:
+            num = (qH.double() * W_ref.double()).sum(dim=1, keepdim=True)
+            den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
+            valid = (den > 0) & (num > 0)
+            s_cand = fp16_round(torch.where(valid, (num / den.clamp_min(1e-30)).float(), s))
+            ok = valid & torch.isfinite(s_cand) & (s_cand > 0)
+            delta = (s_cand.double() - s.double()) * ((s_cand.double() + s.double()) * den - 2.0 * num)
+            s = torch.where(ok & (delta <= 0.0), s_cand, s)
         Qm = s * q
     return Qm.T.contiguous(), u8.T.contiguous(), s.flatten()
+
+
+@torch.no_grad()
+def _ldlq_plain8_many(weights: list[torch.Tensor], Hs: list[torch.Tensor], lazy: int = 128):
+    """Batched FITQ plain8 over M matrices of identical [k, n] geometry on CUDA, bit-identical to
+    calling `_fitq_ldlq` (`ldlq_plain8` + flip + `_tile`) on each matrix individually.
+
+    Deduplicates the FP64 reverse-Cholesky inverse factor U and symmetric refit Hessian Hf across
+    matrices sharing the exact same Hessian tensor (e.g. gate_proj + up_proj).
+    """
+    count = len(weights)
+    k, n = weights[0].shape
+    device = weights[0].device
+    W = torch.stack([w.flip(0).T for w in weights], dim=0).contiguous()  # [M, n_out, n_in]
+    if not bool(torch.isfinite(W).all()):
+        raise ValueError("FITQ plain8: non-finite weights")
+    n_out, n_in = n, k
+    W_ref = W.clone()
+    s = _row_scale(W.abs().amax(dim=2, keepdim=True) / 127.0)  # [M, n_out, 1]
+    z = 128.0
+
+    # Deduplicate Hessians by object identity (shared-Hessian prepare passes the identical tensor).
+    unique_map: dict[int, int] = {}
+    unique_Hs: list[torch.Tensor] = []
+    u_idx_list: list[int] = []
+    for H in Hs:
+        hid = id(H)
+        ui = unique_map.get(hid)
+        if ui is None:
+            ui = len(unique_Hs)
+            unique_map[hid] = ui
+            unique_Hs.append(H)
+        u_idx_list.append(ui)
+
+    eye = torch.eye(n_in, dtype=torch.float64, device=device)
+    U_list = []
+    Hf_list = []
+    if len(unique_Hs) > 1 and n_in <= 512:
+        from .quantize import _ensure_cuda_linalg_initialized
+        _ensure_cuda_linalg_initialized(device)
+        H_flips = [H.flip(0, 1) for H in unique_Hs]
+        Hd_batch = torch.stack([H.to(device=device, dtype=torch.float64) for H in unique_Hs], dim=0)
+        Lrev_batch, info = torch.linalg.cholesky_ex(Hd_batch)
+        if not bool((info != 0).any()):
+            eye_batch = eye.unsqueeze(0).expand(len(unique_Hs), n_in, n_in)
+            U_batch = torch.linalg.solve_triangular(Lrev_batch, eye_batch, upper=False).flip(-2, -1).float()
+            U_list = [U_batch[i] for i in range(len(unique_Hs))]
+            for H_flip in H_flips:
+                Hf = H_flip.to(device=device, dtype=torch.float32)
+                Hf_list.append((0.5 * (Hf + Hf.T)).contiguous())
+            del Hd_batch, Lrev_batch, info, eye_batch, U_batch
+        else:
+            del Hd_batch, Lrev_batch, info
+    if not U_list:
+        if len(unique_Hs) > 1:
+            from .quantize import _ensure_cuda_linalg_initialized
+            _ensure_cuda_linalg_initialized(device)
+            cur_s = torch.cuda.current_stream(device)
+            n_st = min(3 if n_in <= 2048 else 2, len(unique_Hs))
+            aux_streams = _plain8_aux_streams(device, n_st)
+            U_list = [None] * len(unique_Hs)
+            Hf_list = [None] * len(unique_Hs)
+            for wave_start in range(0, len(unique_Hs), n_st):
+                wave_end = min(wave_start + n_st, len(unique_Hs))
+                active_streams = []
+                for slot, ui in enumerate(range(wave_start, wave_end)):
+                    H = unique_Hs[ui]
+                    st = aux_streams[slot]
+                    st.wait_stream(cur_s)
+                    with torch.cuda.stream(st):
+                        Hd = H.to(device=device, dtype=torch.float64)
+                        H.record_stream(st)
+                        Lrev = torch.linalg.cholesky(Hd)
+                        eye.record_stream(st)
+                        U_u = torch.linalg.solve_triangular(Lrev, eye, upper=False).flip(-2, -1).float()
+                        del Hd, Lrev
+                        Hf = H.flip(0, 1).to(device=device, dtype=torch.float32)
+                        Hf = (0.5 * (Hf + Hf.T)).contiguous()
+                        U_u.record_stream(cur_s)
+                        Hf.record_stream(cur_s)
+                    U_list[ui] = U_u
+                    Hf_list[ui] = Hf
+                    active_streams.append(st)
+                for st in active_streams:
+                    cur_s.wait_stream(st)
+        else:
+            for H in unique_Hs:
+                Hd = H.to(device=device, dtype=torch.float64)
+                Lrev = torch.linalg.cholesky(Hd)
+                U_u = torch.linalg.solve_triangular(Lrev, eye, upper=False).flip(-2, -1).float()
+                del Hd, Lrev
+                U_list.append(U_u)
+                Hf = H.flip(0, 1).to(device=device, dtype=torch.float32)
+                Hf_list.append((0.5 * (Hf + Hf.T)).contiguous())
+    del eye
+    # Preserve native stride layout of solve_triangular().flip().float() so cuBLAS selects the exact same SGEMM kernel.
+    if U_list[0].stride(0) == 1 and U_list[0].stride(1) == n_in:
+        U_unique = torch.stack([u.T for u in U_list], dim=0).contiguous().transpose(1, 2)
+    else:
+        U_unique = torch.stack(U_list, dim=0).contiguous()  # [U_cnt, n_in, n_in]
+    if not bool(torch.isfinite(U_unique).all()):
+        raise RuntimeError("FITQ plain8: non-finite Hessian inverse factor")
+    u_idx = torch.tensor(u_idx_list, dtype=torch.int32, device=device)
+
+    ext = _ext()
+    u8 = torch.empty((count, n_out, n_in), dtype=torch.uint8, device=device)
+    E1 = torch.empty((count, n_out, lazy), dtype=torch.float32, device=device)
+    upd_buf = torch.empty(n_out * max(0, n_in - lazy), dtype=torch.float32, device=device) if n_in > lazy else None
+    for i1 in range(0, n_in, lazy):
+        i2 = min(i1 + lazy, n_in)
+        width = i2 - i1
+        E_cur = E1 if width == lazy else E1[:, :, :width].contiguous()
+        ext.fitq_plain8_block_batch(W, s, U_unique, u_idx, u8, None, E_cur, i1, i2)
+        if i2 < n_in:
+            rem = n_in - i2
+            upd = upd_buf[:n_out * rem].view(n_out, rem)
+            for m in range(count):
+                torch.matmul(E_cur[m], U_unique[u_idx_list[m], i1:i2, i2:], out=upd)
+                W[m, :, i2:].sub_(upd)
+    del W, E1, upd_buf, U_unique, U_list
+
+    # Vectorized closed-form row-scale refit across all M matrices reusing deduplicated Hf,
+    # using fused FP64 register reduction (zero intermediate FP64 global tensors).
+    q = u8.to(torch.float32) - z
+    qH = torch.empty_like(q)
+    for m in range(count):
+        torch.matmul(q[m], Hf_list[u_idx_list[m]], out=qH[m])
+    del Hf_list, q
+    s = ext.fitq_plain8_refit_reduce(qH, W_ref, u8, s).contiguous()
+    del qH, W_ref
+
+    weight_q_all = torch.empty((count, k, n), dtype=torch.float32, device=device)
+    trellis_all = torch.empty((count, k // 16, n // 16, 128), dtype=torch.int16, device=device)
+    ext.fitq_plain8_finalize_tile(u8, s, weight_q_all, trellis_all)
+    return [(weight_q_all[m], trellis_all[m], s[m].flatten()) for m in range(count)]
 
 
 _REFIT_CHUNK_ELEMENTS = 1 << 24      # elements per column chunk of the refit's FP64 work matrices
@@ -1255,9 +1446,209 @@ _HELD_OUT_CHUNK_ELEMENTS = 1 << 27   # elements per chunk of the held-out output
 REFIT_FACTOR = (0.8, 1.25)           # the refit moves no row scale by a factor outside this range
 
 
+_OZAKI_REFIT_SLICES = 5
+_OZAKI_BASE = 254.0
+
+
+def _ozaki_refit_available(weight: torch.Tensor, H: torch.Tensor) -> bool:
+    if (
+        not weight.is_cuda
+        or not H.is_cuda
+        or weight.device != H.device
+        or weight.dtype != torch.float32
+        or H.dtype != torch.float32
+        or weight.ndim != 2
+        or H.ndim != 2
+    ):
+        return False
+    k, n = weight.shape
+    if k < 16 or k > 16384 or (k & 7) != 0 or n < 8 or (n & 7) != 0 or H.shape != (k, k):
+        return False
+    from ..... import extension
+    from ....ext import exllamav3_runtime_available
+    return not extension._host_is_rocm() and exllamav3_runtime_available()
+
+
+@torch.no_grad()
+def _ozaki_refit_batch(
+    items: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    H: torch.Tensor,
+    reg_addend: float,
+    decode,
+    *,
+    rotation_out: int,
+    G_cached: torch.Tensor | None = None,
+    num_slices: int = _OZAKI_REFIT_SLICES,
+) -> list[tuple[torch.Tensor, torch.Tensor | None, int]]:
+    """Certified Base-254 Ozaki INT8 Tensor-Core row-scale refit for M matrices sharing (H, reg_addend).
+
+    Each item is ``(weight [k, n], base [k, n], trellis, srow [n], sv)``. Every column whose FP16
+    rounded minimizer and improvement sign are unconditionally certified within the Ozaki error
+    interval is accepted/rejected directly; any ambiguous column falls back to exact FP64 ``G @ col``.
+    Guaranteed 100% bit-identical to :func:`refit_row_scales` on every column.
+    """
+    from .quantize import blockwise_preapply_had_r_, rotation_width
+
+    M_total = len(items)
+    k, n = items[0][0].shape
+    rotation_width(n, rotation_out)
+    device = items[0][0].device
+    f64 = torch.float64
+    ext = _ext()
+    S = int(num_slices)
+    P = S - 1
+
+    # Slice shared undamped Hessian G = 0.5*(H + H^T) - reg*I ONCE in CUDA (zero [k, k] FP64 allocation!).
+    G_slices, G_scale = ext.fitq_ozaki_slice_sym_g_i8(H, float(reg_addend), S)
+    G_lazy = G_cached
+
+    def _get_G():
+        nonlocal G_lazy
+        if G_lazy is None:
+            G_tmp = H.to(device=device, dtype=f64, copy=True)
+            G_tmp.diagonal().sub_(float(reg_addend))
+            G_lazy = (G_tmp + G_tmp.T).mul_(0.5)
+        return G_lazy
+
+    # Exact Base-254 per-dot-product-term truncation + FP64 accumulation bound.
+    trunc_per_term = 0.25 * (_OZAKI_BASE ** (-S))
+    for a_i in range(S):
+        mb = min(S, P - a_i + 1)
+        trunc_per_term += 0.25 * (_OZAKI_BASE ** (-a_i - mb))
+    fp64_per_term = (P + 4) * math.ldexp(1.0, -52) + S * math.ldexp(1.0, -51)
+    c_bound = 1.02 * k * (trunc_per_term + fp64_per_term)
+    eps_dot = k * math.ldexp(1.0, -50)
+
+    # Bound diag_i32 temporary to <= ~256 MiB by sub-batching M if needed (still reusing G_slices!).
+    max_m = max(1, _REFIT_CHUNK_ELEMENTS // max(k * n, 1))
+    results: list[tuple[torch.Tensor, torch.Tensor | None, int]] = []
+    for m0 in range(0, M_total, max_m):
+        sub = items[m0:m0 + max_m]
+        M = len(sub)
+        MN = M * n
+        half_list = [it[3].to(device=device, dtype=torch.float16).flatten() for it in sub]
+        s_all = torch.cat(half_list).to(f64) if M > 1 else half_list[0].to(f64)
+        W_batch = sub[0][0].unsqueeze(0) if M == 1 else torch.stack([it[0] for it in sub], dim=0)
+        B_batch = sub[0][1].unsqueeze(0) if M == 1 else torch.stack([it[1] for it in sub], dim=0)
+
+        M_slices_T, M_scale, x_gs, w_gs = ext.fitq_ozaki_slice_refit_m_i8(W_batch, B_batch, G_scale, S)
+        diag_i32 = ext.fitq_ozaki_int8_gemm_diags(G_slices, M_slices_T, P, 1)
+        del M_slices_T
+
+        e, g, a, e_abs, g_abs, a_abs = ext.fitq_ozaki_refit_reduce(W_batch, B_batch, diag_i32, G_scale, M_scale)
+        del diag_i32
+
+        err_x = M_scale[:MN] * c_bound
+        err_w = M_scale[MN:] * c_bound
+        de = (x_gs * err_x + eps_dot * e_abs) * 1.05
+        dg = (w_gs * err_x + eps_dot * g_abs) * 1.05
+        da = (w_gs * err_w + eps_dot * a_abs) * 1.05
+
+        a_lo = a - da
+        a_hi = a + da
+        g_lo = g - dg
+        g_hi = g + dg
+        fin_ag = (
+            torch.isfinite(a_lo) & torch.isfinite(a_hi)
+            & torch.isfinite(g_lo) & torch.isfinite(g_hi)
+            & torch.isfinite(e) & torch.isfinite(de)
+        )
+        cert_live = fin_ag & (a_lo > 0.0)
+        cert_dead = fin_ag & (a_hi <= 0.0)
+        safe_a_lo = torch.where(cert_live, a_lo, torch.ones_like(a_lo))
+        safe_a_hi = torch.where(cert_live, a_hi, torch.ones_like(a_hi))
+        r_lo = torch.where(g_lo >= 0.0, g_lo / safe_a_hi, g_lo / safe_a_lo)
+        r_hi = torch.where(g_hi >= 0.0, g_hi / safe_a_lo, g_hi / safe_a_hi)
+        t_lo = s_all * (1.0 + r_lo).clamp(*REFIT_FACTOR) * (1.0 - 1e-14)
+        t_hi = s_all * (1.0 + r_hi).clamp(*REFIT_FACTOR) * (1.0 + 1e-14)
+        s_cand_lo = t_lo.to(torch.float16).to(f64)
+        s_cand_hi = t_hi.to(torch.float16).to(f64)
+        cert_scand = cert_live & (s_cand_lo == s_cand_hi)
+
+        s_cand = s_cand_lo
+        ok = cert_scand & torch.isfinite(s_cand) & (s_cand > 0)
+        delta = s_cand / s_all - 1.0
+        chg_hat = delta * (delta * a - 2.0 * g)
+        d_abs = delta.abs()
+        d_chg = d_abs * (d_abs * da + 2.0 * dg) * 1.05 + 1e-14 * d_abs * (d_abs * a.abs() + 2.0 * g.abs())
+        cert_chg_sign = (chg_hat + d_chg < 0.0) | (chg_hat - d_chg >= 0.0)
+        echg_hat = e + chg_hat
+        d_echg = (de + d_chg) * 1.05 + 1e-14 * (e.abs() + chg_hat.abs())
+        cert_echg_sign = (echg_hat - d_echg >= 0.0) | (echg_hat + d_echg < 0.0)
+        need_echg = ok & (chg_hat + d_chg < 0.0)
+        cert_accept = cert_dead | (cert_scand & (~ok | (cert_chg_sign & (~need_echg | cert_echg_sign))))
+        accept = ok & (chg_hat < 0.0) & (echg_hat >= 0.0)
+
+        # Coalesce ambig count, per-matrix accepted counts, and dropped flags into ONE host sync!
+        ambig_mask = ~cert_accept
+        dropped_list = [(it[4] == 0).to(device=device).reshape(1, n) for it in sub]
+        sync_vec = torch.cat([
+            ambig_mask.sum().reshape(1).to(torch.int64),
+            accept.view(M, n).sum(dim=1).to(torch.int64),
+            torch.stack([d.any().to(torch.int64) for d in dropped_list]),
+        ]).tolist()
+        n_ambig = int(sync_vec[0])
+        acc_counts = [int(v) for v in sync_vec[1:1 + M]]
+        has_dropped = [bool(v) for v in sync_vec[1 + M:1 + 2 * M]]
+
+        if n_ambig > 0:
+            G = _get_G()
+            ambig = ambig_mask.nonzero(as_tuple=False).flatten()
+            W_flat = W_batch.transpose(0, 1).reshape(k, MN)
+            B_flat = B_batch.transpose(0, 1).reshape(k, MN)
+            Wc_a = B_flat[:, ambig].to(f64)
+            X_a = W_flat[:, ambig].to(f64) - Wc_a
+            GX_a = G @ X_a
+            e_a = (X_a * GX_a).sum(dim=0)
+            g_a = (Wc_a * GX_a).sum(dim=0)
+            a_a = (Wc_a * (G @ Wc_a)).sum(dim=0)
+            live_a = (a_a > 0) & torch.isfinite(a_a) & torch.isfinite(g_a)
+            s_a = s_all[ambig]
+            t_a = s_a * (1.0 + g_a / torch.where(live_a, a_a, torch.ones_like(a_a))).clamp(*REFIT_FACTOR)
+            sc_a = t_a.to(torch.float16).to(f64)
+            ok_a = live_a & torch.isfinite(sc_a) & (sc_a > 0)
+            del_a = sc_a / s_a - 1.0
+            chg_a = del_a * (del_a * a_a - 2.0 * g_a)
+            acc_a = ok_a & (chg_a < 0.0) & (e_a + chg_a >= 0.0)
+            s_cand[ambig] = sc_a
+            accept[ambig] = acc_a
+            acc_counts = [int(v) for v in accept.view(M, n).sum(dim=1).tolist()]
+
+        accept_2d = accept.view(M, n)
+        scand_2d = s_cand.view(M, n)
+        s_2d = s_all.view(M, n)
+        for m_i, (weight_m, base_m, trellis_m, srow_m, _sv_m) in enumerate(sub):
+            accepted = acc_counts[m_i]
+            if not accepted:
+                results.append((srow_m, None, 0))
+                continue
+            new_srow = torch.where(accept_2d[m_i], scand_2d[m_i], s_2d[m_i]).to(torch.float32)
+            new_q = decode(trellis_m, new_srow.to(torch.float16))
+            if has_dropped[m_i]:
+                G = _get_G()
+                dropped = dropped_list[m_i]
+                step = max(1, _REFIT_CHUNK_ELEMENTS // (max(k, 1) * rotation_out)) * rotation_out
+                moved = torch.zeros((), dtype=f64, device=device)
+                for start in range(0, n, step):
+                    c = slice(start, min(start + step, n))
+                    b64, n64 = base_m[:, c].to(f64), new_q[:, c].to(f64)
+                    diff, total = b64 - n64, 2.0 * weight_m[:, c].to(f64) - b64 - n64
+                    del b64, n64
+                    for part in (diff, total):
+                        blockwise_preapply_had_r_(part, rotation_out)
+                        part.masked_fill_(dropped[:, c], 0.0)
+                    moved += (diff * (G @ total)).sum()
+                if not float(moved) < 0.0:
+                    results.append((srow_m, None, 0))
+                    continue
+            results.append((new_srow, new_q, accepted))
+    return results
+
+
 @torch.no_grad()
 def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, H: torch.Tensor,
-                     reg_addend: float, sv: torch.Tensor, decode, *, rotation_out: int):
+                     reg_addend: float, sv: torch.Tensor, decode, *, rotation_out: int,
+                     base_q: torch.Tensor | None = None, G_cached: torch.Tensor | None = None):
     """Closed-form FP16-aware refit of the row scales of a FITQ trellis code on fixed codes: plain8's refit
     (`ldlq_plain8`) for the codes that have no refit of their own.
 
@@ -1285,10 +1676,18 @@ def refit_row_scales(weight: torch.Tensor, trellis: torch.Tensor, srow: torch.Te
     device = weight.device
     f64 = torch.float64
     half = srow.to(device=device, dtype=torch.float16).flatten()      # what is serialized, and the baseline
-    base = decode(trellis, half)
-    G = H.to(device=device, dtype=f64, copy=True)
-    G.diagonal().sub_(float(reg_addend))
-    G = (G + G.T).mul_(0.5)
+    base = base_q if base_q is not None else decode(trellis, half)
+    if _ozaki_refit_available(weight, H):
+        return _ozaki_refit_batch(
+            [(weight, base, trellis, srow, sv)], H, reg_addend, decode,
+            rotation_out=rotation_out, G_cached=G_cached,
+        )[0]
+    if G_cached is not None:
+        G = G_cached
+    else:
+        G = H.to(device=device, dtype=f64, copy=True)
+        G.diagonal().sub_(float(reg_addend))
+        G = (G + G.T).mul_(0.5)
     a, g, e = (torch.empty(n, dtype=f64, device=device) for _ in range(3))
     # Whole output rotation blocks per chunk, so that the delivered check below can rotate a chunk on its own.
     step = max(1, _REFIT_CHUNK_ELEMENTS // (max(k, 1) * rotation_out)) * rotation_out
@@ -1337,20 +1736,42 @@ def hessian_error(E, weight, H, reg: float):
 
     if H is None:
         return "not_applicable_fallback", None, None, None
-    num = float(Q.block_trace(E, H).item()) - reg * float(Q._chunked_frobenius_sq(E).item())
-    den = float(Q.block_trace(weight, H).item()) - reg * float(Q._chunked_frobenius_sq(weight).item())
+    tr_e = tr_w = None
+    if E.is_cuda and E.shape == weight.shape:
+        try:
+            n = E.shape[1]
+            EW = torch.cat([E, weight], dim=1)
+            HEW = H @ EW
+            tr_e = (HEW[:, :n] * E).sum(dtype=torch.float64)
+            tr_w = (HEW[:, n:] * weight).sum(dtype=torch.float64)
+            del EW, HEW
+        except torch.OutOfMemoryError:
+            tr_e = tr_w = None
+    if tr_e is None:
+        tr_e = Q.block_trace(E, H)
+        tr_w = Q.block_trace(weight, H)
+    sq_e = Q._chunked_frobenius_sq(E)
+    sq_w = Q._chunked_frobenius_sq(weight)
+    tr_e_v, sq_e_v, tr_w_v, sq_w_v = torch.stack([tr_e, sq_e, tr_w, sq_w]).tolist()
+    num = float(tr_e_v) - reg * float(sq_e_v)
+    den = float(tr_w_v) - reg * float(sq_w_v)
     if den > 0 and num >= 0 and math.isfinite(num) and math.isfinite(den):
         return "ok", num, den, num / den
     return "undamped_cancellation", num, den, None
 
 
-def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, decode, rotation_out: int, plain8=False):
+def _refit_finished(weight, weight_q, trellis, srow, H, sv, *, reg: float, decode, rotation_out: int, plain8=False,
+                    G_cached: torch.Tensor | None = None, refit_result=None):
     """The row-scale refit of one encoded matrix, the last step of every FITQ code: (srow, weight_q, metrics)."""
     if plain8:
         return srow, weight_q, {"status": "plain8_refits_in_ldlq"}
     if H is None:
         return srow, weight_q, {"status": "skipped_fallback"}
-    srow, refit_q, accepted = refit_row_scales(weight, trellis, srow, H, reg, sv, decode, rotation_out=rotation_out)
+    if refit_result is not None:
+        srow, refit_q, accepted = refit_result
+    else:
+        srow, refit_q, accepted = refit_row_scales(
+            weight, trellis, srow, H, reg, sv, decode, rotation_out=rotation_out, base_q=weight_q, G_cached=G_cached)
     return srow, weight_q if refit_q is None else refit_q, {"status": "ok" if accepted else "no_improvement",
                                                            "accepted_columns": accepted}
 
@@ -1465,7 +1886,11 @@ def _finish_fitq_prepare(state, H_data, quant_args, verbose):
     if not state.pop("fresh") and not (cached is not None and torch.equal(cached, state["su"].detach().cpu())):
         raise ValueError("FITQ needs a Hessian it can conjugate with this matrix's suh: pass the raw capture, or one "
                          "that keeps H_mean; this one was finalized with another suh and holds no H_mean")
-    q_fallback, H, L, _su, _diag = Q.finalize_capture_H(H_data, quant_args, verbose, su_scale=state["su"])
+    q_fallback, H, L, _su, _diag = Q.finalize_capture_H(
+        H_data, quant_args, verbose, su_scale=state["su"],
+        keep_H_on_device=bool(H_data.get("single_use")),
+        skip_ldl=(state["code"] is PLAIN8),
+    )
     if H_data.get("L") is not None and H_data.get("single_use"):
         H_data["L"] = None
     state.update(H=None if q_fallback else H.to(device), L=None if q_fallback or L is None else L.to(device),
@@ -1496,7 +1921,7 @@ def _fitq_ldlq(state: dict, pb=None):
 
 @torch.no_grad()
 def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, srow: torch.Tensor, quant_args: dict,
-                 return_weight_q: bool):
+                 return_weight_q: bool, *, G_cached: torch.Tensor | None = None, refit_result=None):
     """Phase 3 of quantize_fitq: error metrics and the packed tensors of one matrix."""
     from . import quantize as Q
 
@@ -1510,7 +1935,8 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
     # suh. plain8 refits its scales inside ldlq_plain8.
     srow, weight_q, refit_metrics = _refit_finished(
         weight, weight_q, trellis, srow, H, sv, reg=reg, plain8=code is PLAIN8, rotation_out=rotation[1],
-        decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code))
+        decode=lambda tiles, scale: reconstruct_rotated(tiles, scale, code), G_cached=G_cached,
+        refit_result=refit_result)
 
     E = weight - weight_q
     error_metrics = Q.reconstruction_error_metrics(E, weight)
@@ -1634,7 +2060,7 @@ def held_out_errors(weight: torch.Tensor, tensors: dict, rows: torch.Tensor) -> 
     return float(exact / total), float(int8 / total)
 
 
-MANY_MAX_BATCH = 16                  # matrices per lockstep LDLQ batch
+MANY_MAX_BATCH = 32                  # matrices per lockstep LDLQ batch
 
 
 def batch_entry_bytes(k: int, n: int) -> int:
@@ -1646,12 +2072,17 @@ def batch_entry_bytes(k: int, n: int) -> int:
 def _batch_key(weight: torch.Tensor, quant_args: dict, codes: dict):
     """The lockstep batch a matrix can join, from its arguments alone (before any mutation); None = alone."""
     code = code_for_width(quant_args["K"], codes)
-    keep = int(quant_args.get("fitq_keep", code.default_keep))
     device = torch.device(quant_args["devices"][0])
     k, n = weight.shape
-    if (code is PLAIN8 or device.type != "cuda" or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128 or n % 128
-            or "rotation" not in quant_args):
+    if device.type != "cuda" or k % 128 or n % 128 or "rotation" not in quant_args:
         return None              # alone: quantize_fitq refuses a matrix without its rotation
+    if code is PLAIN8:
+        if not _plain8_fused(weight, 128):
+            return None
+        return code.code_id, 0, k, n, tuple(quant_args["rotation"]), str(device)
+    keep = int(quant_args.get("fitq_keep", code.default_keep))
+    if not 1 <= keep <= _BEAM_MAX_KEEP:
+        return None
     return code.code_id, keep, k, n, tuple(quant_args["rotation"]), str(device)
 
 
@@ -1660,9 +2091,7 @@ def _ldlq_many(code, weights: list, Ls: list, keep: int):
     if isinstance(code, SyavCode):
         return _ldlq_syav_many(weights, Ls, code, keep)
     if isinstance(code, QCode):
-        results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
-        return None if results is None else [(q, fitq_q.pack_states_to_trellis(states, code), srow)
-                                             for q, states, srow in results]
+        return fitq_q.ldlq_q_batch(weights, Ls, code, keep, direct_trellis=True)
     if isinstance(code, StreamCode):
         return fitq_stream.ldlq_many(weights, Ls, code, keep)
     return _ldlq_split_batch(weights, Ls, code, keep)
@@ -1707,36 +2136,133 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
             chunk = members[start:start + size]
             from . import quantize as Q
 
-            states = {}
-            if any(arguments[i].get("batch_ldl") for i in chunk):
-                states = {i: _fitq_prepare(*entries[i], code, verbose, defer_factor=True) for i in chunk}
-                Q._prefactor_private([entries[i][1] for i in chunk], [states[i]["su"] for i in chunk],
-                                     [arguments[i] for i in chunk])
+            states = {i: _fitq_prepare(*entries[i], code, verbose, defer_factor=True) for i in chunk}
+            # Deduplicate identical shared raw Hessians (e.g. gate_proj + up_proj) within the chunk.
+            dedup_leaders: dict[tuple, int] = {}
+            dup_of: dict[int, int] = {}
+            unique_idx: list[int] = []
             for i in chunk:
-                if i in states:
-                    _finish_fitq_prepare(states[i], entries[i][1], arguments[i], verbose)
-                else:
-                    states[i] = _fitq_prepare(*entries[i], code, verbose)
+                H_data = entries[i][1]
+                raw_key = H_data.get("_shared_raw_key")
+                can_dedup = (
+                    raw_key is not None
+                    and H_data.get("single_use")
+                    and not H_data.get("finalized")
+                    and not states[i]["input_scales"]
+                    and "seed" in arguments[i]
+                )
+                if can_dedup:
+                    dkey = (
+                        raw_key,
+                        int(arguments[i]["seed"]),
+                        float(arguments[i].get("sigma_reg", 0.025)),
+                        states[i]["rotation"][0],
+                        int(H_data["count"]),
+                    )
+                    leader = dedup_leaders.get(dkey)
+                    if leader is not None:
+                        dup_of[i] = leader
+                        continue
+                    dedup_leaders[dkey] = i
+                unique_idx.append(i)
+
+            if any(arguments[i].get("batch_ldl") for i in unique_idx) and code is not PLAIN8:
+                Q._prefactor_private([entries[i][1] for i in unique_idx], [states[i]["su"] for i in unique_idx],
+                                     [arguments[i] for i in unique_idx])
+            for i in unique_idx:
+                _finish_fitq_prepare(states[i], entries[i][1], arguments[i], verbose)
                 entries[i] = None
-            # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as quantize_fitq would.
-            lockstep = [index for index in chunk if states[index]["L"] is not None]
-            results = None
-            if len(lockstep) > 1:
-                results = _ldlq_many(code, [states[i]["weight"] for i in lockstep],
-                                     [states[i]["L"] for i in lockstep], keep)
-            fitted = dict(zip(lockstep, results)) if results is not None else {}
-            del results
+            for i, leader in dup_of.items():
+                l_state = states[leader]
+                states[i].pop("fresh", None)
+                states[i].update(H=l_state["H"], L=l_state["L"], q_fallback=l_state["q_fallback"])
+                l_args = arguments[leader]
+                for meta_k in Q._HESSIAN_META_KEYS:
+                    if meta_k in l_args:
+                        arguments[i][meta_k] = l_args[meta_k]
+                entries[i] = None
+
+            if code is PLAIN8:
+                lockstep = [index for index in chunk if not states[index]["q_fallback"] and states[index]["H"] is not None]
+                results = None
+                if len(lockstep) > 1:
+                    results = _ldlq_plain8_many([states[i]["weight"] for i in lockstep],
+                                                [states[i]["H"] for i in lockstep])
+                fitted = dict(zip(lockstep, results)) if results is not None else {}
+                del results
+            else:
+                # A matrix whose Hessian fell back has no LDL factor: it finishes alone, as quantize_fitq would.
+                lockstep = [index for index in chunk if states[index]["L"] is not None]
+                results = None
+                if len(lockstep) > 1:
+                    results = _ldlq_many(code, [states[i]["weight"] for i in lockstep],
+                                         [states[i]["L"] for i in lockstep], keep)
+                fitted = dict(zip(lockstep, results)) if results is not None else {}
+                del results
+
+            # Ensure every chunk entry is fitted before grouped refit.
+            for index in chunk:
+                if index not in fitted:
+                    fitted[index] = _fitq_ldlq(states[index])
+                else:
+                    states[index]["L"] = None
+
+            # Group entries sharing (H, reg_val) for batched certified Ozaki INT8 row-scale refit
+            # (slices G ONCE and runs one wider INT8 Tensor-Core GEMM across e.g. gate_proj + up_proj!).
+            refit_results: dict[int, tuple] = {}
+            g_cache: dict[tuple[int, float], torch.Tensor] = {}
+            if code is not PLAIN8:
+                oz_groups: dict[tuple[int, float], list[int]] = {}
+                h_use_counts: dict[int, int] = {}
+                for idx_c in chunk:
+                    Hc = states[idx_c]["H"]
+                    if Hc is not None:
+                        h_use_counts[id(Hc)] = h_use_counts.get(id(Hc), 0) + 1
+                        if _ozaki_refit_available(states[idx_c]["weight"], Hc):
+                            reg_v = float(arguments[idx_c].get("hessian_regularization_diagonal_addend", 0.0))
+                            oz_groups.setdefault((id(Hc), reg_v), []).append(idx_c)
+                if oz_groups:
+                    decode_fn = lambda tiles, scale: reconstruct_rotated(tiles, scale, code)
+                    for (_hid, reg_v), grp in oz_groups.items():
+                        Hc = states[grp[0]]["H"]
+                        rot_out = states[grp[0]]["rotation"][1]
+                        batch_items = [
+                            (
+                                states[idx_c]["weight"],
+                                fitted[idx_c][0],
+                                fitted[idx_c][1].reshape(k // 16, n // 16, code.tile_width),
+                                fitted[idx_c][2],
+                                states[idx_c]["sv"],
+                            )
+                            for idx_c in grp
+                        ]
+                        grp_res = _ozaki_refit_batch(
+                            batch_items, Hc, reg_v, decode_fn, rotation_out=rot_out,
+                        )
+                        for idx_c, res_c in zip(grp, grp_res):
+                            refit_results[idx_c] = res_c
+            else:
+                h_use_counts = {}
+
             for index in chunk:
                 state = states.pop(index)
-                fit = fitted.pop(index, None)
-                if fit is None:
-                    fit = _fitq_ldlq(state)                # alone, or the batch handed a retry back
-                else:
-                    state["L"] = None
-                weight_q, trellis, srow = fit
-                del fit
-                out[index] = _fitq_finish(state, weight_q, trellis, srow, arguments[index], return_weight_q)
+                weight_q, trellis, srow = fitted.pop(index)
+                pre_refit = refit_results.pop(index, None)
+                G_cached = None
+                Hc = state["H"]
+                if pre_refit is None and code is not PLAIN8 and Hc is not None and h_use_counts.get(id(Hc), 0) > 1:
+                    reg_val = float(arguments[index].get("hessian_regularization_diagonal_addend", 0.0))
+                    gkey = (id(Hc), reg_val)
+                    G_cached = g_cache.get(gkey)
+                    if G_cached is None:
+                        G_tmp = Hc.to(device=state["weight"].device, dtype=torch.float64, copy=True)
+                        G_tmp.diagonal().sub_(reg_val)
+                        G_cached = (G_tmp + G_tmp.T).mul_(0.5)
+                        g_cache[gkey] = G_cached
+                out[index] = _fitq_finish(state, weight_q, trellis, srow, arguments[index], return_weight_q,
+                                          G_cached=G_cached, refit_result=pre_refit)
                 del state, weight_q, trellis, srow
+            g_cache.clear()
     return out
 
 

@@ -623,12 +623,15 @@ def ldlq_q_batch(
     Ls: list[torch.Tensor | None],
     code: QCode,
     keep: int = DEFAULT_KEEP,
+    *,
+    direct_trellis: bool = False,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
     """Lockstep batched LDLQ over several matrices of identical [k, n] geometry on CUDA.
 
     Bit-identical to calling `ldlq_q` on each matrix individually.
-    Returns `[(weight_q, states, srow), ...]`, or `None` if any tile triggers the retry flag
-    (caller reruns each matrix individually via `ldlq_q`).
+    Returns `[(weight_q, states, srow), ...]` (or `[(weight_q, trellis, srow), ...]` when
+    `direct_trellis=True`), or `None` if any tile triggers the retry flag (caller reruns each
+    matrix individually via `ldlq_q`).
     """
     count = len(weights)
     if count == 0 or len(Ls) != count:
@@ -647,25 +650,34 @@ def ldlq_q_batch(
     tn, buf_k = n // 16, 128
     ext = _ext()
     fv_cpu = _STD_FV_CPU
+    # Keep exact [count, k, n] layout for prod/diffs so baddbmm/addmm_ match solo strides bit-for-bit.
     srows = [_fitq()._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
+    srow_cat = torch.cat(srows)
     has_L = any(L is not None for L in Ls)
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
-    quant = torch.empty_like(prod)
-    diffs = torch.empty((count, buf_k, n), dtype=torch.float32, device=device) if has_L else None
-    states_all = torch.empty((count, k // 16, tn, 64), dtype=torch.int64, device=device)
+    quant = torch.empty((count, k, n), dtype=torch.float32, device=device)
+    diffs = torch.zeros((count, buf_k, n), dtype=torch.float32, device=device) if has_L else None
+    pack_direct = direct_trellis and code.f_bits == 0 and keep <= 1024
+    if pack_direct:
+        trellises_u32 = torch.empty((count, k // 16, tn, 16), dtype=torch.int32, device=device)
+        states_all = None
+    else:
+        trellises_u32 = None
+        states_all = torch.empty((count, k // 16, tn, 64), dtype=torch.int64, device=device)
     status_acc = torch.zeros(1, dtype=torch.int32, device=device)
     empty_f32 = _empty_cached(device, torch.float32)
 
-    srow_cat = torch.cat(srows)
-    w_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    comp_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    q_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
-    diff_cat = torch.empty((16, count * n), dtype=torch.float32, device=device) if has_L else empty_f32
-    states_cat = torch.empty((count * tn, 64), dtype=torch.int64, device=device)
+    if count > 1:
+        w_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        comp_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        q_cat = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        diff_cat = torch.empty((16, count * n), dtype=torch.float32, device=device) if has_L else empty_f32
+        tr_cat = torch.empty((count * tn, 16), dtype=torch.int32, device=device) if pack_direct else None
+        st_cat = None if pack_direct else torch.empty((count * tn, 64), dtype=torch.int64, device=device)
 
     for j in range(k, 0, -buf_k):
         i = j - buf_k
-        span = torch.stack([w[i:j] for w in weights])
+        span = torch.stack([w[i:j] for w in weights]) if count > 1 else None
         if has_L:
             diagonal = torch.stack([
                 L[i:j, i:j] if L is not None else torch.zeros((buf_k, buf_k), device=device, dtype=torch.float32)
@@ -677,16 +689,39 @@ def ldlq_q_batch(
             comp = prod[:, i + bi:i + bj]
             if has_L and bj < buf_k:
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
-            w_cat.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
-            comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
-            ext.fitq_split_encode_ldlq_block(
-                w_cat, comp_cat, srow_cat, q_cat, diff_cat, states_cat, status_acc,
-                code.qmode, code.f_bits, code.sc, code.delta, int(keep), fv_cpu, code.centre, code.unit,
-            )
-            quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
-            if has_L:
-                diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
-            states_all[:, blk_idx].copy_(states_cat.view(count, tn, 64))
+            if count == 1:
+                w_cur = weights[0][i + bi:i + bj]
+                comp_cur = comp[0]
+                q_cur = quant[0, i + bi:i + bj]
+                diff_cur = diffs[0, bi:bj] if has_L else empty_f32
+                if pack_direct:
+                    ext.fitq_split_encode_ldlq_block_packed(
+                        w_cur, comp_cur, srow_cat, q_cur, diff_cur, trellises_u32[0, blk_idx], status_acc,
+                        code.qmode, code.f_bits, code.sc, code.delta, int(keep), fv_cpu, code.centre, code.unit, 1,
+                    )
+                else:
+                    ext.fitq_split_encode_ldlq_block(
+                        w_cur, comp_cur, srow_cat, q_cur, diff_cur, states_all[0, blk_idx], status_acc,
+                        code.qmode, code.f_bits, code.sc, code.delta, int(keep), fv_cpu, code.centre, code.unit,
+                    )
+            else:
+                w_cat.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
+                comp_cat.view(16, count, n).copy_(comp.transpose(0, 1))
+                if pack_direct:
+                    ext.fitq_split_encode_ldlq_block_packed(
+                        w_cat, comp_cat, srow_cat, q_cat, diff_cat, tr_cat, status_acc,
+                        code.qmode, code.f_bits, code.sc, code.delta, int(keep), fv_cpu, code.centre, code.unit, 1,
+                    )
+                    trellises_u32[:, blk_idx].copy_(tr_cat.view(count, tn, 16))
+                else:
+                    ext.fitq_split_encode_ldlq_block(
+                        w_cat, comp_cat, srow_cat, q_cat, diff_cat, st_cat, status_acc,
+                        code.qmode, code.f_bits, code.sc, code.delta, int(keep), fv_cpu, code.centre, code.unit,
+                    )
+                    states_all[:, blk_idx].copy_(st_cat.view(count, tn, 64))
+                quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
+                if has_L:
+                    diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
         if has_L and i > 0:
             for m in range(count):
                 if Ls[m] is not None:
@@ -698,4 +733,14 @@ def ldlq_q_batch(
         raise RuntimeError("FITQ split encoder: non-finite targets in ldlq_q_batch")
     if st_err & 4:
         raise RuntimeError("FITQ split ldlq produced non-finite weights")
-    return [(q, st.clone(), sr) for q, st, sr in zip(quant, states_all, srows)]
+    if pack_direct:
+        return [(quant[m].clone() if count > 1 else quant[m],
+                 (trellises_u32[m].clone() if count > 1 else trellises_u32[m]).view(torch.int16), srows[m])
+                for m in range(count)]
+    if direct_trellis:
+        return [(quant[m].clone() if count > 1 else quant[m],
+                 pack_states_to_trellis(states_all[m], code), srows[m])
+                for m in range(count)]
+    return [(quant[m].clone() if count > 1 else quant[m],
+             states_all[m].clone() if count > 1 else states_all[m], srows[m])
+            for m in range(count)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Host entry point of the FITQ plain8 lazy-block kernel (fitq_plain8.cu).
+// Host entry points of the FITQ plain8 lazy-block and finalize kernels (fitq_plain8.cu).
 #pragma once
 
 #include <ATen/Tensor.h>
@@ -7,9 +7,6 @@
 // One lazy block (columns i1..i2) of fitq.ldlq_plain8's column loop for every row at once, op for op:
 //   u = clamp(round(w / s) + 128, 1, 255), q = s * (u - 128), then, with U, e = (w - q) / U[j, j] and the
 //   rest of the block's row updated as w[c] -= e * U[j, c] (one rounded product, one rounded difference).
-// W [rows, cols] fp32 is read (the block's start values), never written; s [rows, 1] fp32 row scales;
-// U [cols, cols] fp32 the upper inverse factor, any strides (ignored without has_u); u8 [rows, cols] uint8
-// and Q [rows, cols] fp32 receive the block's columns; E [rows, i2 - i1] fp32 the block's scaled errors.
 void fitq_plain8_block(
     at::Tensor W,
     at::Tensor s,
@@ -20,3 +17,32 @@ void fitq_plain8_block(
     int64_t i1,
     int64_t i2,
     bool has_u);
+
+// Batched lazy block for M matrices [M, rows, cols] sharing deduplicated U_unique [U_cnt, cols, cols] indexed by u_idx [M] int32.
+void fitq_plain8_block_batch(
+    at::Tensor W,
+    at::Tensor s,
+    at::Tensor U_unique,
+    at::Tensor u_idx,
+    at::Tensor u8,
+    at::Tensor Q,
+    at::Tensor E,
+    int64_t i1,
+    int64_t i2,
+    bool has_u);
+
+// Fused plain8 finalize for M matrices: takes u8 [M, n_out, n_in] (flipped-input orientation) and s [M, n_out, 1],
+// writes weight_q [M, n_in, n_out] = (s * (u8 - 128)).T.flip(0) and trellis [M, n_in/16, n_out/16, 128] int16 = _tile(u8.T.flip(0)).view(int16).
+void fitq_plain8_finalize_tile(
+    at::Tensor u8,
+    at::Tensor s,
+    at::Tensor weight_q_out,
+    at::Tensor trellis_out);
+
+// Fused FP64 row-scale refit reduction for plain8: computes num = sum(qH * W_ref), den = sum(qH * (u8 - 128)),
+// and updates s where valid & delta <= 0 with zero intermediate FP64 global tensors.
+at::Tensor fitq_plain8_refit_reduce(
+    at::Tensor qH,
+    at::Tensor W_ref,
+    at::Tensor u8,
+    at::Tensor s);

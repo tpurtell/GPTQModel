@@ -193,6 +193,8 @@ struct KernelIO {
   int* tile_ctr;
   int* hdr;
   int* retry_idx;
+  const int* retry_list;
+  int* retry_cnt;
   int B, n, K, out_dim, persistent;
 };
 
@@ -1578,6 +1580,23 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq_beam_kernel(
   using L = Lay<KM, NT, CAP>;
   uint32_t* const bt_tile = io.bt_pool + (size_t)blockIdx.x * (size_t)io.n * (size_t)io.K;
 
+  if (io.retry_list != nullptr) {
+    if (threadIdx.x == 0) L::F()->cnt = *io.retry_cnt;
+    __syncthreads();
+    const int n_retry = L::F()->cnt;
+    if (n_retry <= 0) return;
+    while (true) {
+      if (threadIdx.x == 0) L::F()->tile_b = atomicAdd(io.tile_ctr, 1);
+      __syncthreads();
+      const int ridx = L::F()->tile_b;
+      if (ridx >= n_retry) break;
+      const int b = io.retry_list[ridx];
+      encode_one_tile<QM, KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
+      __syncthreads();
+    }
+    return;
+  }
+
   if (!io.persistent) {
     const int b = (int)blockIdx.x;
     if (b >= io.B) return;
@@ -1783,6 +1802,8 @@ static void dispatch_one(
   io.tile_ctr = meta_p + 2;
   io.hdr = LDLQ_MODE ? status_acc_p : meta_p;
   io.retry_idx = LDLQ_MODE ? nullptr : ws.retry.data_ptr<int>();
+  io.retry_list = nullptr;
+  io.retry_cnt = nullptr;
   io.B = B;
   io.n = n;
   io.K = K;
@@ -1791,6 +1812,105 @@ static void dispatch_one(
 
   kern<<<grid, NT, smem, stream>>>(a, io);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+#include "fitq_supernova.cuh"
+
+template <int SN_QM, int PACK_MODE, int NT, int NSP, int MIN_BLKS, bool LDLQ_MODE>
+static void dispatch_sn_one(
+    int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev,
+    BeamWorkspace& ws,
+    const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
+    int B, int K, int out_dim, const BeamArgs& a,
+    int64_t* states_p, float* bq_p, float* diff_p, int64_t* words_p, uint32_t* trellis_p,
+    int* status_acc_p) {
+  constexpr int KM = 1024;
+  constexpr int HT_N = 1024;
+  constexpr int BUF_UNIQ = 7680;
+  using L = fitq_sn::LaySN<SN_QM, 8, KM, HT_N, BUF_UNIQ, NT>;
+  constexpr int smem = L::total;
+  auto kern = fitq_sn::fitq_sn_kern<SN_QM, 8, fitq_sn::SN_SCR_Q8, PACK_MODE, KM, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  const int active_blks = configure_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
+  const int nres = max(1, di.sm_count * active_blks);
+  const bool persistent = (B > nres);
+  const int grid = persistent ? nres : B;
+  constexpr int FB_QM = (SN_QM == fitq_sn::SN_Q4) ? 4 : 3;
+  const int grid_fb = LDLQ_MODE ? min(B, 4) : 0;
+  const int64_t sn_words = (int64_t)grid * L::pool_words_per_blk(K);
+  const int64_t fb_words = (int64_t)grid_fb * (int64_t)64 * (int64_t)K;
+
+  ws.ensure(max(sn_words, fb_words),
+            (int64_t)B,
+            !LDLQ_MODE,
+            tdev);
+  if constexpr (!LDLQ_MODE) {
+    ws.h_hdr[0] = 0;
+    ws.h_hdr[1] = 0;
+  }
+
+  int* meta_p = ws.meta.data_ptr<int>();
+  C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
+
+  fitq_sn::SnArgs sa{};
+  sa.f_bits = a.f_bits;
+  sa.sc = a.sc;
+  sa.delta = a.delta;
+  sa.centre = a.centre;
+  sa.unit = a.unit;
+  sa.tmul = 1.25f;
+
+  fitq_sn::SnIO io{};
+  io.x_in = Xp;
+  io.b_w = bw_p;
+  io.comp = comp_p;
+  io.srow = srow_p;
+  io.b_q_out = bq_p;
+  io.diff_out = diff_p;
+  io.states_out = states_p;
+  io.words_out = words_p;
+  io.trellis_u32_out = trellis_p;
+  io.status_out = nullptr;
+  io.status_acc = LDLQ_MODE ? status_acc_p : nullptr;
+  io.meta = meta_p;
+  io.tile_ctr = meta_p + 2;
+  io.retry_items = ws.retry.data_ptr<int>();
+  io.pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  io.B = B;
+  io.K = K;
+  io.out_dim = out_dim;
+  io.persistent = persistent ? 1 : 0;
+
+  kern<<<grid, NT, smem, stream>>>(sa, io);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  if constexpr (LDLQ_MODE) {
+    constexpr int fb_smem = Lay<1024, 512, 128>::total;
+    auto fb_kern = fitq_beam_kernel<FB_QM, 1024, 512, 128, 2, 2, true>;
+    (void)configure_kernel(dev, reinterpret_cast<const void*>(fb_kern), fb_smem, 512);
+    KernelIO fb_io{};
+    fb_io.X = nullptr;
+    fb_io.b_w = bw_p;
+    fb_io.comp = comp_p;
+    fb_io.srow = srow_p;
+    fb_io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+    fb_io.states_out = states_p;
+    fb_io.b_q_out = bq_p;
+    fb_io.diff_out = diff_p;
+    fb_io.words_out = words_p;
+    fb_io.trellis_u32_out = trellis_p;
+    fb_io.tile_ctr = meta_p + 3;
+    fb_io.hdr = status_acc_p;
+    fb_io.retry_idx = nullptr;
+    fb_io.retry_list = ws.retry.data_ptr<int>();
+    fb_io.retry_cnt = meta_p;
+    fb_io.B = B;
+    fb_io.n = 64;
+    fb_io.K = K;
+    fb_io.out_dim = out_dim;
+    fb_io.persistent = 0;
+    fb_kern<<<grid_fb, 512, fb_smem, stream>>>(a, fb_io);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
 }
 
 template <int QM, bool LDLQ_MODE>
@@ -1805,6 +1925,22 @@ static bool launch_best(
   BeamArgs a = make_args(f_bits, sc, delta, fv, centre, unit, 1.30f);
   if (!a.is_std_fv) return false;
   const DevInfo di = get_dev_info(dev);
+  if (n == 64 && K <= 1024 && ((QM == 3 && f_bits == 2) || (QM == 4 && f_bits == 4))) {
+    constexpr int SN_QM = (QM == 4) ? fitq_sn::SN_Q4 : fitq_sn::SN_Q3;
+    constexpr int PACK_MODE = LDLQ_MODE
+        ? ((QM == 4) ? fitq_sn::SN_PACK_MC4 : fitq_sn::SN_PACK_MC2)
+        : fitq_sn::SN_PACK_NONE;
+    if (B <= 2 * di.sm_count) {
+      dispatch_sn_one<SN_QM, PACK_MODE, 512, 16, 2, LDLQ_MODE>(
+          dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+          states_p, bq_p, diff_p, words_p, trellis_p, status_acc_p);
+    } else {
+      dispatch_sn_one<SN_QM, PACK_MODE, 256, 8, 4, LDLQ_MODE>(
+          dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+          states_p, bq_p, diff_p, words_p, trellis_p, status_acc_p);
+    }
+    return true;
+  }
   if (K <= 1024) {
     if (B <= di.sm_count) {
       // Single-CTA-per-SM regime (e.g., B=128 on 188-SM SM120): NT=1024 doubles warps/tile!

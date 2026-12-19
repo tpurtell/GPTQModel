@@ -380,51 +380,95 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     tn, buf_k = n // 16, 128 if k % 128 == 0 else 16
     kernel = _kernel(code)
     fused = device.type == "cuda" and not reference and 1 <= keep <= _BEAM_MAX_KEEP and kernel is not None
+    direct_pack = fused and (
+        kernel == "v4"
+        or kernel == "q2_l24"
+        or (kernel == "split" and keep <= 1024 and code.coarse == "q3" and code.f_bits == 3)
+    )
+    # Keep exact [count, k, n] layout for prod/diffs so baddbmm/addmm_ match solo strides bit-for-bit.
     srows = [fitq._row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
     scales = torch.cat(srows)
     feedback = any(L is not None for L in Ls)
     prod = torch.zeros((count, k, n), dtype=torch.float32, device=device)
-    quant = torch.empty_like(prod)
-    states = torch.empty((count, k // 16, tn, 64), dtype=torch.int64, device=device)
-    # The encoder takes the matrices side by side as one wide block of 16 rows.
-    q_cat, diff_cat = (torch.empty((16, count * n), dtype=torch.float32, device=device) for _ in range(2))
-    st_cat = torch.empty((count * tn, 64), dtype=torch.int64, device=device)
+    quant = torch.empty((count, k, n), dtype=torch.float32, device=device)
+    diffs = torch.zeros((count, buf_k, n), dtype=torch.float32, device=device)
     status = torch.zeros(1, dtype=torch.int32, device=device)
-    diffs = torch.empty((count, buf_k, n), dtype=torch.float32, device=device)
+    if direct_pack:
+        trellises_u32 = torch.empty((count, k // 16, tn, code.words), dtype=torch.int32, device=device)
+        states = None
+    else:
+        trellises_u32 = None
+        states = torch.empty((count, k // 16, tn, 64), dtype=torch.int64, device=device)
+    if count > 1:
+        w_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        c_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        q_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        diff_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
+        tr_buf = torch.empty((count * tn, code.words), dtype=torch.int32, device=device) if direct_pack else None
+        st_buf = None if direct_pack else torch.empty((count * tn, 64), dtype=torch.int64, device=device)
+    ext = fitq_q._ext() if fused else None
     done = 0
     for j in range(k, 0, -buf_k):
         i = j - buf_k
-        span = torch.stack([w[i:j] for w in weights])
+        span = torch.stack([w[i:j] for w in weights]) if count > 1 else None
         if feedback and buf_k > 16:
             diagonal = torch.stack([L[i:j, i:j] if L is not None else
                                     torch.zeros((buf_k, buf_k), device=device, dtype=torch.float32) for L in Ls])
         for bj in range(buf_k, 0, -16):
             bi = bj - 16
+            blk_idx = (i + bi) // 16
             comp = prod[:, i + bi:i + bj]
             if feedback and bj < buf_k:
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
-            w_cat = span[:, bi:bj].transpose(0, 1).reshape(16, count * n)
-            c_cat = comp.transpose(0, 1).reshape(16, count * n)
-            if fused and kernel == "split":
-                fitq_q._ext().fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
-                                                           *_split_args(code, keep))
+            if count == 1:
+                w_cat = weights[0][i + bi:i + bj]
+                c_cat = comp[0]
+                q_cat = quant[0, i + bi:i + bj]
+                diff_cat = diffs[0, bi:bj]
+                tr_cat = trellises_u32[0, blk_idx] if direct_pack else None
+                st_cat = None if direct_pack else states[0, blk_idx]
+            else:
+                w_buf.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
+                c_buf.view(16, count, n).copy_(comp.transpose(0, 1))
+                w_cat, c_cat, q_cat, diff_cat = w_buf, c_buf, q_buf, diff_buf
+                tr_cat, st_cat = tr_buf, st_buf
+            if direct_pack and kernel == "v4":
+                ext.fitq_v4_encode_ldlq_block(
+                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                    code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
+            elif direct_pack and kernel == "q2_l24":
+                ext.fitq_q2_l24_encode_ldlq_block_packed(
+                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                    code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
+            elif direct_pack and kernel == "split":
+                ext.fitq_split_encode_ldlq_block_packed(
+                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                    *_split_args(code, keep), 2)
+            elif fused and kernel == "split":
+                ext.fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
+                                                 *_split_args(code, keep))
             elif fused and kernel == "q2_l24":
-                fitq_q._ext().fitq_q2_l24_encode_ldlq_block(
+                ext.fitq_q2_l24_encode_ldlq_block(
                     w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
                     code.centre, code.unit)
             else:
                 X = fitq._tile((w_cat + c_cat) / scales).reshape(count * tn, 64, 4).contiguous()
                 if fused:
-                    st_cat, flags = _launch(kernel, X, code, keep, False)
+                    st_out, flags = _launch(kernel, X, code, keep, False)
+                    st_cat.copy_(st_out)
                     status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
                 else:
-                    st_cat = encode_tiles_ref(X, code, keep)
+                    st_cat.copy_(encode_tiles_ref(X, code, keep))
                 q = qbytes_to_values(states_to_qbytes(st_cat, code), code).reshape(1, count * tn, 256)
-                q_cat = fitq._untile(q) * scales
-                diff_cat = w_cat - q_cat
-            quant[:, i + bi:i + bj] = q_cat.view(16, count, n).transpose(0, 1)
-            diffs[:, bi:bj] = diff_cat.view(16, count, n).transpose(0, 1)
-            states[:, (i + bi) // 16] = st_cat.view(count, tn, 64)
+                q_cat.copy_(fitq._untile(q) * scales)
+                torch.sub(w_cat, q_cat, out=diff_cat)
+            if count > 1:
+                quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
+                diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
+                if direct_pack:
+                    trellises_u32[:, blk_idx].copy_(tr_cat.view(count, tn, code.words))
+                else:
+                    states[:, blk_idx].copy_(st_cat.view(count, tn, 64))
             done += 1
             if pb:
                 pb.update(done)
@@ -436,7 +480,12 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     if fused and kernel == "split" and flags & 3 == 2:                    # a tile its pruned search did not settle
         return ldlq_many(weights, Ls, code, keep, pb, reference=True)
     _raise_for(flags, "block LDLQ")
-    if (not fused or kernel == "v4") and not bool(torch.isfinite(quant).all()):
+    if not direct_pack and not fused and not bool(torch.isfinite(quant).all()):
         _raise_for(4, "block LDLQ")
-    return [(quant[m].clone() if count > 1 else quant[m], fitq._words_to_trellis(states_to_words(states[m], code)),
-             srows[m]) for m in range(count)]
+    if direct_pack:
+        return [(quant[m].clone() if count > 1 else quant[m],
+                 (trellises_u32[m].clone() if count > 1 else trellises_u32[m]).view(torch.int16), srows[m])
+                for m in range(count)]
+    return [(quant[m].clone() if count > 1 else quant[m],
+             fitq._words_to_trellis(states_to_words(states[m], code)), srows[m])
+            for m in range(count)]
