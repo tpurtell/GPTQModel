@@ -46,4 +46,24 @@ void fitq_split_encode_ldlq_block(
     double centre,
     double unit);
 
+// Zero-sync fused LDLQ 16-row block quantizer with direct tile-word packing into trellis_u32_out:
+// pack_mode: 1 = Q0 (16 u32/tile for QCode f_bits=0), 2 = STREAM (16 + 8*f_bits u32/tile for StreamCode).
+void fitq_split_encode_ldlq_block_packed(
+    at::Tensor b_w,
+    at::Tensor comp,
+    at::Tensor srow,
+    at::Tensor b_q_out,
+    at::Tensor diff_out,
+    at::Tensor trellis_u32_out,
+    at::Tensor status_acc,
+    int64_t qmode,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t K,
+    at::Tensor fv,
+    double centre,
+    double unit,
+    int64_t pack_mode);
+
 void fitq_split_clear_workspace();

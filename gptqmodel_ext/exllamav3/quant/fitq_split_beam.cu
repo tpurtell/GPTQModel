@@ -186,12 +186,15 @@ struct SplitKernelIO {
   const float* srow;
   uint32_t* bt_pool;
   int64_t* states_out;
+  uint32_t* trellis_u32_out;
   float* b_q_out;
   float* diff_out;
   int* tile_ctr;
   int* hdr;
   int* retry_idx;
-  int B, n, K, out_dim, persistent;
+  const int* retry_list;
+  int* retry_cnt;
+  int B, n, K, out_dim, persistent, pack_mode;
 };
 
 struct alignas(16) SplitFixed {
@@ -1201,6 +1204,8 @@ __device__ __noinline__ void ldlq_finalize_tile(
   const int tid = threadIdx.x, lane = tid & 31;
   const int n = io.n, out_dim = io.out_dim, nf = 1 << a.f_bits;
   uint32_t* const us = reinterpret_cast<uint32_t*>(L::buf());
+  uint32_t* const f_plan = us + 64;
+  uint16_t* const sym_tx = reinterpret_cast<uint16_t*>(f_plan + 64);
   int bad_q = 0;
 
   for (int t = tid; t < n; t += NT) {
@@ -1211,6 +1216,7 @@ __device__ __noinline__ void ldlq_finalize_tile(
     const uint32_t K1f = (ph == 0) ? a.K1[0] : (ph == 1) ? a.K1[1] : (ph == 2) ? a.K1[2] : a.K1[3];
     const uint32_t cw = coarse_word_q<QMODE>(x_t, K0f, K1f);
     uint32_t f_pack = 0u;
+    uint32_t fp_bytes = 0u;
     for (int v = 0; v < 4; v++) {
       const int cv = (int)((cw >> (8 * v)) & 0xFFu);
       const float xv = L::xs()[4 * t + v];
@@ -1223,6 +1229,7 @@ __device__ __noinline__ void ldlq_finalize_tile(
           if (e < best_e) { best_e = e; best_f = f; }
         }
         f_pack |= ((uint32_t)best_f << (4 * v));
+        fp_bytes |= ((uint32_t)best_f << (8 * v));
       }
       const int qv = base_q + a.delta * best_f;
       const int p = 4 * t + v;
@@ -1244,10 +1251,49 @@ __device__ __noinline__ void ldlq_finalize_tile(
       io.states_out[(size_t)b * (size_t)n + (size_t)t] =
           (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
     }
+    if (io.trellis_u32_out != nullptr) {
+      if (io.pack_mode == 1) {
+        if ((t & 3) == 3) io.trellis_u32_out[(size_t)b * 16u + (size_t)(t >> 2)] = x_t;
+      } else if (io.pack_mode == 2) {
+        sym_tx[t] = (uint16_t)(x_t & 0xFFu);
+        f_plan[t] = fp_bytes;
+      }
+    }
   }
 
   bad_q = __reduce_or_sync(FULL, bad_q);
   if (lane == 0 && bad_q) atomicOr(io.hdr, bad_q);
+
+  if (io.trellis_u32_out != nullptr && io.pack_mode == 2) {
+    __syncthreads();
+    const int words = 16 + 8 * a.f_bits;
+    uint32_t* const dst = io.trellis_u32_out + (size_t)b * (size_t)words;
+    if (tid < 16) {
+      const int t0 = tid * 4;
+      dst[tid] = ((uint32_t)(sym_tx[t0 + 0] & 0xFFu) << 24) |
+                 ((uint32_t)(sym_tx[t0 + 1] & 0xFFu) << 16) |
+                 ((uint32_t)(sym_tx[t0 + 2] & 0xFFu) << 8) |
+                 (uint32_t)(sym_tx[t0 + 3] & 0xFFu);
+    }
+    uint32_t* const fdst = dst + 16;
+    if (a.f_bits == 3 && tid < 8) {
+      const int t0 = tid * 8;
+      const uint32_t s0 = f_plan[t0 + 0], s1 = f_plan[t0 + 1], s2 = f_plan[t0 + 2], s3 = f_plan[t0 + 3];
+      const uint32_t s4 = f_plan[t0 + 4], s5 = f_plan[t0 + 5], s6 = f_plan[t0 + 6], s7 = f_plan[t0 + 7];
+      fdst[tid * 3 + 0] = s0 | (s1 << 3) | ((s6 & 0x03030303u) << 6);
+      fdst[tid * 3 + 1] = s2 | (s3 << 3) | ((s6 & 0x04040404u) << 4) | ((s7 & 0x01010101u) << 7);
+      fdst[tid * 3 + 2] = s4 | (s5 << 3) | ((s7 & 0x06060606u) << 5);
+    } else if (a.f_bits == 2 && tid < 16) {
+      const int t0 = tid * 4;
+      fdst[tid] = f_plan[t0 + 0] | (f_plan[t0 + 1] << 2) | (f_plan[t0 + 2] << 4) | (f_plan[t0 + 3] << 6);
+    } else if (a.f_bits == 1 && tid < 8) {
+      const int t0 = tid * 8;
+      uint32_t w = 0u;
+      #pragma unroll
+      for (int i = 0; i < 8; i++) w |= (f_plan[t0 + i] << i);
+      fdst[tid] = w;
+    }
+  }
 }
 
 template <int QMODE, int KM, int NT, int CAP, int UNR, bool LDLQ_MODE>
@@ -1497,33 +1543,32 @@ __device__ __forceinline__ void encode_one_tile(
   const uint32_t g0 = (uint32_t)F->o_state & 0xFFFFFFu;
   if constexpr (LDLQ_MODE) {
     ldlq_finalize_tile<QMODE, KM, NT, CAP>(a, io, b, g0);
-    return;
-  }
-
-  for (int t = tid; t < n; t += NT) {
-    const uint32_t prev_g = (t == 0) ? g0 : us[t - 1];
-    const uint32_t x_t = (prev_g << 8) | (us[t] & 0xFFu);
-    uint32_t f_pack = 0u;
-    if (nf > 1) {
-      const int ph = t & 3;
-      const uint32_t K0f = (ph == 0) ? a.K0[0] : (ph == 1) ? a.K0[1] : (ph == 2) ? a.K0[2] : a.K0[3];
-      const uint32_t K1f = (ph == 0) ? a.K1[0] : (ph == 1) ? a.K1[1] : (ph == 2) ? a.K1[2] : a.K1[3];
-      const uint32_t cw = coarse_word_q<QMODE>(x_t, K0f, K1f);
-      for (int v = 0; v < 4; v++) {
-        const int cv = (int)((cw >> (8 * v)) & 0xFFu);
-        const float xv = L::xs()[4 * t + v];
-        const int base_q = a.sc * cv;
-        float best_e = QINF;
-        int best_f = 0;
-        for (int f = 0; f < nf; f++) {
-          const float e = lane_err_q(xv, base_q + a.delta * f, a.centre, a.unit);
-          if (e < best_e) { best_e = e; best_f = f; }
+  } else {
+    for (int t = tid; t < n; t += NT) {
+      const uint32_t prev_g = (t == 0) ? g0 : us[t - 1];
+      const uint32_t x_t = (prev_g << 8) | (us[t] & 0xFFu);
+      uint32_t f_pack = 0u;
+      if (nf > 1) {
+        const int ph = t & 3;
+        const uint32_t K0f = (ph == 0) ? a.K0[0] : (ph == 1) ? a.K0[1] : (ph == 2) ? a.K0[2] : a.K0[3];
+        const uint32_t K1f = (ph == 0) ? a.K1[0] : (ph == 1) ? a.K1[1] : (ph == 2) ? a.K1[2] : a.K1[3];
+        const uint32_t cw = coarse_word_q<QMODE>(x_t, K0f, K1f);
+        for (int v = 0; v < 4; v++) {
+          const int cv = (int)((cw >> (8 * v)) & 0xFFu);
+          const float xv = L::xs()[4 * t + v];
+          const int base_q = a.sc * cv;
+          float best_e = QINF;
+          int best_f = 0;
+          for (int f = 0; f < nf; f++) {
+            const float e = lane_err_q(xv, base_q + a.delta * f, a.centre, a.unit);
+            if (e < best_e) { best_e = e; best_f = f; }
+          }
+          f_pack |= ((uint32_t)best_f << (4 * v));
         }
-        f_pack |= ((uint32_t)best_f << (4 * v));
       }
+      io.states_out[(size_t)b * (size_t)n + (size_t)t] =
+          (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
     }
-    io.states_out[(size_t)b * (size_t)n + (size_t)t] =
-        (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
   }
 }
 
@@ -1533,6 +1578,23 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq_split_beam_kernel(
     const __grid_constant__ SplitKernelIO io) {
   using L = SplitLay<KM, NT, CAP>;
   uint32_t* const bt_tile = io.bt_pool + (size_t)blockIdx.x * (size_t)io.n * (size_t)io.K;
+
+  if (io.retry_list != nullptr) {
+    if (threadIdx.x == 0) L::F()->cnt = *io.retry_cnt;
+    __syncthreads();
+    const int n_retry = L::F()->cnt;
+    if (n_retry <= 0) return;
+    while (true) {
+      if (threadIdx.x == 0) L::F()->tile_b = atomicAdd(io.tile_ctr, 1);
+      __syncthreads();
+      const int ridx = L::F()->tile_b;
+      if (ridx >= n_retry) break;
+      const int b = io.retry_list[ridx];
+      encode_one_tile<QMODE, KM, NT, CAP, UNR, LDLQ_MODE>(a, io, b, bt_tile);
+      __syncthreads();
+    }
+    return;
+  }
 
   if (!io.persistent) {
     const int b = (int)blockIdx.x;
@@ -1731,22 +1793,142 @@ static void dispatch_split_one(
   io.srow = srow_p;
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
   io.states_out = states_p;
+  io.trellis_u32_out = nullptr;
   io.b_q_out = bq_p;
   io.diff_out = diff_p;
   io.tile_ctr = meta_p + 2;
   io.hdr = LDLQ_MODE ? status_acc_p : meta_p;
   io.retry_idx = LDLQ_MODE ? nullptr : ws.retry.data_ptr<int>();
+  io.retry_list = nullptr;
+  io.retry_cnt = nullptr;
   io.B = B;
   io.n = n;
   io.K = K;
   io.out_dim = out_dim;
   io.persistent = persistent ? 1 : 0;
+  io.pack_mode = 0;
 
   kern<<<grid, NT, smem, stream>>>(a, io);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #include "fitq_split_fast.cuh"
+#include "fitq_supernova.cuh"
+
+template <int SN_QM, int SCREEN, int PACK_MODE, int NT, int NSP, int MIN_BLKS, bool LDLQ_MODE>
+static void dispatch_split_sn_one(
+    int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
+    SplitBeamWorkspace& ws,
+    const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
+    int B, int K, int out_dim, const SplitBeamArgs& a,
+    int64_t* states_p, uint32_t* trellis_p, float* bq_p, float* diff_p, int* status_acc_p) {
+  constexpr int KM = 1024;
+  constexpr int HT_N = 1024;
+  constexpr int BUF_UNIQ = 7680;
+  using L = fitq_sn::LaySN<SN_QM, 8, KM, HT_N, BUF_UNIQ, NT>;
+  constexpr int smem = L::total;
+  auto kern = fitq_sn::fitq_sn_kern<SN_QM, 8, SCREEN, PACK_MODE, KM, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  const int active_blks = configure_split_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
+  const int nres = max(1, di.sm_count * active_blks);
+  const bool persistent = (B > nres);
+  const int grid = persistent ? nres : B;
+  constexpr int FB_QMODE = (SN_QM == fitq_sn::SN_Q2) ? 2 : 3;
+  constexpr int FB_PACK = (PACK_MODE == fitq_sn::SN_PACK_Q0) ? 1 : ((PACK_MODE == fitq_sn::SN_PACK_STREAM) ? 2 : 0);
+  const int grid_fb = LDLQ_MODE ? min(B, 4) : 0;
+  const int64_t sn_words = (int64_t)grid * L::pool_words_per_blk(K);
+  const int64_t fb_words = (int64_t)grid_fb * (int64_t)64 * (int64_t)K;
+
+  ws.ensure(max(sn_words, fb_words),
+            (int64_t)B,
+            !LDLQ_MODE,
+            tdev);
+  if constexpr (!LDLQ_MODE) {
+    ws.h_hdr[0] = 0;
+    ws.h_hdr[1] = 0;
+  }
+
+  int* meta_p = ws.meta.data_ptr<int>();
+  C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
+
+  fitq_sn::SnArgs sa{};
+  sa.f_bits = a.f_bits;
+  sa.sc = a.sc;
+  sa.delta = a.delta;
+  sa.centre = a.centre;
+  sa.unit = a.unit;
+  sa.tmul = 1.30f;
+
+  fitq_sn::SnIO io{};
+  io.x_in = Xp;
+  io.b_w = bw_p;
+  io.comp = comp_p;
+  io.srow = srow_p;
+  io.b_q_out = bq_p;
+  io.diff_out = diff_p;
+  io.states_out = states_p;
+  io.words_out = nullptr;
+  io.trellis_u32_out = trellis_p;
+  io.status_out = nullptr;
+  io.status_acc = LDLQ_MODE ? status_acc_p : nullptr;
+  io.meta = meta_p;
+  io.tile_ctr = meta_p + 2;
+  io.retry_items = ws.retry.data_ptr<int>();
+  io.pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  io.B = B;
+  io.K = K;
+  io.out_dim = out_dim;
+  io.persistent = persistent ? 1 : 0;
+
+  kern<<<grid, NT, smem, stream>>>(sa, io);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  if constexpr (LDLQ_MODE) {
+    constexpr int fb_smem = SplitLay<1024, 512, 128>::total;
+    auto fb_kern = fitq_split_beam_kernel<FB_QMODE, 1024, 512, 128, 2, 2, true>;
+    (void)configure_split_kernel(dev, reinterpret_cast<const void*>(fb_kern), fb_smem, 512);
+    SplitKernelIO fb_io{};
+    fb_io.X = nullptr;
+    fb_io.b_w = bw_p;
+    fb_io.comp = comp_p;
+    fb_io.srow = srow_p;
+    fb_io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+    fb_io.states_out = states_p;
+    fb_io.trellis_u32_out = trellis_p;
+    fb_io.b_q_out = bq_p;
+    fb_io.diff_out = diff_p;
+    fb_io.tile_ctr = meta_p + 3;
+    fb_io.hdr = status_acc_p;
+    fb_io.retry_idx = nullptr;
+    fb_io.retry_list = ws.retry.data_ptr<int>();
+    fb_io.retry_cnt = meta_p;
+    fb_io.B = B;
+    fb_io.n = 64;
+    fb_io.K = K;
+    fb_io.out_dim = out_dim;
+    fb_io.persistent = 0;
+    fb_io.pack_mode = FB_PACK;
+    fb_kern<<<grid_fb, 512, fb_smem, stream>>>(a, fb_io);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+template <int SN_QM, int SCREEN, int PACK_MODE, bool LDLQ_MODE>
+static void dispatch_split_sn_nt(
+    int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
+    SplitBeamWorkspace& ws,
+    const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
+    int B, int K, int out_dim, const SplitBeamArgs& a,
+    int64_t* states_p, uint32_t* trellis_p, float* bq_p, float* diff_p, int* status_acc_p) {
+  if (B <= 2 * di.sm_count) {
+    dispatch_split_sn_one<SN_QM, SCREEN, PACK_MODE, 512, 16, 2, LDLQ_MODE>(
+        dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+        states_p, trellis_p, bq_p, diff_p, status_acc_p);
+  } else {
+    dispatch_split_sn_one<SN_QM, SCREEN, PACK_MODE, 256, 8, 4, LDLQ_MODE>(
+        dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+        states_p, trellis_p, bq_p, diff_p, status_acc_p);
+  }
+}
 
 template <int QMODE, bool BIMODAL, bool LDLQ_MODE>
 static void dispatch_split_fast_one(
@@ -1808,12 +1990,62 @@ static void dispatch_split_fast_one(
 }
 
 template <int QMODE, bool LDLQ_MODE>
-static void dispatch_split_qmode(
+static bool dispatch_split_qmode(
     int dev, cudaStream_t stream, const SplitDevInfo& di, const torch::Device& tdev,
     SplitBeamWorkspace& ws,
     const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
     int B, int n, int K, int out_dim, const SplitBeamArgs& a,
-    int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
+    int64_t* states_p, uint32_t* trellis_p, int pack_mode, float* bq_p, float* diff_p, int* status_acc_p) {
+  if (n == 64 && K <= 1024) {
+    constexpr int SN_QM = (QMODE == 2) ? fitq_sn::SN_Q2 : fitq_sn::SN_Q3;
+    if (a.f_bits == 0) {
+      if (pack_mode == 2) {
+        dispatch_split_sn_nt<SN_QM, fitq_sn::SN_SCR_UNI, fitq_sn::SN_PACK_STREAM, LDLQ_MODE>(
+            dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+            states_p, trellis_p, bq_p, diff_p, status_acc_p);
+        return true;
+      } else if (pack_mode == 1) {
+        dispatch_split_sn_nt<SN_QM, fitq_sn::SN_SCR_UNI, fitq_sn::SN_PACK_Q0, LDLQ_MODE>(
+            dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+            states_p, trellis_p, bq_p, diff_p, status_acc_p);
+        return true;
+      } else if (pack_mode == 0) {
+        dispatch_split_sn_nt<SN_QM, fitq_sn::SN_SCR_UNI, fitq_sn::SN_PACK_NONE, LDLQ_MODE>(
+            dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+            states_p, trellis_p, bq_p, diff_p, status_acc_p);
+        return true;
+      }
+    } else if constexpr (QMODE == 2) {
+      if (a.f_bits == 1) {
+        if (pack_mode == 2) {
+          dispatch_split_sn_nt<fitq_sn::SN_Q2, fitq_sn::SN_SCR_BIMOD, fitq_sn::SN_PACK_STREAM, LDLQ_MODE>(
+              dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+              states_p, trellis_p, bq_p, diff_p, status_acc_p);
+          return true;
+        } else if (pack_mode == 0) {
+          dispatch_split_sn_nt<fitq_sn::SN_Q2, fitq_sn::SN_SCR_BIMOD, fitq_sn::SN_PACK_NONE, LDLQ_MODE>(
+              dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+              states_p, trellis_p, bq_p, diff_p, status_acc_p);
+          return true;
+        }
+      }
+    } else if constexpr (QMODE == 3) {
+      if (a.f_bits == 3) {
+        if (pack_mode == 2) {
+          dispatch_split_sn_nt<fitq_sn::SN_Q3, fitq_sn::SN_SCR_Q8, fitq_sn::SN_PACK_STREAM, LDLQ_MODE>(
+              dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+              states_p, trellis_p, bq_p, diff_p, status_acc_p);
+          return true;
+        } else if (pack_mode == 0) {
+          dispatch_split_sn_nt<fitq_sn::SN_Q3, fitq_sn::SN_SCR_Q8, fitq_sn::SN_PACK_NONE, LDLQ_MODE>(
+              dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
+              states_p, trellis_p, bq_p, diff_p, status_acc_p);
+          return true;
+        }
+      }
+    }
+  }
+  if (pack_mode != 0) return false;
   if (n == 64 && K <= 2048 && a.f_bits <= 1) {
     if (a.f_bits == 1 && a.delta > 0) {
       dispatch_split_fast_one<QMODE, true, LDLQ_MODE>(
@@ -1824,7 +2056,7 @@ static void dispatch_split_qmode(
           dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, K, out_dim, a,
           states_p, bq_p, diff_p, status_acc_p);
     }
-    return;
+    return true;
   }
   if (K <= 1024) {
     if (B <= di.sm_count) {
@@ -1841,6 +2073,7 @@ static void dispatch_split_qmode(
         dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
         states_p, bq_p, diff_p, status_acc_p);
   }
+  return true;
 }
 
 template <bool LDLQ_MODE>
@@ -1850,20 +2083,19 @@ static bool launch_split_best(
     const float* Xp, const float* bw_p, const float* comp_p, const float* srow_p,
     int B, int n, int K, int out_dim, int64_t qmode, int64_t f_bits, int64_t sc, int64_t delta,
     const at::Tensor& fv, double centre, double unit,
-    int64_t* states_p, float* bq_p, float* diff_p, int* status_acc_p) {
+    int64_t* states_p, uint32_t* trellis_p, int pack_mode, float* bq_p, float* diff_p, int* status_acc_p) {
   SplitBeamArgs a = make_split_args(qmode, f_bits, sc, delta, fv, centre, unit, 1.30f);
   if (!a.is_std_fv) return false;
   const SplitDevInfo di = get_split_dev_info(dev);
   if (qmode == 2) {
-    dispatch_split_qmode<2, LDLQ_MODE>(
+    return dispatch_split_qmode<2, LDLQ_MODE>(
         dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
-        states_p, bq_p, diff_p, status_acc_p);
+        states_p, trellis_p, pack_mode, bq_p, diff_p, status_acc_p);
   } else {
-    dispatch_split_qmode<3, LDLQ_MODE>(
+    return dispatch_split_qmode<3, LDLQ_MODE>(
         dev, stream, di, tdev, ws, Xp, bw_p, comp_p, srow_p, B, n, K, out_dim, a,
-        states_p, bq_p, diff_p, status_acc_p);
+        states_p, trellis_p, pack_mode, bq_p, diff_p, status_acc_p);
   }
-  return true;
 }
 
 }  // namespace
@@ -1909,7 +2141,7 @@ std::vector<at::Tensor> fitq_split_encode_tiles(
   if (!launch_split_best<false>(
           dev, stream, X.device(), *ws, Xc.data_ptr<float>(), nullptr, nullptr, nullptr,
           B, n, static_cast<int>(K), 0, qmode, f_bits, sc, delta, fv, centre, unit,
-          states.data_ptr<int64_t>(), nullptr, nullptr, nullptr)) {
+          states.data_ptr<int64_t>(), nullptr, 0, nullptr, nullptr, nullptr)) {
     return {states, torch::arange(B, opts_i32)};
   }
 
@@ -1992,7 +2224,84 @@ void fitq_split_encode_ldlq_block(
   if (!launch_split_best<true>(
           dev, stream, b_w.device(), *ws, nullptr, bw_c.data_ptr<float>(), comp_c.data_ptr<float>(), srow_c.data_ptr<float>(),
           B, 64, static_cast<int>(K), out_dim, qmode, f_bits, sc, delta, fv, centre, unit,
-          states_out.data_ptr<int64_t>(), b_q_out.data_ptr<float>(),
+          states_out.data_ptr<int64_t>(), nullptr, 0, b_q_out.data_ptr<float>(),
+          have_diff ? diff_out.data_ptr<float>() : nullptr,
+          status_acc.data_ptr<int>())) {
+    status_acc.bitwise_or_(2);
+  }
+}
+
+void fitq_split_encode_ldlq_block_packed(
+    at::Tensor b_w,
+    at::Tensor comp,
+    at::Tensor srow,
+    at::Tensor b_q_out,
+    at::Tensor diff_out,
+    at::Tensor trellis_u32_out,
+    at::Tensor status_acc,
+    int64_t qmode,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t K,
+    at::Tensor fv,
+    double centre,
+    double unit,
+    int64_t pack_mode) {
+  TORCH_CHECK(b_w.is_cuda() && b_w.dtype() == torch::kFloat32 && b_w.dim() == 2
+                  && b_w.size(0) == 16 && b_w.size(1) > 0 && (b_w.size(1) % 16) == 0,
+              "fitq_split_encode_ldlq_block_packed: bad b_w");
+  TORCH_CHECK(b_w.size(1) <= std::numeric_limits<int>::max() / 16,
+              "fitq_split_encode_ldlq_block_packed: out_dim exceeds int32 range");
+  const int out_dim = static_cast<int>(b_w.size(1));
+  const int B = out_dim / 16;
+  TORCH_CHECK(comp.is_cuda() && comp.device() == b_w.device() && comp.dtype() == torch::kFloat32
+                  && comp.dim() == 2 && comp.size(0) == 16 && comp.size(1) == out_dim,
+              "fitq_split_encode_ldlq_block_packed: bad comp");
+  TORCH_CHECK(srow.is_cuda() && srow.device() == b_w.device() && srow.dtype() == torch::kFloat32 && srow.numel() == out_dim,
+              "fitq_split_encode_ldlq_block_packed: bad srow");
+  TORCH_CHECK(b_q_out.is_cuda() && b_q_out.device() == b_w.device() && b_q_out.dtype() == torch::kFloat32
+                  && b_q_out.is_contiguous() && b_q_out.dim() == 2 && b_q_out.size(0) == 16 && b_q_out.size(1) == out_dim,
+              "fitq_split_encode_ldlq_block_packed: bad b_q_out");
+  const bool have_diff = diff_out.numel() > 0;
+  if (have_diff) {
+    TORCH_CHECK(diff_out.is_cuda() && diff_out.device() == b_w.device() && diff_out.dtype() == torch::kFloat32
+                    && diff_out.is_contiguous() && diff_out.dim() == 2 && diff_out.size(0) == 16 && diff_out.size(1) == out_dim,
+                "fitq_split_encode_ldlq_block_packed: bad diff_out");
+  }
+  TORCH_CHECK(pack_mode == 1 || pack_mode == 2, "fitq_split_encode_ldlq_block_packed: bad pack_mode");
+  const int expect_words = (pack_mode == 1) ? 16 : (16 + 8 * (int)f_bits);
+  TORCH_CHECK(trellis_u32_out.is_cuda() && trellis_u32_out.device() == b_w.device()
+                  && trellis_u32_out.dtype() == torch::kInt32 && trellis_u32_out.is_contiguous()
+                  && trellis_u32_out.dim() == 2 && trellis_u32_out.size(0) == B
+                  && trellis_u32_out.size(1) == expect_words,
+              "fitq_split_encode_ldlq_block_packed: bad trellis_u32_out");
+  TORCH_CHECK(status_acc.is_cuda() && status_acc.device() == b_w.device() && status_acc.dtype() == torch::kInt32
+                  && status_acc.is_contiguous() && status_acc.numel() >= 1,
+              "fitq_split_encode_ldlq_block_packed: bad status_acc");
+  TORCH_CHECK(qmode == 2 || qmode == 3, "fitq_split_encode_ldlq_block_packed: bad qmode");
+  TORCH_CHECK(K >= 1 && K <= 2048 && f_bits >= 0 && f_bits <= 4,
+              "fitq_split_encode_ldlq_block_packed: bad K or f_bits");
+  TORCH_CHECK(sc >= 1 && delta >= 0 && std::isfinite(centre) && std::isfinite(unit) && unit > 0.0,
+              "fitq_split_encode_ldlq_block_packed: bad code params");
+  TORCH_CHECK(fv.numel() == 8 && fv.dtype() == torch::kInt64
+                  && (fv.is_cpu() || (fv.is_cuda() && fv.device() == b_w.device())),
+              "fitq_split_encode_ldlq_block_packed: bad fv");
+
+  const at::cuda::OptionalCUDAGuard device_guard(b_w.device());
+  const int dev = b_w.get_device();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+  auto bw_c = b_w.is_contiguous() ? b_w : b_w.contiguous();
+  auto comp_c = comp.is_contiguous() ? comp : comp.contiguous();
+  auto srow_c = srow.is_contiguous() ? srow : srow.contiguous();
+
+  auto ws = get_split_workspace(dev, stream);
+  std::lock_guard<std::mutex> ws_lock(ws->mu);
+  if (!launch_split_best<true>(
+          dev, stream, b_w.device(), *ws, nullptr, bw_c.data_ptr<float>(), comp_c.data_ptr<float>(), srow_c.data_ptr<float>(),
+          B, 64, static_cast<int>(K), out_dim, qmode, f_bits, sc, delta, fv, centre, unit,
+          nullptr, reinterpret_cast<uint32_t*>(trellis_u32_out.data_ptr<int>()), (int)pack_mode,
+          b_q_out.data_ptr<float>(),
           have_diff ? diff_out.data_ptr<float>() : nullptr,
           status_acc.data_ptr<int>())) {
     status_acc.bitwise_or_(2);

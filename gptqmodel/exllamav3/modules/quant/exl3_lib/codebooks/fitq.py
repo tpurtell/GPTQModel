@@ -78,8 +78,11 @@ class FitqCodebook(Codebook):
             return fitq.quantize_fitq(weight, H_data, quant_args, return_weight_q, verbose = verbose, pb = pb,
                                       swap_to_device = swap_to_device, save_reg = save_reg)
 
-    def quantize_many(self, entries: list, return_weight_q: bool, *, verbose: bool = False) -> list:
+    def quantize_many(self, entries: list, return_weight_q: bool, *, verbose: bool = False,
+                      max_batch: int | None = None) -> list:
         """Several matrices at once (``quantize_exl3_many``), bit-identical to :meth:`quantize` on each."""
+        if max_batch is not None:
+            return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose, max_batch = max_batch)
         return fitq.quantize_fitq_many(entries, return_weight_q, verbose = verbose)
 
 

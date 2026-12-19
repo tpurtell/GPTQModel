@@ -76,6 +76,7 @@ struct KernelIO {
   float* diff_out;         // optional: b_w - b_q_out
   uint32_t* bt_pool;
   int64_t* states_out;
+  uint32_t* trellis_u32_out; // optional packed stream-order output [B, 12 + 8*f_bits]
   int* status_out;         // optional [B]: 0 = ok, -999999 = non-finite, other negative = no finite path
   int* status_acc;         // optional [1] accumulator: bit 0 non-finite, bit 1 no finite path, bit 2 non-finite output
   int* tile_ctr;           // meta[2]
@@ -1501,6 +1502,8 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) q2_l24_kern(
   }
 }
 
+#include "fitq_supernova.cuh"
+
 // ----------------------------------------------------------------------------------------- exact on-stream retry kernel
 
 struct alignas(16) RetrySmemQ2 {
@@ -2010,6 +2013,8 @@ __global__ void __launch_bounds__(256, 1) q2_l24_retry_kern(
       continue;
     }
 
+    uint16_t* const sym_tx = reinterpret_cast<uint16_t*>(S->hist);
+    uint32_t* const f_plan = reinterpret_cast<uint32_t*>(S->b_cnt);
     const int n_u = (n + NT - 1) & ~(NT - 1);
     for (int t = tid; t < n_u; t += NT) {
       if (t < n) {
@@ -2019,6 +2024,7 @@ __global__ void __launch_bounds__(256, 1) q2_l24_retry_kern(
         const uint32_t K0f = (ph == 0) ? a.K0[0] : (ph == 1) ? a.K0[1] : (ph == 2) ? a.K0[2] : a.K0[3];
         const uint32_t cw = coarse_word_q2(x_t * K0f);
         uint32_t f_pack = 0u;
+        uint32_t fp_bytes = 0u;
         float dq[4];
         for (int v = 0; v < 4; v++) {
           const int cv = (int)((cw >> (8 * v)) & 0xFFu);
@@ -2031,14 +2037,28 @@ __global__ void __launch_bounds__(256, 1) q2_l24_retry_kern(
             if (e < best_e) { best_e = e; best_f = f; }
           }
           f_pack |= ((uint32_t)best_f << (4 * v));
+          fp_bytes |= ((uint32_t)best_f << (8 * v));
           if (io.b_q_out) {
             dq[v] = __fmul_rn(__fsub_rn((float)(base_q + a.delta * best_f), a.centre), a.unit);
           }
         }
-        const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
-        io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
+        if (io.states_out) {
+          const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
+          io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
+        }
+        if (io.trellis_u32_out) {
+          sym_tx[t] = (uint16_t)(x_t & 0x3Fu);
+          f_plan[t] = fp_bytes;
+        }
         if (io.b_q_out) store_step(io, b, t, dq);
       }
+    }
+    if (io.trellis_u32_out) {
+      __syncthreads();
+      const int words = 12 + 8 * a.f_bits;
+      fitq_sn::sn_pack_stream_words_block(
+          io.trellis_u32_out + (size_t)b * (size_t)words,
+          sym_tx, f_plan, 6, a.f_bits, tid);
     }
     if (tid == 0) record_tile_status(io, b, 0);
     __syncthreads();
@@ -2198,40 +2218,122 @@ static void dispatch_one(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int PACK_MODE, int NT, int MIN_BLKS>
+static void dispatch_q2_sn_one(
+    int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
+    const BeamArgs& a, KernelIO io) {
+  constexpr int KM = 1024;
+  constexpr int HT_N = 1024;
+  constexpr int BUF_UNIQ = 7680;
+  using L = fitq_sn::LaySN<fitq_sn::SN_Q2, 6, KM, HT_N, BUF_UNIQ, NT>;
+  constexpr int smem = L::total;
+  constexpr int smem_retry = (int)sizeof(RetrySmemQ2);
+  auto kern = fitq_sn::fitq_sn_kern<fitq_sn::SN_Q2, 6, fitq_sn::SN_SCR_Q8, PACK_MODE, KM, HT_N, BUF_UNIQ, NT, 0, MIN_BLKS>;
+  TORCH_CHECK(smem <= di.max_smem, "fitq_q2_l24: supernova SMEM exceeds device opt-in limit");
+  TORCH_CHECK(smem_retry <= di.max_smem, "fitq_q2_l24: retry SMEM exceeds device opt-in limit");
+  const int active_blks = configure_kernel(dev, reinterpret_cast<const void*>(kern), smem, NT);
+  (void)configure_kernel(dev, reinterpret_cast<const void*>(q2_l24_retry_kern), smem_retry, 256);
+
+  const int B = io.B, n = io.n, K = io.K;
+  const int nres = max(1, di.sm_count * active_blks);
+  const bool persistent = (B > nres);
+  const int grid = persistent ? nres : B;
+  const int grid_retry = min(B, max(1, di.sm_count));
+  const int64_t sn_words = (int64_t)grid * L::pool_words_per_blk(K);
+  const int64_t retry_words = (int64_t)grid_retry * (int64_t)(n - 4) * (int64_t)K;
+  ws.ensure(max(sn_words, retry_words), (int64_t)B, tdev);
+
+  int* meta_p = ws.meta.data_ptr<int>();
+  C10_CUDA_CHECK(cudaMemsetAsync(meta_p, 0, 4 * sizeof(int), stream));
+
+  fitq_sn::SnArgs sa{};
+  sa.f_bits = a.f_bits;
+  sa.sc = a.sc;
+  sa.delta = a.delta;
+  sa.centre = a.centre;
+  sa.unit = a.unit;
+  sa.tmul = 1.25f;
+
+  fitq_sn::SnIO sio{};
+  sio.x_in = io.X;
+  sio.b_w = io.b_w;
+  sio.comp = io.comp;
+  sio.srow = io.srow;
+  sio.b_q_out = io.b_q_out;
+  sio.diff_out = io.diff_out;
+  sio.states_out = io.states_out;
+  sio.words_out = nullptr;
+  sio.trellis_u32_out = io.trellis_u32_out;
+  sio.status_out = io.status_out;
+  sio.status_acc = io.status_acc;
+  sio.meta = meta_p;
+  sio.tile_ctr = meta_p + 2;
+  sio.retry_items = ws.retry.data_ptr<int>();
+  sio.pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  sio.B = B;
+  sio.K = K;
+  sio.out_dim = io.out_dim;
+  sio.persistent = persistent ? 1 : 0;
+
+  kern<<<grid, NT, smem, stream>>>(sa, sio);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
+  io.tile_ctr = meta_p + 2;
+  io.retry_ctr = meta_p + 3;
+  io.hdr = meta_p;
+  io.retry_idx = ws.retry.data_ptr<int>();
+  io.persistent = persistent ? 1 : 0;
+  q2_l24_retry_kern<<<grid_retry, 256, smem_retry, stream>>>(a, io);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 static void dispatch_q2(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
     const BeamArgs& a, const KernelIO& io) {
   const int B = io.B, K = io.K;
+  if (!io.all_retry && io.n == 64 && K <= 1024 && a.f_bits == 2) {
+    if (io.trellis_u32_out != nullptr) {
+      if (B <= 2 * di.sm_count) dispatch_q2_sn_one<fitq_sn::SN_PACK_STREAM, 512, 2>(dev, stream, di, tdev, ws, a, io);
+      else                      dispatch_q2_sn_one<fitq_sn::SN_PACK_STREAM, 256, 4>(dev, stream, di, tdev, ws, a, io);
+    } else {
+      if (B <= 2 * di.sm_count) dispatch_q2_sn_one<fitq_sn::SN_PACK_NONE, 512, 2>(dev, stream, di, tdev, ws, a, io);
+      else                      dispatch_q2_sn_one<fitq_sn::SN_PACK_NONE, 256, 4>(dev, stream, di, tdev, ws, a, io);
+    }
+    return;
+  }
+  KernelIO io_fb = io;
+  if (io_fb.trellis_u32_out != nullptr) io_fb.all_retry = 1;
   if (K <= 512) {
     constexpr int smem_512 = Lay<512, 256>::total;
     const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
     const bool four_blk_fits = (4 * (smem_512 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count) {
-      dispatch_one<512, 512, 2, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<512, 512, 2, 2>(dev, stream, di, tdev, ws, a, io_fb);
     } else if (!four_blk_fits) {
-      dispatch_one<512, 256, 3, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<512, 256, 3, 2>(dev, stream, di, tdev, ws, a, io_fb);
     } else if (B <= 8 * di.sm_count || !six_blk_fits) {
-      dispatch_one<512, 256, 4, 4>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<512, 256, 4, 4>(dev, stream, di, tdev, ws, a, io_fb);
     } else {
-      dispatch_one<512, 256, 6, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<512, 256, 6, 2>(dev, stream, di, tdev, ws, a, io_fb);
     }
   } else if (K <= 1024) {
     constexpr int smem_1024 = Lay<1024, 512>::total;
     const bool three_blk_fits = (3 * (smem_1024 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count) {
-      dispatch_one<1024, 1024, 1, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<1024, 1024, 1, 2>(dev, stream, di, tdev, ws, a, io_fb);
     } else if (B <= 4 * di.sm_count || !three_blk_fits) {
-      dispatch_one<1024, 512, 2, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<1024, 512, 2, 2>(dev, stream, di, tdev, ws, a, io_fb);
     } else {
-      dispatch_one<1024, 512, 3, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<1024, 512, 3, 2>(dev, stream, di, tdev, ws, a, io_fb);
     }
   } else {
     constexpr int smem_2048 = Lay<2048, 512>::total;
     const bool two_blk_fits = (2 * (smem_2048 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count || !two_blk_fits) {
-      dispatch_one<2048, 1024, 1, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<2048, 1024, 1, 2>(dev, stream, di, tdev, ws, a, io_fb);
     } else {
-      dispatch_one<2048, 512, 2, 2>(dev, stream, di, tdev, ws, a, io);
+      dispatch_one<2048, 512, 2, 2>(dev, stream, di, tdev, ws, a, io_fb);
     }
   }
 }
@@ -2306,6 +2408,44 @@ void fitq_q2_l24_encode_ldlq_block(
   io.b_q_out = b_q_out.data_ptr<float>();
   io.diff_out = diff_out.data_ptr<float>();
   io.states_out = states_out.data_ptr<int64_t>();
+  io.status_acc = status_acc.data_ptr<int>();
+  io.B = (int)(out / 16);
+  io.n = NMAX;
+  io.K = (int)K;
+  io.out_dim = (int)out;
+  launch(b_w.device(), f_bits, sc, delta, centre, unit, io);
+}
+
+void fitq_q2_l24_encode_ldlq_block_packed(
+    at::Tensor b_w, at::Tensor comp, at::Tensor srow, at::Tensor b_q_out, at::Tensor diff_out, at::Tensor trellis_u32_out,
+    at::Tensor status_acc, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit) {
+  const char* op = "fitq_q2_l24_encode_ldlq_block_packed";
+  const int64_t out = b_w.dim() == 2 ? b_w.size(1) : 0;
+  TORCH_CHECK(b_w.is_cuda() && b_w.size(0) == 16 && out > 0 && out % 16 == 0 && out <= std::numeric_limits<int>::max(),
+              op, ": b_w must be CUDA float32 [16, out] with out a multiple of 16");
+  for (const at::Tensor& t : {b_w, comp, b_q_out, diff_out}) {
+    TORCH_CHECK(t.device() == b_w.device() && t.dtype() == torch::kFloat32 && t.dim() == 2 && t.size(0) == 16
+                    && t.size(1) == out && t.is_contiguous(),
+                op, ": b_w, comp, b_q_out and diff_out must be contiguous float32 [16, out] on one device");
+  }
+  TORCH_CHECK(srow.device() == b_w.device() && srow.dtype() == torch::kFloat32 && srow.numel() == out
+                  && srow.is_contiguous(), op, ": bad srow");
+  const int64_t expect_words = 12 + 8 * f_bits;
+  TORCH_CHECK(trellis_u32_out.device() == b_w.device() && trellis_u32_out.dtype() == torch::kInt32 && trellis_u32_out.dim() == 2
+                  && trellis_u32_out.size(0) == out / 16 && trellis_u32_out.size(1) == expect_words
+                  && trellis_u32_out.is_contiguous(),
+              op, ": bad trellis_u32_out");
+  TORCH_CHECK(status_acc.device() == b_w.device() && status_acc.dtype() == torch::kInt32 && status_acc.numel() == 1,
+              op, ": bad status_acc");
+  check_code(op, f_bits, sc, delta, K, centre, unit);
+  const at::cuda::OptionalCUDAGuard device_guard(b_w.device());
+  KernelIO io{};
+  io.b_w = b_w.data_ptr<float>();
+  io.comp = comp.data_ptr<float>();
+  io.srow = srow.data_ptr<float>();
+  io.b_q_out = b_q_out.data_ptr<float>();
+  io.diff_out = diff_out.data_ptr<float>();
+  io.trellis_u32_out = reinterpret_cast<uint32_t*>(trellis_u32_out.data_ptr<int>());
   io.status_acc = status_acc.data_ptr<int>();
   io.B = (int)(out / 16);
   io.n = NMAX;

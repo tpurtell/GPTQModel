@@ -17,6 +17,9 @@
 #include "quant/fitq_q2_l24.cuh"
 #include "quant/fitq_v4.cuh"
 #include "quant/fitq_plain8.cuh"
+#include "quant/fitq_decode.cuh"
+#include "quant/fitq_fwht.cuh"
+#include "quant/fitq_ozaki.cuh"
 
 #include "libtorch/linear.h"
 
@@ -267,6 +270,30 @@ void fitq_split_encode_ldlq_block_wrapper(
         qmode, f_bits, sc, delta, K, fv, centre, unit);
 }
 
+void fitq_split_encode_ldlq_block_packed_wrapper(
+    torch::Tensor b_w,
+    torch::Tensor comp,
+    torch::Tensor srow,
+    torch::Tensor b_q_out,
+    torch::Tensor diff_out,
+    torch::Tensor trellis_u32_out,
+    torch::Tensor status_acc,
+    int64_t qmode,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t K,
+    torch::Tensor fv,
+    double centre,
+    double unit,
+    int64_t pack_mode
+)
+{
+    fitq_split_encode_ldlq_block_packed(
+        b_w, comp, srow, b_q_out, diff_out, trellis_u32_out, status_acc,
+        qmode, f_bits, sc, delta, K, fv, centre, unit, pack_mode);
+}
+
 void fitq_plain8_block_wrapper(
     torch::Tensor W,
     torch::Tensor s,
@@ -280,6 +307,42 @@ void fitq_plain8_block_wrapper(
 )
 {
     fitq_plain8_block(W, s, U, u8, Q, E, i1, i2, has_u);
+}
+
+void fitq_plain8_block_batch_wrapper(
+    torch::Tensor W,
+    torch::Tensor s,
+    torch::Tensor U_unique,
+    torch::Tensor u_idx,
+    torch::Tensor u8,
+    torch::Tensor Q,
+    torch::Tensor E,
+    int64_t i1,
+    int64_t i2,
+    bool has_u
+)
+{
+    fitq_plain8_block_batch(W, s, U_unique, u_idx, u8, Q, E, i1, i2, has_u);
+}
+
+void fitq_plain8_finalize_tile_wrapper(
+    torch::Tensor u8,
+    torch::Tensor s,
+    torch::Tensor weight_q_out,
+    torch::Tensor trellis_out
+)
+{
+    fitq_plain8_finalize_tile(u8, s, weight_q_out, trellis_out);
+}
+
+std::vector<torch::Tensor> fitq_plain8_refit_reduce_wrapper(
+    torch::Tensor qH,
+    torch::Tensor W_ref,
+    torch::Tensor u8,
+    torch::Tensor s
+)
+{
+    return fitq_plain8_refit_reduce(qH, W_ref, u8, s);
 }
 
 }  // namespace
@@ -306,10 +369,23 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("fitq_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) words_out, Tensor(d!) trellis_u32_out, Tensor(e!) status_acc, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
     m.def("fitq_split_encode_tiles(Tensor X, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> Tensor[]");
     m.def("fitq_split_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) states_out, Tensor(d!) status_acc, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit) -> ()");
+    m.def("fitq_split_encode_ldlq_block_packed(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) trellis_u32_out, Tensor(d!) status_acc, int qmode, int f_bits, int sc, int delta, int K, Tensor fv, float centre, float unit, int pack_mode) -> ()");
     m.def("fitq_q2_l24_encode_tiles(Tensor X, int f_bits, int sc, int delta, int K, float centre, float unit, bool exact) -> Tensor[]");
     m.def("fitq_q2_l24_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) states_out, Tensor(d!) status_acc, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
+    m.def("fitq_q2_l24_encode_ldlq_block_packed(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) trellis_u32_out, Tensor(d!) status_acc, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
     m.def("fitq_v4_encode_tiles(Tensor X, int L, int kS, int f_bits, int sc, int delta, int K, float centre, float unit, bool exact) -> Tensor[]");
+    m.def("fitq_v4_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) trellis_u32_out, Tensor(d!) status_acc, int L, int kS, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
+    m.def("fitq_decode_rotated(Tensor trellis, Tensor srow, int layout, int qmode, int L_bits, int kS, int f_bits, int sc, int delta, float centre, float unit) -> Tensor");
     m.def("fitq_plain8_block(Tensor W, Tensor s, Tensor U, Tensor(a!) u8, Tensor(b!) Q, Tensor(c!) E, int i1, int i2, bool has_u) -> ()");
+    m.def("fitq_plain8_block_batch(Tensor W, Tensor s, Tensor U_unique, Tensor u_idx, Tensor(a!) u8, Tensor(b!) Q, Tensor(c!) E, int i1, int i2, bool has_u) -> ()");
+    m.def("fitq_plain8_finalize_tile(Tensor u8, Tensor s, Tensor(a!) weight_q_out, Tensor(b!) trellis_out) -> ()");
+    m.def("fitq_plain8_refit_reduce(Tensor qH, Tensor W_ref, Tensor u8, Tensor s) -> Tensor[]");
+    m.def("fitq_hessian_scale_diag_f64(Tensor H_in, Tensor su_in, float reg_addend, Tensor(a!) out_f64) -> ()");
+    m.def("fitq_hessian_sym_cast_f32(Tensor H_f64, Tensor(a!) H_out_f32) -> Tensor");
+    m.def("fitq_ozaki_slice_sym_g_i8(Tensor H_fp32, float reg_addend, int num_slices) -> Tensor[]");
+    m.def("fitq_ozaki_slice_refit_m_i8(Tensor W_batch, Tensor B_batch, Tensor G_scale, int num_slices) -> Tensor[]");
+    m.def("fitq_ozaki_int8_gemm_diags(Tensor A_slices, Tensor B_slices, int max_diag, int trans_b) -> Tensor");
+    m.def("fitq_ozaki_refit_reduce(Tensor W_batch, Tensor B_batch, Tensor diag_i32, Tensor G_scale, Tensor M_scale) -> Tensor[]");
     m.def("bc_linear_exl3_run(Tensor trellis, Tensor suh, Tensor svh, int K, Tensor? bias, bool mcg, bool mul1, Tensor(a!) xh, Tensor x, Tensor(b!) y) -> ()");
 }
 
@@ -339,9 +415,22 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
     m.impl("fitq_encode_ldlq_block", &fitq_encode_ldlq_block_wrapper);
     m.impl("fitq_split_encode_tiles", &fitq_split_encode_tiles_wrapper);
     m.impl("fitq_split_encode_ldlq_block", &fitq_split_encode_ldlq_block_wrapper);
+    m.impl("fitq_split_encode_ldlq_block_packed", &fitq_split_encode_ldlq_block_packed_wrapper);
     m.impl("fitq_q2_l24_encode_tiles", &fitq_q2_l24_encode_tiles);
     m.impl("fitq_q2_l24_encode_ldlq_block", &fitq_q2_l24_encode_ldlq_block);
+    m.impl("fitq_q2_l24_encode_ldlq_block_packed", &fitq_q2_l24_encode_ldlq_block_packed);
     m.impl("fitq_v4_encode_tiles", &fitq_v4_encode_tiles);
+    m.impl("fitq_v4_encode_ldlq_block", &fitq_v4_encode_ldlq_block);
+    m.impl("fitq_decode_rotated", &fitq_decode_rotated);
     m.impl("fitq_plain8_block", &fitq_plain8_block_wrapper);
+    m.impl("fitq_plain8_block_batch", &fitq_plain8_block_batch_wrapper);
+    m.impl("fitq_plain8_finalize_tile", &fitq_plain8_finalize_tile_wrapper);
+    m.impl("fitq_plain8_refit_reduce", &fitq_plain8_refit_reduce_wrapper);
+    m.impl("fitq_hessian_scale_diag_f64", &fitq_hessian_scale_diag_f64);
+    m.impl("fitq_hessian_sym_cast_f32", &fitq_hessian_sym_cast_f32);
+    m.impl("fitq_ozaki_slice_sym_g_i8", &fitq_ozaki_slice_sym_g_i8);
+    m.impl("fitq_ozaki_slice_refit_m_i8", &fitq_ozaki_slice_refit_m_i8);
+    m.impl("fitq_ozaki_int8_gemm_diags", &fitq_ozaki_int8_gemm_diags);
+    m.impl("fitq_ozaki_refit_reduce", &fitq_ozaki_refit_reduce);
     m.impl("bc_linear_exl3_run", &bc_linear_exl3_run_wrapper);
 }

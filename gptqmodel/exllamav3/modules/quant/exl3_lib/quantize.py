@@ -330,18 +330,60 @@ def quantize_rows_batch(rows, out_rows, out_indices, K, codebook, status):
 
 
 _quant_stream_tls = threading.local()
+_quant_stream_pool_lock = threading.Lock()
+_quant_stream_pool: dict[torch.device, list[torch.cuda.Stream]] = {}
+
+
+def _checkout_quant_stream(device: torch.device) -> torch.cuda.Stream:
+    with _quant_stream_pool_lock:
+        pool = _quant_stream_pool.get(device)
+        if pool:
+            return pool.pop()
+    return torch.cuda.Stream(device=device)
+
+
+def _checkin_quant_stream(device: torch.device, stream: torch.cuda.Stream) -> None:
+    with _quant_stream_pool_lock:
+        _quant_stream_pool.setdefault(device, []).append(stream)
+
+
+@contextlib.contextmanager
+def quant_stream_scope(device):
+    """Check out a reusable quantization CUDA stream for *device* for the duration of a quantize call.
+
+    Reusing streams across short-lived worker threads bounds the number of live CUDA streams
+    and prevents unbounded growth of per-(device, stream) C++ kernel workspaces.
+    """
+    device = torch.device(device)
+    active = getattr(_quant_stream_tls, "active", None)
+    if active is None:
+        active = _quant_stream_tls.active = {}
+    existing = active.get(device)
+    if existing is not None:
+        yield existing
+        return
+    stream = _checkout_quant_stream(device)
+    active[device] = stream
+    try:
+        yield stream
+    finally:
+        active.pop(device, None)
+        _checkin_quant_stream(device, stream)
 
 
 def get_quant_stream(device):
     """Return this thread's quantization stream for *device*.
 
-    Modules are quantized by a pool of worker threads, and every module runs its
-    own serial chain of small tile launches (a 56-tile grid fills less than a
-    quarter of the machine). One stream per thread lets independent chains
-    co-schedule on the device; a single shared stream serializes them instead.
+    When called inside :func:`quant_stream_scope`, returns the checked-out pooled stream;
+    otherwise falls back to a thread-local stream.
     """
 
     device = torch.device(device)
+    active = getattr(_quant_stream_tls, "active", None)
+    if active is not None:
+        pooled = active.get(device)
+        if pooled is not None:
+            return pooled
     streams = getattr(_quant_stream_tls, "streams", None)
     if streams is None:
         streams = _quant_stream_tls.streams = {}
@@ -658,7 +700,7 @@ def _host_copy(tensor: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def block_ldl(H: torch.Tensor, b: int, verbose: bool):
+def block_ldl(H: torch.Tensor, b: int, verbose: bool, *, keep_H_on_device: bool = False):
 
     n, _ = H.shape
     assert (n % b == 0)
@@ -671,13 +713,14 @@ def block_ldl(H: torch.Tensor, b: int, verbose: bool):
         if H.is_cuda:
             _ensure_cuda_linalg_initialized(H.device)
         L = torch.linalg.cholesky(H)
-        # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
-        # free up that VRAM as the tensor is referenced by the parent frame. A CPU input keeps its own copy:
-        # ``_host_copy(H)`` would alias it and the overwrite below would return L as H.
-        H_cpu = _host_copy(H) if H.is_cuda else H.clone()
-        H.copy_(L)  # VRAM copy, tiny overhead
-        L = H
-        H = H_cpu
+        if not (keep_H_on_device and H.is_cuda):
+            # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
+            # free up that VRAM as the tensor is referenced by the parent frame. A CPU input keeps its own copy:
+            # ``_host_copy(H)`` would alias it and the overwrite below would return L as H.
+            H_cpu = _host_copy(H) if H.is_cuda else H.clone()
+            H.copy_(L)  # VRAM copy, tiny overhead
+            L = H
+            H = H_cpu
 
     # Fall back on CPU factorization
     except Exception as e:
@@ -1088,6 +1131,63 @@ def regularize_and_transform_hessian_(
 
     sigma_reg = _hessian_sigma(quant_args)
     regularization = float(sigma_reg) * float(diag_mean.item())
+    rotation, _ = rotation_of(quant_args, H.shape[0])
+
+    if (
+        H.is_cuda
+        and H.is_contiguous()
+        and su.dtype == torch.float32
+        and su.is_contiguous()
+        and H.shape[0] % rotation == 0
+    ):
+        from ..... import extension
+        from ....ext import exllamav3_runtime_available
+
+        if not extension._host_is_rocm() and exllamav3_runtime_available():
+            k = H.shape[0]
+            try:
+                buf_a = torch.empty((k, k), dtype=torch.float64, device=H.device)
+                buf_b = torch.empty((k, k), dtype=torch.float64, device=H.device)
+            except torch.OutOfMemoryError:
+                pass
+            else:
+                ext.fitq_hessian_scale_diag_f64(H, su, regularization, buf_a)
+                had = get_hadamard_dt(ROTATION_BASE, H.device, torch.float64, 1 / math.sqrt(ROTATION_BASE))
+                torch.matmul(
+                    buf_a.view(k, k // ROTATION_BASE, ROTATION_BASE),
+                    had,
+                    out=buf_b.view(k, k // ROTATION_BASE, ROTATION_BASE),
+                )
+                cur, nxt = buf_b, buf_a
+                m = rotation // ROTATION_BASE
+                mix = get_hadamard_dt(m, H.device, torch.float64, 1 / math.sqrt(m)) if m > 1 else None
+                if mix is not None:
+                    torch.matmul(
+                        mix,
+                        cur.view(k * (k // rotation), m, ROTATION_BASE),
+                        out=nxt.view(k * (k // rotation), m, ROTATION_BASE),
+                    )
+                    cur, nxt = nxt, cur
+                torch.matmul(
+                    had,
+                    cur.view(k // ROTATION_BASE, ROTATION_BASE, k),
+                    out=nxt.view(k // ROTATION_BASE, ROTATION_BASE, k),
+                )
+                cur, nxt = nxt, cur
+                if mix is not None:
+                    torch.matmul(
+                        mix,
+                        cur.view(k // rotation, m, ROTATION_BASE * k),
+                        out=nxt.view(k // rotation, m, ROTATION_BASE * k),
+                    )
+                    cur, nxt = nxt, cur
+                del nxt, buf_a, buf_b
+                max_sym_t = ext.fitq_hessian_sym_cast_f32(cur, H)
+                del cur
+                _record_symmetry(quant_args, torch.float64, float(max_sym_t.item()))
+                _record_congruence(quant_args, regularization)
+                return
+
     transformed = H.to(dtype=torch.float64)
     su_fp64 = su.to(dtype=torch.float64)
     # Conjugate H by signed input channel scales (D_u S_u H S_u D_u) before
@@ -1102,7 +1202,6 @@ def regularize_and_transform_hessian_(
     # ``diagonal()`` is a view, so this avoids the index tensors and the
     # gather/scatter pair that advanced indexing performs.
     transformed.diagonal().add_(regularization)
-    rotation, _ = rotation_of(quant_args, H.shape[0])
     blockwise_preapply_had_r_(transformed, rotation)
     blockwise_preapply_had_l_(transformed, rotation)
     restore_hessian_symmetry_(transformed, quant_args)
@@ -1386,6 +1485,9 @@ def finalize_capture_H(
     verbose: bool,
     generator: torch.Generator | None = None,
     su_scale: torch.Tensor | None = None,
+    *,
+    keep_H_on_device: bool = False,
+    skip_ldl: bool = False,
 ):
     with _capture_H_lock(H_data):
         _prepare_capture_H_locked(H_data, quant_args, verbose, generator=generator)
@@ -1487,19 +1589,21 @@ def finalize_capture_H(
         )
 
         # Get block LDL decomposition of H, zero diagonal
-        if q_fallback:
+        single_use = bool(H_data.get("single_use"))
+        keep_dev = bool(keep_H_on_device and single_use and H.is_cuda)
+        if q_fallback or skip_ldl:
             L = None
         else:
-            L, H = block_ldl(H, 16, verbose)
+            L, H = block_ldl(H, 16, verbose, keep_H_on_device=keep_dev)
             L.diagonal().zero_()
 
         H_data["L"] = L
 
-        # H is no longer needed except to compute proxy error so move to CPU
-        H = _host_copy(H)
+        # H is no longer needed except to compute proxy error so move to CPU unless caller keeps it on device.
+        if not keep_dev:
+            H = _host_copy(H)
         H_data["H"] = H
 
-        single_use = bool(H_data.get("single_use"))
         H_data["su_scale"] = None if (single_use or su_scale is None) else su_for_H.detach().cpu()
         if not single_use:
             H_data["_hessian_meta"] = _snapshot_hessian_meta(quant_args)
@@ -1883,6 +1987,20 @@ def _all_finite(tensor: torch.Tensor, max_elements: int = 1 << 20) -> bool:
     )
 
 
+_QUANTILE_LEVELS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_quantile_levels(device: torch.device) -> torch.Tensor:
+    t = _QUANTILE_LEVELS_CACHE.get(device)
+    if t is None:
+        with _workspace_registry_lock:
+            t = _QUANTILE_LEVELS_CACHE.get(device)
+            if t is None:
+                t = torch.tensor([0.5, 0.9, 0.99, 0.999], dtype=torch.float32, device=device)
+                _QUANTILE_LEVELS_CACHE[device] = t
+    return t
+
+
 def reconstruction_error_metrics(
     error: torch.Tensor,
     reference: torch.Tensor,
@@ -1912,12 +2030,10 @@ def reconstruction_error_metrics(
             f"{tile_rows}x{tile_cols}, got {rows}x{columns}"
         )
 
-    reference_sum_sq = reference.square().sum().item()
+    reference_sum_sq_t = reference.square().sum()
     error_sq = error.square()
     element_count = error.numel()
-    error_sum_sq = error_sq.sum().item()
-    mse = error_sum_sq / max(element_count, 1)
-    nmse = error_sum_sq / max(reference_sum_sq, 1e-20)
+    error_sum_sq_t = error_sq.sum()
 
     tile_sse = (
         error_sq.reshape(rows // tile_rows, tile_rows, columns // tile_cols, tile_cols)
@@ -1926,24 +2042,79 @@ def reconstruction_error_metrics(
     )
     del error_sq
     absolute_error = error.abs()
-    mean_abs_error = absolute_error.mean().item()
-    max_abs_error = absolute_error.max().item()
+    mean_abs_error_t = absolute_error.mean()
+    max_abs_error_t = absolute_error.max()
     del absolute_error
 
-    quantile_levels = torch.tensor(
-        [0.5, 0.9, 0.99, 0.999],
-        dtype=torch.float,
-        device=tile_sse.device,
-    )
-    quantiles = torch.quantile(tile_sse.float(), quantile_levels).tolist()
+    quantile_levels = _get_quantile_levels(tile_sse.device)
+    quantiles_t = torch.quantile(tile_sse.float(), quantile_levels)
+    tile_sse_sum_t = tile_sse.sum()
+    tile_sse_max_t = tile_sse.max()
     worst_count = min(max(int(worst_tiles), 0), tile_sse.numel())
     if worst_count:
-        worst_values, worst_indices = torch.topk(tile_sse, worst_count)
-        worst_values = worst_values.tolist()
-        worst_indices = worst_indices.tolist()
+        worst_values_t, worst_indices_t = torch.topk(tile_sse, worst_count)
     else:
-        worst_values = []
-        worst_indices = []
+        worst_values_t = worst_indices_t = None
+
+    if error.is_cuda:
+        # Coalesce all scalar reductions, finiteness checks, and worst-tile topk into one host transfer.
+        ref_fin_t = torch.isfinite(reference).all().to(torch.float64)
+        err_fin_t = torch.isfinite(error).all().to(torch.float64)
+        parts = [
+            torch.stack([
+                reference_sum_sq_t.to(torch.float64),
+                error_sum_sq_t.to(torch.float64),
+                mean_abs_error_t.to(torch.float64),
+                max_abs_error_t.to(torch.float64),
+                tile_sse_sum_t.to(torch.float64),
+                tile_sse_max_t.to(torch.float64),
+                ref_fin_t,
+                err_fin_t,
+            ]),
+            quantiles_t.to(torch.float64),
+        ]
+        if worst_count:
+            parts.append(worst_values_t.to(torch.float64))
+            parts.append(worst_indices_t.to(torch.float64))
+        packed_stats = torch.cat(parts).tolist()
+        (
+            reference_sum_sq,
+            error_sum_sq,
+            mean_abs_error,
+            max_abs_error,
+            tile_sse_sum,
+            tile_sse_max,
+            ref_fin_val,
+            err_fin_val,
+        ) = packed_stats[:8]
+        quantiles = packed_stats[8:12]
+        reference_finite = bool(ref_fin_val)
+        error_finite = bool(err_fin_val)
+        if worst_count:
+            worst_values = packed_stats[12:12 + worst_count]
+            worst_indices = [int(v) for v in packed_stats[12 + worst_count:12 + 2 * worst_count]]
+        else:
+            worst_values = []
+            worst_indices = []
+    else:
+        reference_sum_sq = reference_sum_sq_t.item()
+        error_sum_sq = error_sum_sq_t.item()
+        mean_abs_error = mean_abs_error_t.item()
+        max_abs_error = max_abs_error_t.item()
+        tile_sse_sum = tile_sse_sum_t.item()
+        tile_sse_max = tile_sse_max_t.item()
+        quantiles = quantiles_t.tolist()
+        reference_finite = _all_finite(reference)
+        error_finite = _all_finite(error)
+        if worst_count:
+            worst_values = worst_values_t.tolist()
+            worst_indices = worst_indices_t.tolist()
+        else:
+            worst_values = []
+            worst_indices = []
+
+    mse = error_sum_sq / max(element_count, 1)
+    nmse = error_sum_sq / max(reference_sum_sq, 1e-20)
     tile_columns = columns // tile_cols
 
     return {
@@ -1957,12 +2128,12 @@ def reconstruction_error_metrics(
         "relative_frobenius": math.sqrt(max(nmse, 0.0)),
         "mean_abs_error": mean_abs_error,
         "max_abs_error": max_abs_error,
-        "reference_finite": _all_finite(reference),
-        "error_finite": _all_finite(error),
+        "reference_finite": reference_finite,
+        "error_finite": error_finite,
         "tile_shape": [tile_rows, tile_cols],
         "tile_count": tile_sse.numel(),
-        "tile_sse_sum": tile_sse.sum().item(),
-        "tile_sse_max": tile_sse.max().item(),
+        "tile_sse_sum": tile_sse_sum,
+        "tile_sse_max": tile_sse_max,
         "tile_sse_percentiles": {
             "p50": quantiles[0],
             "p90": quantiles[1],
@@ -2324,33 +2495,34 @@ def quantize_exl3(
     )
     with exl3_host_reservation(host_bytes):
         device = torch.device(quant_args["devices"][0])
-        quant_stream = get_quant_stream(device)
-        outer_stream = torch.cuda.current_stream(device)
-        quant_stream.wait_stream(outer_stream)
-        if quant_stream != outer_stream:
-            if weight.is_cuda and weight.device == device:
-                weight.record_stream(quant_stream)
-            h_tensor = H_data.get("H")
-            if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
-                h_tensor.record_stream(quant_stream)
-        with torch.cuda.stream(quant_stream):
-            try:
-                return codebook.quantize(
-                    weight,
-                    H_data,
-                    quant_args,
-                    return_weight_q,
-                    progress_str=progress_str,
-                    verbose=verbose,
-                    swap_to_device=swap_to_device,
-                    save_reg=save_reg,
-                )
-            finally:
-                outer_stream.wait_stream(quant_stream)
+        with quant_stream_scope(device) as quant_stream:
+            outer_stream = torch.cuda.current_stream(device)
+            quant_stream.wait_stream(outer_stream)
+            if quant_stream != outer_stream:
+                if weight.is_cuda and weight.device == device:
+                    weight.record_stream(quant_stream)
+                h_tensor = H_data.get("H")
+                if isinstance(h_tensor, torch.Tensor) and h_tensor.is_cuda and h_tensor.device == device:
+                    h_tensor.record_stream(quant_stream)
+            with torch.cuda.stream(quant_stream):
+                try:
+                    return codebook.quantize(
+                        weight,
+                        H_data,
+                        quant_args,
+                        return_weight_q,
+                        progress_str=progress_str,
+                        verbose=verbose,
+                        swap_to_device=swap_to_device,
+                        save_reg=save_reg,
+                    )
+                finally:
+                    outer_stream.wait_stream(quant_stream)
 
 
 def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
-                       swap_to_device: torch.device | None = None, save_reg: str | None = None) -> list:
+                       swap_to_device: torch.device | None = None, save_reg: str | None = None,
+                       max_batch: int | None = None) -> list:
     """``quantize_exl3`` of several matrices that share one device and codebook, in one call.
 
     entries: ``[(weight, H_data, quant_args)]`` as ``quantize_exl3`` takes them; a batched codebook clears the
@@ -2405,17 +2577,19 @@ def quantize_exl3_many(entries: list, return_weight_q: bool = False, verbose: bo
     host_bytes = sum(host_scratch(entry[0], entry[1]) for entry in entries)
     with exl3_host_reservation(host_bytes):
         device = torch.device(entries[0][2]["devices"][0])
-        quant_stream = get_quant_stream(device)
-        outer_stream = torch.cuda.current_stream(device)
-        quant_stream.wait_stream(outer_stream)
-        if quant_stream != outer_stream:
-            for index in range(len(entries)):
-                record(entries[index][0], entries[index][1], device, quant_stream)
-        with torch.cuda.stream(quant_stream):
-            try:
-                return codebook.quantize_many(entries, return_weight_q, verbose=verbose)
-            finally:
-                outer_stream.wait_stream(quant_stream)
+        with quant_stream_scope(device) as quant_stream:
+            outer_stream = torch.cuda.current_stream(device)
+            quant_stream.wait_stream(outer_stream)
+            if quant_stream != outer_stream:
+                for index in range(len(entries)):
+                    record(entries[index][0], entries[index][1], device, quant_stream)
+            with torch.cuda.stream(quant_stream):
+                try:
+                    if max_batch is not None and codebook.name == "fitq":
+                        return codebook.quantize_many(entries, return_weight_q, verbose=verbose, max_batch=max_batch)
+                    return codebook.quantize_many(entries, return_weight_q, verbose=verbose)
+                finally:
+                    outer_stream.wait_stream(quant_stream)
 
 
 TRELLIS_MANY_MAX_BATCH = 64             # matrices per lockstep LDLQ batch

@@ -97,6 +97,9 @@ def _source_files() -> list[str]:
         "quant/fitq_split_beam.cu",
         "quant/fitq_pmsplit.cu",
         "quant/fitq_plain8.cu",
+        "quant/fitq_decode.cu",
+        "quant/fitq_fwht.cu",
+        "quant/fitq_ozaki.cu",
         "quant/fitq_q2_l24.cu",
         "quant/fitq_v4.cu",
         "quant/hadamard.cu",
@@ -184,10 +187,23 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_encode_ldlq_block",
         "fitq_split_encode_tiles",
         "fitq_split_encode_ldlq_block",
+        "fitq_split_encode_ldlq_block_packed",
         "fitq_q2_l24_encode_tiles",
         "fitq_q2_l24_encode_ldlq_block",
+        "fitq_q2_l24_encode_ldlq_block_packed",
         "fitq_v4_encode_tiles",
+        "fitq_v4_encode_ldlq_block",
+        "fitq_decode_rotated",
         "fitq_plain8_block",
+        "fitq_plain8_block_batch",
+        "fitq_plain8_finalize_tile",
+        "fitq_plain8_refit_reduce",
+        "fitq_hessian_scale_diag_f64",
+        "fitq_hessian_sym_cast_f32",
+        "fitq_ozaki_slice_sym_g_i8",
+        "fitq_ozaki_slice_refit_m_i8",
+        "fitq_ozaki_int8_gemm_diags",
+        "fitq_ozaki_refit_reduce",
         "bc_linear_exl3_run",
     ),
     sources=_source_files,
@@ -526,6 +542,31 @@ class _ExllamaV3TorchOpsFacade:
             int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit),
         )
 
+    def fitq_split_encode_ldlq_block_packed(
+        self,
+        b_w: torch.Tensor,
+        comp: torch.Tensor,
+        srow: torch.Tensor,
+        b_q_out: torch.Tensor,
+        diff_out: torch.Tensor,
+        trellis_u32_out: torch.Tensor,
+        status_acc: torch.Tensor,
+        qmode: int,
+        f_bits: int,
+        sc: int,
+        delta: int,
+        K: int,
+        fv: torch.Tensor,
+        centre: float,
+        unit: float,
+        pack_mode: int,
+    ) -> None:
+        """Zero-sync fused two-pass FITQ Q2/Q3 LDLQ 16-row block quantizer outputting packed tile words."""
+        _runtime_op("fitq_split_encode_ldlq_block_packed")(
+            b_w, comp, srow, b_q_out, diff_out, trellis_u32_out, status_acc,
+            int(qmode), int(f_bits), int(sc), int(delta), int(K), fv, float(centre), float(unit), int(pack_mode),
+        )
+
     def fitq_q2_l24_encode_tiles(self, X: torch.Tensor, f_bits: int, sc: int, delta: int, K: int, centre: float,
                                  unit: float, exact: bool = False):
         """Tail-biting encode with the Q2 split code of 24-bit windows and 6 coarse bits per step (see
@@ -543,6 +584,15 @@ class _ExllamaV3TorchOpsFacade:
             b_w, comp, srow, b_q_out, diff_out, states_out, status_acc, int(f_bits), int(sc), int(delta), int(K),
             float(centre), float(unit))
 
+    def fitq_q2_l24_encode_ldlq_block_packed(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,
+                                             b_q_out: torch.Tensor, diff_out: torch.Tensor, trellis_u32_out: torch.Tensor,
+                                             status_acc: torch.Tensor, f_bits: int, sc: int, delta: int, K: int,
+                                             centre: float, unit: float) -> None:
+        """One 16-row LDLQ block of q2_l24 packing stream-order tile words directly."""
+        _runtime_op("fitq_q2_l24_encode_ldlq_block_packed")(
+            b_w, comp, srow, b_q_out, diff_out, trellis_u32_out, status_acc, int(f_bits), int(sc), int(delta), int(K),
+            float(centre), float(unit))
+
     def fitq_v4_encode_tiles(self, X: torch.Tensor, L: int, kS: int, f_bits: int, sc: int, delta: int, K: int,
                              centre: float, unit: float, exact: bool = False):
         """Tail-biting encode with a Q3 split code of 10 coarse bits per step or a 24-bit window (see quant/fitq_v4.cuh):
@@ -551,13 +601,30 @@ class _ExllamaV3TorchOpsFacade:
             X, int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit), bool(exact))
         return states, status
 
+    def fitq_v4_encode_ldlq_block(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,
+                                  b_q_out: torch.Tensor, diff_out: torch.Tensor, trellis_u32_out: torch.Tensor,
+                                  status_acc: torch.Tensor, L: int, kS: int, f_bits: int, sc: int, delta: int,
+                                  K: int, centre: float, unit: float) -> None:
+        """Zero-sync fused 16-row LDLQ block encoder for V4 stream codes outputting packed tile words."""
+        _runtime_op("fitq_v4_encode_ldlq_block")(
+            b_w, comp, srow, b_q_out, diff_out, trellis_u32_out, status_acc,
+            int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit))
+
+    def fitq_decode_rotated(self, trellis: torch.Tensor, srow: torch.Tensor, layout: int, qmode: int,
+                            L_bits: int, kS: int, f_bits: int, sc: int, delta: int,
+                            centre: float, unit: float) -> torch.Tensor:
+        """Fused CUDA decoder for FITQ trellis codes returning rotated fp32 weights [in, out]."""
+        return _runtime_op("fitq_decode_rotated")(
+            trellis, srow, int(layout), int(qmode), int(L_bits), int(kS),
+            int(f_bits), int(sc), int(delta), float(centre), float(unit))
+
     def fitq_plain8_block(
         self,
         W: torch.Tensor,
         s: torch.Tensor,
         U: torch.Tensor | None,
         u8: torch.Tensor,
-        Q: torch.Tensor,
+        Q: torch.Tensor | None,
         E: torch.Tensor | None,
         i1: int,
         i2: int,
@@ -566,8 +633,113 @@ class _ExllamaV3TorchOpsFacade:
         has_u = U is not None
         empty = W.new_empty((0,))
         _runtime_op("fitq_plain8_block")(
-            W, s, U if has_u else empty, u8, Q, E if has_u else empty, int(i1), int(i2), has_u,
+            W, s, U if has_u else empty, u8, Q if Q is not None else empty, E if has_u else empty,
+            int(i1), int(i2), has_u,
         )
+
+    def fitq_plain8_block_batch(
+        self,
+        W: torch.Tensor,
+        s: torch.Tensor,
+        U_unique: torch.Tensor | None,
+        u_idx: torch.Tensor | None,
+        u8: torch.Tensor,
+        Q: torch.Tensor | None,
+        E: torch.Tensor | None,
+        i1: int,
+        i2: int,
+    ) -> None:
+        """Batched lazy block of FITQ plain8 across M matrices sharing deduplicated U_unique."""
+        has_u = U_unique is not None
+        empty = W.new_empty((0,))
+        empty_i = torch.empty((0,), dtype=torch.int32, device=W.device)
+        _runtime_op("fitq_plain8_block_batch")(
+            W, s, U_unique if has_u else empty, u_idx if has_u else empty_i,
+            u8, Q if Q is not None else empty, E if has_u else empty, int(i1), int(i2), has_u,
+        )
+
+    def fitq_plain8_finalize_tile(
+        self,
+        u8: torch.Tensor,
+        s: torch.Tensor,
+        weight_q_out: torch.Tensor,
+        trellis_out: torch.Tensor,
+    ) -> None:
+        """Fused flip + dequant + tile pack for M plain8 matrices."""
+        _runtime_op("fitq_plain8_finalize_tile")(u8, s, weight_q_out, trellis_out)
+
+    def fitq_plain8_refit_reduce(
+        self,
+        qH: torch.Tensor,
+        W_ref: torch.Tensor,
+        u8: torch.Tensor,
+        s: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Certified fused FP64 row-scale refit reduction for FITQ 2.0 plain8 (returns s_out, ambig_cnt, ambig_idx)."""
+        s_out, ambig_cnt, ambig_idx = _runtime_op("fitq_plain8_refit_reduce")(qH, W_ref, u8, s)
+        return s_out, ambig_cnt, ambig_idx
+
+    def fitq_hessian_scale_diag_f64(
+        self,
+        H_in: torch.Tensor,
+        su_in: torch.Tensor,
+        reg_addend: float,
+        out_f64: torch.Tensor,
+    ) -> None:
+        """Fused fp32->fp64 Hessian sign conjugation + diagonal regularization."""
+        _runtime_op("fitq_hessian_scale_diag_f64")(H_in, su_in, float(reg_addend), out_f64)
+
+    def fitq_hessian_sym_cast_f32(
+        self,
+        H_f64: torch.Tensor,
+        H_out_f32: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fused fp64 Hessian symmetrization, max symmetry error reduction, and fp32 cast."""
+        return _runtime_op("fitq_hessian_sym_cast_f32")(H_f64, H_out_f32)
+
+    def fitq_ozaki_slice_sym_g_i8(
+        self,
+        H_fp32: torch.Tensor,
+        reg_addend: float,
+        num_slices: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused undamped symmetric Hessian G -> Base-254 int8 slices [S, k, k] + row power-of-2 scales [k]."""
+        slices, scale = _runtime_op("fitq_ozaki_slice_sym_g_i8")(H_fp32, float(reg_addend), int(num_slices))
+        return slices, scale
+
+    def fitq_ozaki_slice_refit_m_i8(
+        self,
+        W_batch: torch.Tensor,
+        B_batch: torch.Tensor,
+        G_scale: torch.Tensor,
+        num_slices: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Column-coalesced batched refit slicer -> transposed [S, 2*MN, k] int8 slices + col scales + error bounds."""
+        slices, scale, x_gs, w_gs = _runtime_op("fitq_ozaki_slice_refit_m_i8")(
+            W_batch, B_batch, G_scale, int(num_slices))
+        return slices, scale, x_gs, w_gs
+
+    def fitq_ozaki_int8_gemm_diags(
+        self,
+        A_slices: torch.Tensor,
+        B_slices: torch.Tensor,
+        max_diag: int,
+        trans_b: int,
+    ) -> torch.Tensor:
+        """INT8 Tensor-Core diagonal GEMM sums [max_diag+1, M, N] int32."""
+        return _runtime_op("fitq_ozaki_int8_gemm_diags")(A_slices, B_slices, int(max_diag), int(trans_b))
+
+    def fitq_ozaki_refit_reduce(
+        self,
+        W_batch: torch.Tensor,
+        B_batch: torch.Tensor,
+        diag_i32: torch.Tensor,
+        G_scale: torch.Tensor,
+        M_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fused Ozaki diagonal reconstruction + refit dot products (e, g, a) + absolute sums."""
+        res = _runtime_op("fitq_ozaki_refit_reduce")(W_batch, B_batch, diag_i32, G_scale, M_scale)
+        return res[0], res[1], res[2], res[3], res[4], res[5]
 
     def hgemm(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
         _runtime_op("hgemm")(a, b, c)

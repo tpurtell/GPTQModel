@@ -32,7 +32,9 @@ def _quantizer():
 
 
 def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebook, apply_out_scales, fitq_keep,
-                       refit_scales=0, plain_scales=False, rotation=None):
+                       refit_scales=0, plain_scales=False, rotation=None,
+                       _validated_hessians: dict | None = None, _raw_remaining: dict | None = None,
+                       _deferred_checks: list | None = None):
     """Validate one projection and stage its working copy, owned raw Hessian and quantizer arguments."""
     marked = marked_codebook(codebook)
     if marked is None:
@@ -56,32 +58,75 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
             or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
             or min(weight.shape) <= 0 or weight.shape[1] % 128):
         raise ValueError("invalid native GLM projection geometry or dtype")
-    if (not isinstance(raw_hessian, dict) or raw_hessian.get("finalized") is not False
-            or isinstance(raw_hessian.get("count"), bool)
-            or not isinstance(raw_hessian.get("count"), int) or raw_hessian["count"] <= 0):
-        raise ValueError("calibration requires a fresh raw Hessian and positive sample count")
-    identity_rows = raw_hessian.get("identity_rows", 0)
-    if (isinstance(identity_rows, bool) or not isinstance(identity_rows, int)
-            or not 0 <= identity_rows <= raw_hessian["count"]):
-        raise ValueError("invalid declared synthetic row count")
-    H = raw_hessian.get("H")
-    if (not isinstance(H, torch.Tensor) or H.dtype != torch.float32
-            or tuple(H.shape) != (weight.shape[1], weight.shape[1])
-            or not bool(torch.isfinite(H).all()) or float(H.diagonal().sum()) <= 0):
-        raise ValueError("invalid raw calibration Hessian")
-    for chunk in weight.split(4096, dim=0):
-        if not bool(torch.isfinite(chunk).all()):
-            raise ValueError("nonfinite GLM projection")
-    shape = list(weight.shape)
-    outputs, inputs = shape
-    stored_outputs = math.ceil(outputs / 128) * 128
-    working = torch.zeros((inputs, stored_outputs), device=weight.device, dtype=torch.float32)
-    working[:, :outputs].copy_(weight.T)
     target = torch.device(device)
     if target.type == "cuda" and cuda_matmul_uses_tf32():
         raise ValueError(f"quantization products require IEEE FP32 matmul: {TF32_OFF} (NVIDIA's PyTorch images turn it on "
                          "with TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1)")
-    raw = {"H": H.to(device=target, copy=True), "count": raw_hessian["count"], "finalized": False, "single_use": True}
+    raw_id = id(raw_hessian) if isinstance(raw_hessian, dict) else None
+    rem = None
+    if _raw_remaining is not None and raw_id is not None and raw_id in _raw_remaining:
+        rem = _raw_remaining[raw_id] - 1
+        _raw_remaining[raw_id] = rem
+    cached_h = None if (_validated_hessians is None or raw_id is None) else _validated_hessians.get(raw_id)
+    if cached_h is not None and tuple(cached_h[0].shape) == (weight.shape[1], weight.shape[1]):
+        H_staged, h_count, identity_rows = cached_h
+        if rem == 0:
+            H_copy = H_staged
+            _validated_hessians.pop(raw_id, None)
+        else:
+            H_copy = H_staged.clone()
+    else:
+        if (not isinstance(raw_hessian, dict) or raw_hessian.get("finalized") is not False
+                or isinstance(raw_hessian.get("count"), bool)
+                or not isinstance(raw_hessian.get("count"), int) or raw_hessian["count"] <= 0):
+            raise ValueError("calibration requires a fresh raw Hessian and positive sample count")
+        identity_rows = raw_hessian.get("identity_rows", 0)
+        if (isinstance(identity_rows, bool) or not isinstance(identity_rows, int)
+                or not 0 <= identity_rows <= raw_hessian["count"]):
+            raise ValueError("invalid declared synthetic row count")
+        H = raw_hessian.get("H")
+        if (not isinstance(H, torch.Tensor) or H.dtype != torch.float32
+                or tuple(H.shape) != (weight.shape[1], weight.shape[1])):
+            raise ValueError("invalid raw calibration Hessian")
+        if _deferred_checks is not None and H.device == target and target.type == "cuda":
+            _deferred_checks.append(("invalid raw calibration Hessian", torch.isfinite(H).all() & (H.diagonal().sum() > 0)))
+        else:
+            if not bool(torch.isfinite(H).all()) or float(H.diagonal().sum()) <= 0:
+                raise ValueError("invalid raw calibration Hessian")
+        h_count = raw_hessian["count"]
+        H_staged = H.to(device=target, copy=True)
+        if _validated_hessians is not None and raw_id is not None and (rem is None or rem > 0):
+            _validated_hessians[raw_id] = (H_staged, h_count, identity_rows)
+            H_copy = H_staged.clone()
+        else:
+            H_copy = H_staged
+    if _deferred_checks is not None and weight.device == target and target.type == "cuda":
+        if weight.shape[0] <= 4096:
+            _deferred_checks.append(("nonfinite GLM projection", torch.isfinite(weight).all()))
+        else:
+            for chunk in weight.split(4096, dim=0):
+                _deferred_checks.append(("nonfinite GLM projection", torch.isfinite(chunk).all()))
+    else:
+        if weight.shape[0] <= 4096:
+            if not bool(torch.isfinite(weight).all()):
+                raise ValueError("nonfinite GLM projection")
+        else:
+            for chunk in weight.split(4096, dim=0):
+                if not bool(torch.isfinite(chunk).all()):
+                    raise ValueError("nonfinite GLM projection")
+    shape = list(weight.shape)
+    outputs, inputs = shape
+    stored_outputs = math.ceil(outputs / 128) * 128
+    work_dev = target if weight.device == target else weight.device
+    if outputs == stored_outputs:
+        working = torch.empty((inputs, stored_outputs), device=work_dev, dtype=torch.float32)
+        working.copy_(weight.T)
+    else:
+        working = torch.zeros((inputs, stored_outputs), device=work_dev, dtype=torch.float32)
+        working[:, :outputs].copy_(weight.T)
+    raw = {"H": H_copy, "count": h_count, "finalized": False, "single_use": True}
+    if _validated_hessians is not None and raw_id is not None:
+        raw["_shared_raw_key"] = raw_id
     args = {"K": bits, "seed": seed, "sigma_reg": float(sigma), "devices": [target], "codebook": codebook, "apply_out_scales": apply_out_scales}
     if fitq_keep is not None:
         if marked.marker_suffix != "fitq" or isinstance(fitq_keep, bool) or not isinstance(fitq_keep, int) or not 1 <= fitq_keep <= 4096:
@@ -209,15 +254,30 @@ def quantize_projections(items, *, bits=6, seed=787, sigma=.025, device="cuda:0"
             results.append(quantize_projection(weight, raw_hessian, **arguments))
             del weight, raw_hessian
             continue
-        entries, staged = [], []
+        entries, staged, validated_hessians = [], [], {}
+        raw_remaining: dict[int, int] = {}
+        for _, rh in chunk:
+            if isinstance(rh, dict):
+                rid = id(rh)
+                raw_remaining[rid] = raw_remaining.get(rid, 0) + 1
+        deferred_checks: list[tuple[str, torch.Tensor]] = []
         while chunk:
             weight, raw_hessian = chunk.pop(0)
-            working, raw, args, *meta = _projection_inputs(weight, raw_hessian, **arguments)
+            working, raw, args, *meta = _projection_inputs(
+                weight, raw_hessian, **arguments, _validated_hessians=validated_hessians,
+                _raw_remaining=raw_remaining, _deferred_checks=deferred_checks)
             entries.append((working, raw, args))
             staged.append((args, *meta))
             del weight, raw_hessian, working, raw
+        validated_hessians.clear()
+        if deferred_checks:
+            flags = torch.stack([flag for _, flag in deferred_checks]).cpu().tolist()
+            for (msg, _), ok in zip(deferred_checks, flags):
+                if not ok:
+                    raise ValueError(msg)
+            deferred_checks.clear()
         # The quantizer clears ``entries`` as it takes each one: no staged copy outlives its turn.
-        quantized = _quantizer().quantize_exl3_many(entries, return_weight_q=False)
+        quantized = _quantizer().quantize_exl3_many(entries, return_weight_q=False, max_batch=size)
         for index, (_, _, packed) in enumerate(quantized):
             args, shape, count, identity_rows = staged[index]
             staged[index] = quantized[index] = None
