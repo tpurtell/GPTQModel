@@ -587,3 +587,31 @@ def test_cuda_quantize_stores_and_decodes(code):
     assert metrics["p"]["codebook"] == code.name and metrics["p"]["hessian_metric_status"] == "ok"
     out = F.reconstruct_fitq_tensors(tensors)[:, :192].T
     assert float((out - W).square().sum() / W.square().sum()) < 2 * 4.0 ** -code.bits
+
+
+@cuda
+@pytest.mark.parametrize("code", [F.T4, F.Q4K6])
+def test_interval_search_matches_class_list(code):
+    x = _stress_targets(code).cuda()
+    expected = F.encode_tiles(x, code, 1024)
+    got, retry = F._ext().fitq_split_encode_tiles(x, code.qmode, code.f_bits, code.sc, code.delta, 1024,
+                                                  fitq_q._STD_FV_CPU, code.centre, code.unit)
+    settled = torch.ones(len(x), dtype=torch.bool, device=x.device)
+    settled[retry.long()] = False
+    assert settled.any() and torch.equal(got[settled], expected[settled])
+
+
+@cuda
+@pytest.mark.parametrize("code", [F.Q3K2P5, F.Q3K4P5, F.Q3K5P5])
+def test_v4_feedback_is_the_tile_encoder_plus_exact_decode(code):
+    x = _stress_targets(code).cuda()
+    w = F._untile(x.reshape(1, len(x), 256))
+    scales = w.new_ones(w.shape[1])
+    st, status, q, diff = F._ext().fitq_v4_encode_ldlq_block(
+        w, torch.zeros_like(w), scales, code.L, code.kS, code.f_bits, code.sc, code.delta, 1024, code.centre, code.unit)
+    expected = S.encode_tiles(x, code, 1024)
+    assert not status.any() and torch.equal(st, expected)
+    values = S.qbytes_to_values(S.states_to_qbytes(expected, code), code)
+    reference = F._untile(values.reshape(1, len(x), 256))
+    assert torch.equal(q.view(torch.int32), reference.view(torch.int32))
+    assert torch.equal(diff.view(torch.int32), (w - reference).view(torch.int32))

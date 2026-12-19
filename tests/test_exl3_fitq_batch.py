@@ -32,7 +32,7 @@ def _same(a, b):
     assert metrics_a == metrics_b and evidence_a == evidence_b
 
 
-@pytest.mark.parametrize("bits", [4, 6])
+@pytest.mark.parametrize("bits", [2, 2.5, 3.5, 4, 4.5, 5, 5.5, 6, 8])
 def test_quantize_projections_matches_one_by_one(bits):
     # Gate/up-like pairs share one Hessian, plus a second geometry in the same call (its own lockstep batch).
     items = []
@@ -146,7 +146,8 @@ def test_batches_are_bounded_by_count_and_bytes(monkeypatch):
         assert all(torch.equal(packed[k], a[k]) and torch.equal(packed[k], b[k]) for k in packed)
 
 
-def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch):
+@pytest.mark.parametrize("keep", [512, 1024])
+def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch, keep):
     # Every batched launch (wider than one matrix) reports an unsettled tile; single-matrix launches do not.
     real_ext = F._ext()
     wide = []
@@ -158,10 +159,17 @@ def test_a_retry_tile_in_a_batch_falls_back_through_the_public_api(monkeypatch):
             if b_w.shape[1] > 384:
                 wide.append(b_w.shape[1])
                 status.bitwise_or_(2)
+        def fitq_split_encode_ldlq_block(self, b_w, comp, srow, b_q, diff, states, status, *rest):
+            real_ext.fitq_split_encode_ldlq_block(b_w, comp, srow, b_q, diff, states, status, *rest)
+            if b_w.shape[1] > 384:
+                wide.append(b_w.shape[1])
+                status.bitwise_or_(2)
     items = [(_weight(384, 256, 600 + i), _raw(256, 700 + i)) for i in range(3)]
-    alone = [glm5_core.quantize_projection(w, r, bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128)) for w, r in items]
+    options = dict(bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128), fitq_keep=keep)
+    alone = [glm5_core.quantize_projection(w, r, **options) for w, r in items]
     monkeypatch.setattr(F, "_ext", lambda: Ext())
-    batched = glm5_core.quantize_projections(items, bits=4, device="cuda:0", codebook="fitq", rotation=(128, 128))
+    monkeypatch.setattr(F.fitq_q, "_ext", lambda: Ext())
+    batched = glm5_core.quantize_projections(items, **options)
     assert wide                                               # the batch ran, was handed back, and refit alone
     for a, b in zip(alone, batched):
         _same(a, b)
