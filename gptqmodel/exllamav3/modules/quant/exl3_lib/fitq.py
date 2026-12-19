@@ -1090,6 +1090,15 @@ def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCo
     return weight_q, (_words_to_trellis(words) if direct_trellis else words), srow
 
 
+def _ldlq_interval_batch(weights, Ls, code, keep):
+    """Pack the raw beam states of the interval search in split-code MC word order."""
+    results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
+    if results is None:
+        return None
+    return [(q, _words_to_trellis(interleave_words(states_to_fitq_words(states, code), code)), srow)
+            for q, states, srow in results]
+
+
 @torch.no_grad()
 def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
     """Block LDLQ of several matrices in lockstep, bit-identical to `_ldlq_split_impl(..., direct_trellis=True)` on
@@ -1106,11 +1115,7 @@ def _ldlq_split_batch(weights: list, Ls: list, code: SplitCode, keep: int):
             or not 1 <= keep <= _BEAM_MAX_KEEP or k % 128):
         raise ValueError("batched FITQ LDLQ needs CUDA matrices of one geometry, each with its L")
     if code in (T4, Q4K6) and keep == 1024:
-        results = fitq_q.ldlq_q_batch(weights, Ls, code, keep)
-        if results is None:
-            return None
-        return [(q, _words_to_trellis(interleave_words(states_to_fitq_words(states, code), code)), srow)
-                for q, states, srow in results]
+        return _ldlq_interval_batch(weights, Ls, code, keep)
     tn, buf_k = n // 16, 128
     ext = _ext()
     srows = [_row_scale(w.square().mean(dim=0).sqrt()) for w in weights]
@@ -1511,6 +1516,14 @@ def _fitq_ldlq(state: dict, pb=None):
         return weight_q, fitq_q.pack_states_to_trellis(states, code), srow
     if isinstance(code, StreamCode):
         return fitq_stream.ldlq_many([weight], [L], code, keep, pb)[0]
+    # The interval search also handles a single core projection. Leave a
+    # retry to the class-list path, including its existing pmsplit fallback.
+    if code in (T4, Q4K6) and keep == 1024 and L is not None and weight.is_cuda:
+        result = _ldlq_interval_batch([weight], [L], code, keep)
+        if result is not None:
+            if pb:
+                pb.update(k // 16)
+            return result[0]
     return _ldlq_split_impl(weight, L, code, keep, pb, direct_trellis=True)
 
 
