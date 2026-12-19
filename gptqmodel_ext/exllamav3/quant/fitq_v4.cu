@@ -4715,3 +4715,61 @@ std::vector<at::Tensor> fitq_v4_encode_tiles(
                       exact, states.data_ptr<int64_t>(), status.data_ptr<int32_t>());
   return {states, status};
 }
+
+namespace {
+
+// One CTA per tile. Use the same tensor-core order in both directions.
+template<bool Decode>
+__global__ void v4_feedback(const float* weight, const float* comp, const float* scales,
+                            int cols, float* targets, const int64_t* states, const int* flags,
+                            float* quant, float* diff, int sc, int delta, float centre, float unit) {
+  const int p = threadIdx.x, tile = blockIdx.x;
+  const int row = 8 * ((p >> 1) & 1) + 2 * ((p >> 3) & 3) + (p & 1);
+  const int col = tile * 16 + 8 * ((p >> 2) & 1) + (p >> 5);
+  const int idx = row * cols + col;
+  if constexpr (!Decode) {
+    targets[tile * 256 + p] = __fdiv_rn(__fadd_rn(weight[idx], comp[idx]), scales[col]);
+  } else {
+    const int t = p >> 2, v = p & 3;
+    const uint64_t state = flags[tile] ? 0 : states[tile * 64 + t];
+    const uint32_t coarse = exact_coarse_eval((uint32_t)state, t & 3, MODE_Q3);
+    const int q = sc * ((coarse >> (8 * v)) & 255) + delta * ((state >> (32 + 4 * v)) & 15);
+    const float value = __fmul_rn(__fmul_rn(__fsub_rn((float)q, centre), unit), scales[col]);
+    quant[idx] = value;
+    diff[idx] = __fsub_rn(weight[idx], value);
+  }
+}
+
+}  // namespace
+
+std::vector<at::Tensor> fitq_v4_encode_ldlq_block(
+    at::Tensor weight, at::Tensor comp, at::Tensor scales, int64_t L, int64_t kS,
+    int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit) {
+  TORCH_CHECK(weight.is_cuda() && weight.dim() == 2 && weight.size(0) == 16 &&
+              weight.size(1) > 0 && weight.size(1) % 16 == 0 && weight.numel() <= INT32_MAX &&
+              weight.scalar_type() == at::kFloat, "fitq_v4: expected CUDA fp32 [16, out] with out divisible by 16");
+  TORCH_CHECK(comp.device() == weight.device() && comp.scalar_type() == at::kFloat &&
+              comp.sizes() == weight.sizes() && scales.device() == weight.device() &&
+              scales.scalar_type() == at::kFloat && scales.numel() == weight.size(1),
+              "fitq_v4: invalid feedback or scales");
+  TORCH_CHECK(sc >= 1 && sc <= 255 && delta >= 0 && delta <= 255, "fitq_v4: invalid integer scales");
+  c10::cuda::CUDAGuard guard(weight.device());
+  auto stream = at::cuda::getCurrentCUDAStream(weight.get_device());
+  const int cols = weight.size(1), tiles = cols / 16;
+  weight = weight.contiguous();
+  comp = comp.contiguous();
+  scales = scales.contiguous();
+  auto x = torch::empty({tiles, 64, 4}, weight.options());
+  v4_feedback<false><<<tiles, 256, 0, stream>>>(
+      weight.data_ptr<float>(), comp.data_ptr<float>(), scales.data_ptr<float>(), cols, x.data_ptr<float>(),
+      nullptr, nullptr, nullptr, nullptr, sc, delta, centre, unit);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  auto out = fitq_v4_encode_tiles(x, L, kS, f_bits, sc, delta, K, centre, unit, false);
+  auto q = torch::empty_like(weight);
+  auto diff = torch::empty_like(weight);
+  v4_feedback<true><<<tiles, 256, 0, stream>>>(
+      weight.data_ptr<float>(), nullptr, scales.data_ptr<float>(), cols, nullptr, out[0].data_ptr<int64_t>(),
+      out[1].data_ptr<int>(), q.data_ptr<float>(), diff.data_ptr<float>(), sc, delta, centre, unit);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out[0], out[1], q, diff};
+}

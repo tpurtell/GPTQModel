@@ -11,3 +11,9 @@
 std::vector<at::Tensor> fitq_v4_encode_tiles(
     at::Tensor X, int64_t L, int64_t kS, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit,
     bool exact);
+
+// One 16-row block of projections side by side. Returns the raw states,
+// per-tile status, reconstructed rows and feedback differences.
+std::vector<at::Tensor> fitq_v4_encode_ldlq_block(
+    at::Tensor weight, at::Tensor comp, at::Tensor scales, int64_t L, int64_t kS,
+    int64_t f_bits, int64_t sc, int64_t delta, int64_t K, double centre, double unit);

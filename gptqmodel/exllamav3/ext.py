@@ -189,6 +189,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_q2_l24_encode_tiles",
         "fitq_q2_l24_encode_ldlq_block",
         "fitq_v4_encode_tiles",
+        "fitq_v4_encode_ldlq_block",
         "fitq_plain8_block",
         "bc_linear_exl3_run",
     ),
@@ -569,6 +570,11 @@ class _ExllamaV3TorchOpsFacade:
         states, status = _runtime_op("fitq_v4_encode_tiles")(
             X, int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit), bool(exact))
         return states, status
+
+    def fitq_v4_encode_ldlq_block(self, weight, comp, scales, L, kS, f_bits, sc, delta, K, centre, unit):
+        """Encode one 16-row block and reconstruct the feedback on the same stream."""
+        return _runtime_op("fitq_v4_encode_ldlq_block")(
+            weight, comp, scales, int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit))
 
     def fitq_plain8_block(
         self,

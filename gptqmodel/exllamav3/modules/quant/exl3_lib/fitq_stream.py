@@ -412,13 +412,13 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
                 fitq_q._ext().fitq_q2_l24_encode_ldlq_block(
                     w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
                     code.centre, code.unit)
+            elif fused:
+                st_cat, flags, q_cat, diff_cat = fitq_q._ext().fitq_v4_encode_ldlq_block(
+                    w_cat, c_cat, scales, code.L, code.kS, code.f_bits, code.sc, code.delta, keep, code.centre, code.unit)
+                status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
             else:
                 X = fitq._tile((w_cat + c_cat) / scales).reshape(count * tn, 64, 4).contiguous()
-                if fused:
-                    st_cat, flags = _launch(kernel, X, code, keep, False)
-                    status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
-                else:
-                    st_cat = encode_tiles_ref(X, code, keep)
+                st_cat = encode_tiles_ref(X, code, keep)
                 q = qbytes_to_values(states_to_qbytes(st_cat, code), code).reshape(1, count * tn, 256)
                 q_cat = fitq._untile(q) * scales
                 diff_cat = w_cat - q_cat
