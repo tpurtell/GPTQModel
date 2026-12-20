@@ -4,8 +4,9 @@
 ``fitq_srow``, and sign records ``suh`` [in / R_in, R_in] / ``svh`` [out / R_out, R_out] that carry the matrix's
 rotation block widths (``states_rotation``). One codebook, ``fitq``, reads and writes it:
 
-- It encodes FITQp (``fitq.FITQP_CODES``): fq2, q3k2p5, fq3, q2k3p5, t4, q3k4p5, q3k5, q3k5p5, q4k6 and plain8 at
-  2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6 and 8 bits, and decodes each by its marker (``fitq.CODES_BY_ID``).
+- It encodes FITQp (``fitq.FITQP_CODES``): fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, q3k2p5, fq3, q2k3p5, t4,
+  q3k4p5, q3k5, q3k5p5, q4k6 and plain8 at 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6 and 8
+  bits, and decodes each by its marker (``fitq.CODES_BY_ID``).
   ``suh`` holds the input signs alone (+-1; FITQ has no input-channel scales).
 
 The code math, encoders and the reference decode are in ``exl3_lib/fitq.py``, ``exl3_lib/fitq_q.py`` and

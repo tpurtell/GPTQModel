@@ -1,19 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # FITQ 2.0 codes as an EXL3 codebook, packed in FITQ 2.0 native layout (input-major 16x16 tiles with row-major
-# in-tile placement p = 16*n + k, planar coarse/fine word streams for all 9 trellis codes, and raw row-major
+# in-tile placement p = 16*n + k, planar coarse/fine word streams for all trellis codes, and raw row-major
 # uint8 [N, K] for plain8): fq2, q3k2p5 (fq2p5), fq3, q2k3p5 (fq3p5), t4 (fq4), q3k4p5 (fq4p5), q3k5 (fq5),
-# q3k5p5 (fq5p5), q4k6 (fq6), and plain8. Every code decodes by its `fitq` marker, the code id.
+# q3k5p5 (fq5p5), q4k6 (fq6), plain8, and the codes below 2 bits fq0p5, fq0p75, fq1, fq1p25, fq1p5 and fq1p75
+# (16 or 32 steps of 16 or 8 values, or 64 steps of 4 for fq1p75). Every code decodes by its `fitq` marker, the
+# code id.
 #
 # The code math (split-trellis value functions, value arithmetic, plain8 rounding and row-scale refit, tail-biting
 # two-pass beam rules) is ported from FITQ, https://github.com/Morrowmake/fitq (Apache-2.0, Copyright 2026 Morrowmake):
 # FORMAT.md sections 5.2, 6.1, 6.3, 6.6, 6.7, the FITQ 2.0-dev draft FORMAT_2_DEV.md and
 # fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu}. The CUDA encoders are the
 # vendored gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu and fitq_beam.cu (t4, q4k6), fitq_split_beam.cu (fq2, fq3,
-# q3k5), fitq_q2_l24.cu (q2k3p5) and fitq_v4.cu (q3k2p5, q3k4p5, q3k5p5).
+# q3k5), fitq_q2_l24.cu (q2k3p5), fitq_v4.cu (q3k2p5, q3k4p5, q3k5p5, fq1p75), fitq2_v16.cu (fq0p5, fq0p75) and
+# fitq2_v8.cu (fq1, fq1p25, fq1p5); the last two and the fq1p75 path are the 2.0 reference's fused encoders
+# (fitq/convert/enc/fitq2_v16_fused.cu, fitq2_v8_fused.cu, fitq2_v4_fused.cu), byte-identical to fitq2_viterbi.cu.
 #
-# The FITQ codes and their units are FITQ 2.0's (FORMAT_2_DEV.md section 2: fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5,
-# fq5p5, fq6, plain8), from the same project and under the same license.
+# The FITQ codes and their units are FITQ 2.0's (FORMAT_2_DEV.md section 2: fq0p5, fq0p75, fq1, fq1p25, fq1p5,
+# fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5, fq6, plain8), from the same project and under the same
+# license.
 #
 # FITQp (FITQP_CODES) is what the `fitq` codebook encodes. `suh` and `svh` hold pure +-1 Hadamard signs (`svh` also 0
 # on a dead output): FITQ has no per-channel input scales.
