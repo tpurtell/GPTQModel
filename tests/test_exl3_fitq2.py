@@ -3,14 +3,14 @@
 
 Validates:
   - Normative FORMAT_2_DEV.md weights_sha256 test vector and single/sharded layout invariance;
-  - Independent scalar NumPy/FP64 FITQ 2.0 oracle bit-exactness across all 10 codes (fq2..fq6, plain8),
+  - Independent scalar NumPy/FP64 FITQ 2.0 oracle bit-exactness across all 16 codes (fq0p5..fq6, plain8),
     planar fq4/fq6 words, row-major in-tile order (p = 16*n + k), raw row-major plain8 uint8 [N, K],
     and FP64 Sylvester Hadamard unrotation rounded once to FP32;
-  - Exact dead-output policy across all 10 codes (fully dead, full dead 128-block, isolated dead row);
+  - Exact dead-output policy across all 16 codes (fully dead, full dead 128-block, isolated dead row);
   - Deterministic K-keyed sign_in sharing (L<l>.in.<stack>.k<K>) and mismatch refusal;
   - FITQ 2.0 safetensors container writer (256B tensor/header alignment, 16 KiB shard alignment, zero pads,
     canonical manifest + signature, index, 4-key config.json, overwrite refusal, illegal v1 t2..t6 refusal);
-  - CUDA solo, batched, fused, and retry paths bit-identical to independent reference across all 10 codes.
+  - CUDA solo, batched, fused, and retry paths bit-identical to independent reference across all 16 codes.
 """
 from __future__ import annotations
 
@@ -32,8 +32,15 @@ M32 = 0xFFFFFFFF
 _K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 _K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 
-# Independent FORMAT_2_DEV.md §2 code specs (never importing fitq2's decoder internals).
+# Independent FORMAT_2_DEV.md §2 code specs (never importing fitq2's decoder internals). V is the values per step
+# (256 / V steps per tile, 4 when absent); the codes below 2 bits use the families of §2.1 by name.
 _ORACLE_SPECS = {
+    "fq0p5":  dict(L=32, kS=8,  f_bits=0, fam="v16_lin",  V=16, sc=1, delta=0, centre=1.5,  unit_hex=0x3F40BFF2, W=4),
+    "fq0p75": dict(L=32, kS=12, f_bits=0, fam="v16_tern", V=16, sc=1, delta=0, centre=1.0,  unit_hex=0x3FA43882, W=6),
+    "fq1":    dict(L=32, kS=8,  f_bits=0, fam="u4_v8",    V=8,  sc=1, delta=0, centre=7.5,  unit_hex=0x3E56958A, W=8),
+    "fq1p25": dict(L=32, kS=10, f_bits=0, fam="q2",       V=8,  sc=1, delta=0, centre=15.0, unit_hex=0x3E18AD25, W=10),
+    "fq1p5":  dict(L=32, kS=12, f_bits=0, fam="q2",       V=8,  sc=1, delta=0, centre=15.0, unit_hex=0x3E19EED5, W=12),
+    "fq1p75": dict(L=32, kS=7,  f_bits=0, fam="q2",       V=4,  sc=1, delta=0, centre=15.0, unit_hex=0x3E24ED9B, W=14),
     "fq2":   dict(L=32, kS=8,  f_bits=0, fam="q3", sc=1, delta=0, centre=22.5,  unit_hex=0x3E004030, W=16),
     "fq2p5": dict(L=32, kS=10, f_bits=0, fam="q3", sc=1, delta=0, centre=22.5,  unit_hex=0x3E05617A, W=20),
     "fq3":   dict(L=32, kS=8,  f_bits=1, fam="q2", sc=1, delta=8, centre=19.0,  unit_hex=0x3E18A01C, W=24),
@@ -48,6 +55,12 @@ _ORACLE_SPECS = {
 
 # Tight ~1.5x measured Gaussian/Wishart relative MSE bounds ||W_oracle - W||_F^2 / ||W||_F^2 per code.
 _MAX_SOURCE_REL_ERR: dict[str, float] = {
+    "fq0p5":  0.87,     # measured 0.579 (test seed), 0.574..0.579 over 5 seeds
+    "fq0p75": 0.62,     # measured 0.413, 0.407..0.413
+    "fq1":    0.47,     # measured 0.307, 0.306..0.310
+    "fq1p25": 0.34,     # measured 0.222, 0.217..0.222
+    "fq1p5":  0.24,     # measured 0.156, 0.154..0.156
+    "fq1p75": 0.18,     # measured 0.120, 0.120..0.121
     "fq2":    0.125,
     "fq2p5":  0.065,
     "fq3":    0.032,
@@ -61,21 +74,46 @@ _MAX_SOURCE_REL_ERR: dict[str, float] = {
 }
 
 
+# Per-code seed offsets: the first 10 codes keep the offsets they had in the 10-code ladder, the codes below 2 bits
+# follow.
+_SEED_INDEX: dict[str, int] = {c: i for i, c in enumerate(
+    ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8",
+     "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75"))}
+
+
 def _oracle_decode_tile_u32(words: list[int], code: str) -> list[int]:
     """Independent scalar bit-by-bit FITQ 2.0 tile decoder from FORMAT_2_DEV.md §2–§3."""
     sp = _ORACLE_SPECS[code]
     L, kS, fb, fam, sc, delta = sp["L"], sp["kS"], sp["f_bits"], sp["fam"], sp["sc"], sp["delta"]
-    wc = 2 * kS
-    ring_bits = 64 * kS
+    V = sp.get("V", 4)
+    steps = 256 // V
+    ring_bits = steps * kS
+    wc = (ring_bits + 31) // 32
     bits = [(words[i >> 5] >> (31 - (i & 31))) & 1 for i in range(ring_bits)]
     fw = words[wc:]
     q_out = []
-    for t in range(64):
+    for t in range(steps):
         x = 0
         for bi in range(kS * (t + 1) - L, kS * (t + 1)):
             x = (x << 1) | bits[bi % ring_bits]
         A = (x * _K0[t & 3]) & M32
         B = (x * _K1[t & 3]) & M32
+        if fam in ("v16_lin", "v16_tern", "u4_v8") or V == 8:
+            # Lane v = 4 * quad + byte e, scalar per lane from §2.1.
+            for v in range(V):
+                quad, e = v >> 2, v & 3
+                if fam == "v16_lin":
+                    c = (A >> (8 * e + 2 * quad)) & 3
+                elif fam == "v16_tern":
+                    two = (A >> (8 * e + 2 * quad)) & 3
+                    c = (two & 1) + (two >> 1)
+                elif fam == "u4_v8":
+                    c = (A >> (8 * e + 4 * quad)) & 15
+                else:
+                    X = A if quad == 0 else B
+                    c = ((X >> (8 * e)) & 15) + ((X >> (8 * e + 4)) & 15)
+                q_out.append(sc * c)
+            continue
         for v in range(4):
             c = ((A >> (8 * v)) & 15) + ((A >> (8 * v + 4)) & 15)
             if fam in ("q3", "q4"):
@@ -196,8 +234,8 @@ def test_normative_weights_sha256_vector():
 # --------------------------------------------------------------------------------------------- oracle decode & unrotate
 @pytest.mark.parametrize("code", fitq2.ALL_V2_CODES)
 def test_reconstruct_rotated_and_unrotated_match_independent_oracle(code):
-    """Bit-exact FP32 rotated & FP64->FP32 unrotated match against independent scalar/dense oracle on all 10 codes."""
-    rng = np.random.default_rng(1035 + list(fitq2.ALL_V2_CODES).index(code))
+    """Bit-exact FP32 rotated & FP64->FP32 unrotated match against independent scalar/dense oracle on all 16 codes."""
+    rng = np.random.default_rng(1035 + _SEED_INDEX[code])
     n, k = 32, 32
     s_row = (rng.uniform(1e-3, 0.25, size=(n,))).astype(np.float32)
     s_row[0] = np.float32(2.0 ** -126)  # smallest normal FP32 boundary
@@ -337,7 +375,7 @@ def test_dead_outputs_plain8_isolated_dead_row_refused():
 @pytest.mark.parametrize("code", fitq2.PACKED_V2_CODES)
 @pytest.mark.parametrize("pattern", ["fully_dead", "full_dead_128_block", "isolated_dead_row"])
 def test_dead_outputs_all_trellis_codes_refused_before_packing(code, pattern):
-    """Every trellis code fq2..fq6 (including fq6) refuses dead outputs before packing and fails closed in writer."""
+    """Every trellis code fq0p5..fq6 (including fq6) refuses dead outputs before packing and fails closed in writer."""
     g = torch.Generator().manual_seed(9001)
     if pattern == "fully_dead":
         w = torch.zeros(128, 128, dtype=torch.float32)
@@ -582,8 +620,8 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @cuda
 @pytest.mark.parametrize("code", fitq2.ALL_V2_CODES)
 def test_cuda_all_10_codes_solo_batched_decode_and_oracle(code, tmp_path):
-    """On GPU: encode solo & batched across all 10 codes, verify CUDA decode == scalar oracle, and container round-trip."""
-    g = torch.Generator().manual_seed(20261220 + list(fitq2.ALL_V2_CODES).index(code))
+    """On GPU: encode solo & batched across all 16 codes, verify CUDA decode == scalar oracle, and container round-trip."""
+    g = torch.Generator().manual_seed(20261220 + _SEED_INDEX[code])
     n, k = 128, 128
     w0 = torch.randn(n, k, generator=g, dtype=torch.float32) * 0.05
     w1 = torch.randn(n, k, generator=g, dtype=torch.float32) * 0.05
