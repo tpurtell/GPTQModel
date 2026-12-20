@@ -4069,7 +4069,9 @@ __device__ __noinline__ void fb_viterbi_pass(
             const uint64_t kv = keys[k];
             const uint32_t u = (uint32_t)(kv >> 26);
             const uint32_t idx = (uint32_t)(kv & 0x1FFFu);
-            if (kv == ~0ull || u == 0xFFFFFFFFu) {
+            // A cost that is not finite (overflowing squared errors) never enters the beam, as in the GPTQModel
+            // reference search: a tile with no finite path ends with an empty beam and reports status -1.
+            if (kv == ~0ull || u >= 0x7F800000u) {
                 g_cost[k] = 0xFFFFFFFFu;
                 g_tag[k] = 0u;
             } else {

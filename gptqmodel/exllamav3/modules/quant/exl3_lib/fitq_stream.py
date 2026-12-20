@@ -318,7 +318,8 @@ def encode_tiles_ref(X: torch.Tensor, code: StreamCode, keep: int = DEFAULT_KEEP
     if X.shape[0] == 0:
         return torch.empty(0, n, dtype=torch.int64, device=X.device)
     if chunk is None:
-        chunk = max(1, (1 << 24 >> code.kS) // keep)
+        # About 2^24 candidate value words per step: a step holds keep * 2^kS candidates of V / 4 words each.
+        chunk = max(1, (1 << 24 >> code.kS) // (keep * max(1, code.V // 4)))
     out = []
     for x in X.split(chunk):
         zero = torch.zeros(len(x), dtype=torch.int64, device=x.device)

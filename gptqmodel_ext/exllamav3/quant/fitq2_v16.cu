@@ -3245,7 +3245,7 @@ __device__ void fb_run_one_pass(
                 const uint32_t diff = hi - lo;
                 const int hb = 31 - __clz(diff);
                 const int sh = (hb > 7) ? (hb - 7) : 0;
-                hist[tid] = 0; hist[tid + 256] = 0;
+                hist[tid] = 0;  // NT_FB == 256 threads clear the 256 bins
                 __syncthreads();
                 for (int i = tid; i < N_trans; i += NT_FB) {
                     const uint32_t u = g_cost[i];
@@ -3310,7 +3310,7 @@ __device__ void fb_run_one_pass(
                     const uint32_t diff = hi - lo;
                     const int hb = 31 - __clz(diff);
                     const int sh = (hb > 7) ? (hb - 7) : 0;
-                    hist[tid] = 0; hist[tid + 256] = 0;
+                    hist[tid] = 0;  // NT_FB == 256 threads clear the 256 bins
                     __syncthreads();
                     for (int i = tid; i < N_trans; i += NT_FB) {
                         if (g_cost[i] == u_th) {
@@ -3424,7 +3424,9 @@ __device__ void fb_run_one_pass(
             const uint64_t kv = keys[k];
             const uint32_t u = (uint32_t)(kv >> 26);
             const uint32_t idx = (uint32_t)(kv & 0x1FFFu);
-            if (kv == ~0ull || u == 0xFFFFFFFFu) {
+            // A cost that is not finite (overflowing squared errors) never enters the beam, as in the GPTQModel
+            // reference search: a tile with no finite path ends with an empty beam and reports status -1.
+            if (kv == ~0ull || u >= 0x7F800000u) {
                 g_cost[k] = 0xFFFFFFFFu; g_tag[k] = 0u;
             } else {
                 const uint32_t tag = cand_tag[idx];

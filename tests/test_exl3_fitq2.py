@@ -836,3 +836,25 @@ def test_cuda_qkv_shared_sign_in_factors_hessian_once(monkeypatch):
         device="cuda:0",
     )
     assert calls == 2, f"expected 2 H factorizations for 2 distinct sign_in keys, got {calls}"
+
+
+@cuda
+@pytest.mark.parametrize("code", [c for c in fitq2.PACKED_V2_CODES if fitq2.V2_CODES[c]["bits"] < 2])
+def test_cuda_lowbit_overflowing_targets_refused_and_large_finite_exact(code):
+    """Codes below 2 bits: a tile whose every path overflows FP32 (one target of 1e20 squares to +inf) has no finite path.
+    The fused encoder, its exact fallback and the reference search all refuse it, never storing a path. A tile of large
+    but finite costs (1e17) still encodes bit-identically on the three."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_stream as S
+    icode = fitq2.internal_code(code)
+    g = torch.Generator().manual_seed(1051 + _SEED_INDEX[code])
+    X = torch.randn(4, icode.steps, icode.V, generator=g, dtype=torch.float32).cuda() * 4.0
+    big = X.clone()
+    big[1, 3, 0] = 1e17
+    want = S.encode_tiles(big, icode, 64, reference=True)
+    assert torch.equal(S.encode_tiles(big, icode, 64), want)
+    assert torch.equal(S.encode_tiles(big, icode, 64, exact=True), want)
+    over = X.clone()
+    over[2, 5, 1] = 1e20
+    for kwargs in ({}, {"exact": True}, {"reference": True}):
+        with pytest.raises(RuntimeError, match="no finite path"):
+            S.encode_tiles(over, icode, 64, **kwargs)
