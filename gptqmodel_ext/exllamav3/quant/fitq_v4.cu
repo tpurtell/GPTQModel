@@ -7,7 +7,7 @@
 //   - CUDA only; the row-major LDLQ wrapper, the several-starts mode and its merge kernel are removed;
 //   - the squared error spells its fused multiply-add out;
 //   - the launch table holds the codes that nothing else here encodes: Q3 with 10 coarse bits per step (fitq_q3k2p5,
-//     fitq_q3k4p5) and Q3 with a 24-bit window (fitq_q3k5p5);
+//     fitq_q3k4p5), Q3 with a 24-bit window (fitq_q3k5p5) and Q2 with 7 coarse bits per step (fitq_fq1p75);
 //   - the host entry point is an ordinary function (fitq_v4.cuh) that bindings.cpp registers; `exact` sends every tile to the
 //     exact kernel.
 //
@@ -32,6 +32,7 @@
 
 #include <torch/torch.h>
 #include "fitq_v4.cuh"
+#include "fitq2_lowbit.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -228,6 +229,15 @@ template <int QMODE>
 struct QTraits;
 
 template <>
+struct QTraits<1> {  // Q2
+  static constexpr int CMAX = 30;
+  static constexpr int NC = 31;
+  static constexpr int CSTRIDE = 32;
+  static constexpr int S_SCALE = 4;
+  using RoScT = uint32_t;
+};
+
+template <>
 struct QTraits<2> {  // Q3
   static constexpr int CMAX = 45;
   static constexpr int NC = 46;
@@ -248,6 +258,18 @@ struct KsTraits<6> {
   static constexpr int NBKT = 4;
   static constexpr int BKT_SZ = 64;
   static constexpr int PARTIAL_STEP = -1;
+  static constexpr int FORCED_STEPS = 3;
+};
+
+template <>
+struct KsTraits<7> {
+  static constexpr uint32_t MASK_L = 0xFFFFFFFFu;
+  static constexpr uint32_t MASK_G = 0x1FFFFFFu;
+  static constexpr uint32_t MASK_SYM = 0x7Fu;
+  static constexpr int NS = 128;
+  static constexpr int NBKT = 2;
+  static constexpr int BKT_SZ = 128;
+  static constexpr int PARTIAL_STEP = 60;
   static constexpr int FORCED_STEPS = 3;
 };
 
@@ -4936,8 +4958,9 @@ void encode_tiles_core(
                    : (f_bits == 1) ? SCR_BIMOD
                    : ((f_bits == 2 && sc == 1 && delta == 4) ? SCR_MOD4 : SCR_INTV);
 
-  const bool fast_ok = !exact && nsteps == 64 && K <= 1024 && mode == MODE_Q3 && max_c == 45 &&
-      ((L_bits == 24 && kS_c == 6 && screen == SCR_INTV) || (L_bits == 32 && kS_c == 10 && (screen == SCR_UNI || screen == SCR_MOD4)));
+  const bool q2k7 = mode == MODE_Q2 && max_c == 30 && L_bits == 32 && kS_c == 7 && screen == SCR_UNI;
+  const bool fast_ok = !exact && nsteps == 64 && (q2k7 || (K <= 1024 && mode == MODE_Q3 && max_c == 45 &&
+      ((L_bits == 24 && kS_c == 6 && screen == SCR_INTV) || (L_bits == 32 && kS_c == 10 && (screen == SCR_UNI || screen == SCR_MOD4)))));
 
   const int ex_grid = fast_ok ? std::min<int>((int)n_items, 4) : std::min<int>((int)n_items, std::min<int>(n_sm, 32));
   auto align4 = [](int64_t x) -> int64_t { return (x + 3) & ~3LL; };
@@ -4998,7 +5021,9 @@ void encode_tiles_core(
     io.n_items = (int)n_items;
     io.out_dim = out_dim;
 
-    if (kS_c == 6) {
+    if (q2k7) {
+      launch_v4_spec<1, 7, SCR_UNI, 2048, 0>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
+    } else if (kS_c == 6) {
       if (K <= 512) launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
       else          launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, ex_words, ws, opts_i32);
     } else if (screen == SCR_UNI) {
@@ -5073,6 +5098,19 @@ std::vector<at::Tensor> fitq_v4_encode_tiles(
   if (X.size(0) > 0)
     encode_tiles_core(X.data_ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
                       X.device(), X.size(0), 64, K, MODE_Q3, L, kS, f_bits, sc, delta, 45, centre, unit,
+                      exact, states.data_ptr<int64_t>(), status.data_ptr<int32_t>());
+  return {states, status};
+}
+
+std::vector<at::Tensor> fitq2_v4_encode_tiles(at::Tensor X, int64_t K, double centre, double unit, bool exact) {
+  TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(1) == 64 && X.size(2) == 4
+              && X.is_contiguous(), "fitq2_v4: X must be contiguous CUDA fp32 [B, 64, 4]");
+  TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v4: K must be in 1..2048");
+  at::Tensor states = torch::empty({X.size(0), 64}, X.options().dtype(torch::kInt64));
+  at::Tensor status = torch::zeros({X.size(0)}, X.options().dtype(torch::kInt32));
+  if (X.size(0) > 0)
+    encode_tiles_core(X.data_ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                      X.device(), X.size(0), 64, K, MODE_Q2, 32, 7, 0, 1, 0, 30, centre, unit,
                       exact, states.data_ptr<int64_t>(), status.data_ptr<int32_t>());
   return {states, status};
 }

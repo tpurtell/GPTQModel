@@ -109,12 +109,24 @@ Q3K5 = StreamCode("fitq_q3k5", 5, "q3", 32, 8, 3, 4, 7, 114.5, 0x3D073D59, 1035)
 # 2000 + 10 K. fq2 is Q3 with no fine bits; fq3 is Q2 with one planar fine bit, q = c + 8 f.
 FQ2 = StreamCode("fitq_fq2", 2, "q3", 32, 8, 0, 1, 0, 22.5, 0x3E004030, 2020)
 FQ3 = StreamCode("fitq_fq3", 3, "q2", 32, 8, 1, 1, 8, 19.0, 0x3E18A01C, 2030)
+# FITQ 2.0's codes below 2 bits (FORMAT_2_DEV.md section 2: fq0p5 .. fq1p75), stored in stream order, no fine bits: marker
+# 20000 + 100 K. fq0p5 / fq0p75 take 16 values per step (V16_LIN / V16_TERN), fq1 / fq1p25 / fq1p5 take 8 (U4_V8 / Q2),
+# fq1p75 is Q2 with 4 values and 7 coarse bits per step. Units and default beams are 2.0's (specs/fq*/spec.py, effort 1x).
+FQ0P5 = StreamCode("fitq_fq0p5", 0.5, "lin", 32, 8, 0, 1, 0, 1.5, 0x3F40BFF2, 20050, default_keep=2048, V=16)
+FQ0P75 = StreamCode("fitq_fq0p75", 0.75, "tern", 32, 12, 0, 1, 0, 1.0, 0x3FA43882, 20075, default_keep=512, V=16)
+FQ1 = StreamCode("fitq_fq1", 1, "u4", 32, 8, 0, 1, 0, 7.5, 0x3E56958A, 20100, default_keep=1024, V=8)
+FQ1P25 = StreamCode("fitq_fq1p25", 1.25, "q2", 32, 10, 0, 1, 0, 15.0, 0x3E18AD25, 20125, default_keep=1024, V=8)
+FQ1P5 = StreamCode("fitq_fq1p5", 1.5, "q2", 32, 12, 0, 1, 0, 15.0, 0x3E19EED5, 20150, default_keep=512, V=8)
+FQ1P75 = StreamCode("fitq_fq1p75", 1.75, "q2", 32, 7, 0, 1, 0, 15.0, 0x3E24ED9B, 20175, default_keep=2048)
+LOWBIT_CODES = (FQ0P5, FQ0P75, FQ1, FQ1P25, FQ1P5, FQ1P75)
 
 # Every stored code by its `fitq` marker (docs/exl3-fitq-layout.md section 2.1); a stored tensor names its code by the
 # marker alone.
-CODES_BY_ID = {code.code_id: code for code in (FQ2, Q3K2P5, FQ3, Q2K3P5, T4, Q3K4P5, Q3K5, Q3K5P5, Q4K6, PLAIN8)}
+CODES_BY_ID = {code.code_id: code for code in (*LOWBIT_CODES, FQ2, Q3K2P5, FQ3, Q2K3P5, T4, Q3K4P5, Q3K5, Q3K5P5,
+                                               Q4K6, PLAIN8)}
 # The codes the `fitq` codebook encodes, by MC width key (bits per weight).
-FITQP_CODES = {2: FQ2, 2.5: Q3K2P5, 3: FQ3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
+FITQP_CODES = {0.5: FQ0P5, 0.75: FQ0P75, 1: FQ1, 1.25: FQ1P25, 1.5: FQ1P5, 1.75: FQ1P75,
+               2: FQ2, 2.5: Q3K2P5, 3: FQ3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
                8: PLAIN8}
 TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values() if code is not PLAIN8)
 
@@ -276,7 +288,9 @@ def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor, code) -> torc
             raise ValueError(f"fitq_plain8 expects raw row-major uint8 [N, K], got {trellis.dtype} {tuple(trellis.shape)}")
         s = srow.to(device=trellis.device, dtype=torch.float32).reshape(1, -1)
         return (trellis.T.to(torch.float32) - 128.0) * s
-    if _cuda_decode_available(trellis):
+    # The CUDA decode knows the value functions with 4 values per step and windows of whole steps or 24 bits
+    # (fitq_decode.cu); the codes below 2 bits decode on the reference path.
+    if code not in LOWBIT_CODES and _cuda_decode_available(trellis):
         expected = code.words if trellis.dtype in (torch.int32, torch.uint32) else code.tile_width
         if int(trellis.shape[-1]) != expected:
             raise ValueError(f"{code.name} tiles are {expected} wide for {trellis.dtype}, not {int(trellis.shape[-1])}")

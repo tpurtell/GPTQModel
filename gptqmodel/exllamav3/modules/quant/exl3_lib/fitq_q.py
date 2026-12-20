@@ -67,6 +67,43 @@ def coarse_words_all(x: torch.Tensor, value: str) -> torch.Tensor:
     return _coarse(x, *_fv_step_tensors(x.device, x.shape[-1]), value)
 
 
+# The value functions of the FITQ 2.0 codes with 8 or 16 values per step (FORMAT_2_DEV.md section 2.1): one 32-bit word
+# per 4 values, value v = 4 q + e in byte e of word q. A = x K0, B = x K1 (wrapping u32).
+#   u4 (U4_V8, V 8):    word 0 = A & 0x0F0F0F0F, word 1 = (A >> 4) & 0x0F0F0F0F        (0..15)
+#   q2 (Q2, V 8):       word 0 = nibble sums of A, word 1 = nibble sums of B             (0..30)
+#   lin (V16_LIN):      word q = (A >> 2 q) & 0x03030303                                 (0..3)
+#   tern (V16_TERN):    S = A - ((A >> 1) & 0x55555555), word q = (S >> 2 q) & 0x03030303 (0..2)
+LANE_CMAX = {"u4": 15, "lin": 3, "tern": 2}
+
+
+def lane_words(x: torch.Tensor, k0, k1, value: str, V: int) -> list[torch.Tensor]:
+    """The V / 4 value words of 32-bit states x (int64); k0 / k1 the phase's multipliers (ints or tensors broadcasting
+    with x)."""
+    if V == 4:
+        return [_coarse(x, k0, k1, value)]
+    a = (x * k0) & M32
+    if V == 8 and value == "q2":
+        return [_nib(a), _nib((x * k1) & M32)]
+    if V == 8 and value == "u4":
+        return [a & 0x0F0F0F0F, (a >> 4) & 0x0F0F0F0F]
+    if V == 16 and value in ("lin", "tern"):
+        if value == "tern":
+            a = (a - ((a >> 1) & 0x55555555)) & M32
+        return [(a >> (2 * q)) & 0x03030303 for q in range(4)]
+    raise ValueError(f"unsupported value function {value!r} with {V} values per step")
+
+
+def lane_words_at(x: torch.Tensor, phase: int, value: str, V: int) -> list[torch.Tensor]:
+    """`lane_words` for states x of one step phase (t mod 4)."""
+    return lane_words(x, STD_FV[phase & 3], STD_FV[4 + (phase & 3)], value, V)
+
+
+def lane_values_all(x: torch.Tensor, value: str, V: int) -> torch.Tensor:
+    """Integer values [..., n, V] (int64) of states x [..., n] where step t has phase t mod 4."""
+    words = lane_words(x, *_fv_step_tensors(x.device, x.shape[-1]), value, V)
+    return torch.stack([(w >> (8 * e)) & 0xFF for w in words for e in range(4)], dim=-1)
+
+
 # --------------------------------------------------------------------------------------------- errors
 def _bits_of(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous().view(torch.int32).to(torch.int64) & M32
@@ -118,6 +155,19 @@ def _step_err_ref(c: torch.Tensor, tab_t: torch.Tensor) -> torch.Tensor:
     e = e + tab_t[:, 2].gather(1, (flat >> 16) & 0xFF)
     e = e + tab_t[:, 3].gather(1, (flat >> 24) & 0xFF)
     return e.reshape(c.shape)
+
+
+def _step_err_lanes(words: list[torch.Tensor], tab_t: torch.Tensor) -> torch.Tensor:
+    """Left-to-right fp32 sum over the V values of a step, value 0 first, for value words [B, ...] (`lane_words`);
+    tab_t [B, V, cmax + 1]."""
+    B = words[0].shape[0]
+    e = None
+    for q, w in enumerate(words):
+        flat = w.reshape(B, -1)
+        for b in range(4):
+            v = tab_t[:, 4 * q + b].gather(1, (flat >> (8 * b)) & 0xFF)
+            e = v if e is None else e + v
+    return e.reshape(words[0].shape)
 
 
 def _ext():

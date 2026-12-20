@@ -102,6 +102,9 @@ def _source_files() -> list[str]:
         "quant/fitq_ozaki.cu",
         "quant/fitq_q2_l24.cu",
         "quant/fitq_v4.cu",
+        "quant/fitq2_v8.cu",
+        "quant/fitq2_v16.cu",
+        "quant/fitq2_lowbit.cu",
         "quant/hadamard.cu",
         "quant/pack.cu",
         "quant/quantize.cu",
@@ -193,6 +196,7 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_q2_l24_encode_ldlq_block_packed",
         "fitq_v4_encode_tiles",
         "fitq_v4_encode_ldlq_block",
+        "fitq2_lowbit_encode_tiles",
         "fitq_decode_rotated",
         "fitq_plain8_block",
         "fitq_plain8_block_batch",
@@ -599,6 +603,13 @@ class _ExllamaV3TorchOpsFacade:
         returns (states, status)."""
         states, status = _runtime_op("fitq_v4_encode_tiles")(
             X, int(L), int(kS), int(f_bits), int(sc), int(delta), int(K), float(centre), float(unit), bool(exact))
+        return states, status
+
+    def fitq2_lowbit_encode_tiles(self, X: torch.Tensor, mode: int, V: int, L: int, kS: int, max_c: int, K: int,
+                                  centre: float, unit: float, exact: bool = False):
+        """Tail-biting encode with a FITQ 2.0 code below 2 bits (see quant/fitq2_lowbit.cuh): returns (states, status)."""
+        states, status = _runtime_op("fitq2_lowbit_encode_tiles")(
+            X, int(mode), int(V), int(L), int(kS), int(max_c), int(K), float(centre), float(unit), bool(exact))
         return states, status
 
     def fitq_v4_encode_ldlq_block(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,

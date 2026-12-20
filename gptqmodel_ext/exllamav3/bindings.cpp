@@ -16,6 +16,7 @@
 #include "quant/fitq_split_beam.cuh"
 #include "quant/fitq_q2_l24.cuh"
 #include "quant/fitq_v4.cuh"
+#include "quant/fitq2_lowbit.cuh"
 #include "quant/fitq_plain8.cuh"
 #include "quant/fitq_decode.cuh"
 #include "quant/fitq_fwht.cuh"
@@ -374,6 +375,7 @@ TORCH_LIBRARY(gptqmodel_exllamav3, m)
     m.def("fitq_q2_l24_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) states_out, Tensor(d!) status_acc, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
     m.def("fitq_q2_l24_encode_ldlq_block_packed(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) trellis_u32_out, Tensor(d!) status_acc, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
     m.def("fitq_v4_encode_tiles(Tensor X, int L, int kS, int f_bits, int sc, int delta, int K, float centre, float unit, bool exact) -> Tensor[]");
+    m.def("fitq2_lowbit_encode_tiles(Tensor X, int mode, int V, int L, int kS, int max_c, int K, float centre, float unit, bool exact) -> Tensor[]");
     m.def("fitq_v4_encode_ldlq_block(Tensor b_w, Tensor comp, Tensor srow, Tensor(a!) b_q_out, Tensor(b!) diff_out, Tensor(c!) trellis_u32_out, Tensor(d!) status_acc, int L, int kS, int f_bits, int sc, int delta, int K, float centre, float unit) -> ()");
     m.def("fitq_decode_rotated(Tensor trellis, Tensor srow, int layout, int qmode, int L_bits, int kS, int f_bits, int sc, int delta, float centre, float unit) -> Tensor");
     m.def("fitq_plain8_block(Tensor W, Tensor s, Tensor U, Tensor(a!) u8, Tensor(b!) Q, Tensor(c!) E, int i1, int i2, bool has_u) -> ()");
@@ -421,6 +423,7 @@ TORCH_LIBRARY_IMPL(gptqmodel_exllamav3, CUDA, m)
     m.impl("fitq_q2_l24_encode_ldlq_block_packed", &fitq_q2_l24_encode_ldlq_block_packed);
     m.impl("fitq_v4_encode_tiles", &fitq_v4_encode_tiles);
     m.impl("fitq_v4_encode_ldlq_block", &fitq_v4_encode_ldlq_block);
+    m.impl("fitq2_lowbit_encode_tiles", &fitq2_lowbit_encode_tiles);
     m.impl("fitq_decode_rotated", &fitq_decode_rotated);
     m.impl("fitq_plain8_block", &fitq_plain8_block_wrapper);
     m.impl("fitq_plain8_block_batch", &fitq_plain8_block_batch_wrapper);
