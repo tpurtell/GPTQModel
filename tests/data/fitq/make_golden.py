@@ -41,14 +41,14 @@ def main():
     gold = {"fitq_commit": "ba9646c", "plain8_fitq_commit": "69de9c4", "decode": {}, "encode": {}, "plain8": {}}
 
     words = torch.tensor(xorshift(32), dtype=torch.int64)
-    tile = F._words_to_trellis(F.interleave_words(words, F.T4))
+    tile = F._words_to_trellis(words)
     gold["decode"][F.T4.name] = {
         "fitq_words_hex": [f"{w:08X}" for w in words.tolist()],
         "tile_int16_b64": b64(tile),
         "q_u8_b64": b64(F.decode_fitq_words(words, F.T4)),
     }
-    u = torch.tensor([w & 0xFF for w in xorshift(256)], dtype=torch.uint8)
-    gold["decode"]["fitq_plain8"] = {"tile_int16_b64": b64(u.view(torch.int16)),
+    u = torch.tensor([w & 0xFF for w in xorshift(256)], dtype=torch.uint8).reshape(16, 16)
+    gold["decode"]["fitq_plain8"] = {"q_u8_b64": b64(u),
                                      "q_i16_b64": b64(u.to(torch.int16) - 128)}
 
     g = torch.Generator().manual_seed(20261208)

@@ -80,77 +80,33 @@ __global__ void __launch_bounds__(256) fitq_decode_rotated_kernel(
   const int out_cols = tn * 16;
   const uint32_t* const tw = tiles_u32 + (size_t)tile_idx * (size_t)words_per_tile;
 
-  uint32_t x_t = 0u;
-  uint32_t f_bytes = 0u;
-
-  if (layout == 2) {
-    // SplitCode interleaved MC2 (f_bits=2, stride 2) or MC4 (f_bits=4, stride 3)
-    const int stride = (f_bits == 2) ? 2 : 3;
-    const int widx = t >> 2;
-    const int prev = (widx == 0) ? 15 : (widx - 1);
-    const uint32_t c_cur = __ldg(&tw[widx * stride]);
-    const uint32_t c_prv = __ldg(&tw[prev * stride]);
-    const uint64_t pair = ((uint64_t)c_prv << 32) | (uint64_t)c_cur;
-    const int r = t & 3;
-    x_t = (uint32_t)(pair >> (24 - 8 * r));
-    if (f_bits == 2) {
-      const uint32_t fw = __ldg(&tw[widx * 2 + 1]);
-      f_bytes = (fw >> (2 * r)) & 0x03030303u;
-    } else {
-      const uint32_t fw = __ldg(&tw[widx * 3 + 1 + (r >> 1)]);
-      f_bytes = (fw >> (4 * (r & 1))) & 0x0F0F0F0Fu;
-    }
-  } else if (layout == 0) {
-    // QCode (L=32, kS=8): f_bits=0 has T[0..15]=C[0..15]; f_bits=1 has T[3g]=C[2g], T[3g+1]=F[g], T[3g+2]=C[2g+1].
-    const int widx = t >> 2;
-    const int prev = (widx == 0) ? 15 : (widx - 1);
-    const int r = t & 3;
-    if (f_bits == 0) {
-      const uint32_t c_cur = __ldg(&tw[widx]);
-      const uint32_t c_prv = __ldg(&tw[prev]);
-      const uint64_t pair = ((uint64_t)c_prv << 32) | (uint64_t)c_cur;
-      x_t = (uint32_t)(pair >> (24 - 8 * r));
-    } else {
-      const int cur_slot = (widx >> 1) * 3 + ((widx & 1) ? 2 : 0);
-      const int prv_slot = (prev >> 1) * 3 + ((prev & 1) ? 2 : 0);
-      const uint32_t c_cur = __ldg(&tw[cur_slot]);
-      const uint32_t c_prv = __ldg(&tw[prv_slot]);
-      const uint64_t pair = ((uint64_t)c_prv << 32) | (uint64_t)c_cur;
-      x_t = (uint32_t)(pair >> (24 - 8 * r));
-      const uint32_t fw = __ldg(&tw[(t >> 3) * 3 + 1]);
-      f_bytes = (fw >> (t & 7)) & 0x01010101u;
-    }
-  } else {
-    // layout == 1 (StreamCode): 2*kS coarse words followed by packed fine words.
-    const int coarse_words = 2 * kS;
-    const int end = (t + 1) * kS;
-    const int word = (end - 1) >> 5;
-    const int prev = (word == 0) ? (coarse_words - 1) : (word - 1);
-    const uint32_t c_cur = __ldg(&tw[word]);
-    const uint32_t c_prv = __ldg(&tw[prev]);
-    const uint64_t pair = ((uint64_t)c_prv << 32) | (uint64_t)c_cur;
-    const int shift = 32 * (word + 1) - end;
-    const uint32_t maskL = (L_bits >= 32) ? 0xFFFFFFFFu : ((1u << L_bits) - 1u);
-    x_t = (uint32_t)(pair >> shift) & maskL;
-    if (f_bits > 0) {
-      f_bytes = dec_unpack_fine_step(tw + coarse_words, f_bits, t);
-    }
-  }
+  // layout == 1 (FITQ 2.0 planar stream): 2*kS coarse words followed by 8*f_bits packed fine words.
+  const int coarse_words = 2 * kS;
+  const int end = (t + 1) * kS;
+  const int word = (end - 1) >> 5;
+  const int prev = (word == 0) ? (coarse_words - 1) : (word - 1);
+  const uint32_t c_cur = __ldg(&tw[word]);
+  const uint32_t c_prv = __ldg(&tw[prev]);
+  const uint64_t pair = ((uint64_t)c_prv << 32) | (uint64_t)c_cur;
+  const int shift = 32 * (word + 1) - end;
+  const uint32_t maskL = (L_bits >= 32) ? 0xFFFFFFFFu : ((1u << L_bits) - 1u);
+  const uint32_t x_t = (uint32_t)(pair >> shift) & maskL;
+  const uint32_t f_bytes = (f_bits > 0) ? dec_unpack_fine_step(tw + coarse_words, f_bits, t) : 0u;
 
   const uint32_t cw = dec_coarse(x_t, t & 3, qmode);
-  const int base_row = ti * 16;
-  const int base_col = tj * 16;
+  // FITQ 2.0 row-major in-tile order: p = 4*t + v = 16*n_in_tile + k_in_tile.
+  // Hence n_in_tile = p >> 4 = t >> 2 (shared across v=0..3) and k_in_tile = 4*(t & 3) + v.
+  const int base_row = ti * 16 + 4 * (t & 3);
+  const int col = tj * 16 + (t >> 2);
+  const float sr = srow_f32 ? __ldg(&srow_f32[col]) : __half2float(__ldg(&srow_f16[col]));
 
   #pragma unroll
   for (int v = 0; v < 4; v++) {
-    const int p = 4 * t + v;
     const int cv = (int)((cw >> (8 * v)) & 0xFFu);
     const int fv = (int)((f_bytes >> (8 * v)) & 0xFFu);
     const int q_int = sc * cv + delta * fv;
     const float val = __fmul_rn(__fsub_rn((float)q_int, centre), unit);
-    const int row = base_row + ((((p >> 1) & 1) << 3) | (((p >> 3) & 3) << 1) | (p & 1));
-    const int col = base_col + ((((p >> 2) & 1) << 3) | (p >> 5));
-    const float sr = srow_f32 ? __ldg(&srow_f32[col]) : __half2float(__ldg(&srow_f16[col]));
+    const int row = base_row + v;
     out[(size_t)row * (size_t)out_cols + (size_t)col] = __fmul_rn(val, sr);
   }
 }
@@ -169,13 +125,20 @@ at::Tensor fitq_decode_rotated(
     int64_t delta,
     double centre,
     double unit) {
-  TORCH_CHECK(trellis.is_cuda() && trellis.scalar_type() == at::kShort && trellis.dim() == 3,
-              "fitq_decode_rotated: trellis must be CUDA int16 [tk, tn, tile_width]");
+  const auto stype = trellis.scalar_type();
+  const bool is_i16 = (stype == at::kShort);
+  const bool is_u32 = (stype == at::kInt || stype == at::kUInt32);
+  TORCH_CHECK(trellis.is_cuda() && (is_i16 || is_u32) && trellis.dim() == 3,
+              "fitq_decode_rotated: trellis must be CUDA int16 [tk, tn, 2*W] or int32/uint32 [tk, tn, W]");
   const int64_t tk = trellis.size(0);
   const int64_t tn = trellis.size(1);
-  const int64_t tile_width = trellis.size(2);
-  TORCH_CHECK(tk > 0 && tn > 0 && (tile_width & 1) == 0, "fitq_decode_rotated: invalid trellis shape");
-  TORCH_CHECK(layout >= 0 && layout <= 2 && qmode >= 2 && qmode <= 4, "fitq_decode_rotated: invalid layout or qmode");
+  const int64_t last_dim = trellis.size(2);
+  TORCH_CHECK(tk > 0 && tn > 0 && (!is_i16 || (last_dim & 1) == 0), "fitq_decode_rotated: invalid trellis shape");
+  const int words_per_tile = is_i16 ? (int)(last_dim / 2) : (int)last_dim;
+  TORCH_CHECK(layout == 1 && qmode >= 2 && qmode <= 4,
+              "fitq_decode_rotated: expected FITQ 2.0 planar layout=1 and qmode in {2, 3, 4}");
+  TORCH_CHECK(words_per_tile == 2 * (int)kS + 8 * (int)f_bits,
+              "fitq_decode_rotated: tile word count does not match 2*kS + 8*f_bits");
   TORCH_CHECK(srow.is_cuda() && srow.device() == trellis.device() && srow.numel() == tn * 16
                   && (srow.scalar_type() == at::kFloat || srow.scalar_type() == at::kHalf),
               "fitq_decode_rotated: srow must be CUDA fp32 or fp16 [tn*16]");
@@ -185,7 +148,6 @@ at::Tensor fitq_decode_rotated(
   auto sr_c = srow.is_contiguous() ? srow : srow.contiguous();
   auto out = torch::empty({tk * 16, tn * 16}, torch::TensorOptions().dtype(torch::kFloat32).device(trellis.device()));
 
-  const int words_per_tile = (int)(tile_width / 2);
   const int total_tiles = (int)(tk * tn);
   const int grid = (total_tiles + 3) / 4;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -194,7 +156,7 @@ at::Tensor fitq_decode_rotated(
   const __half* sr_f16 = (sr_c.scalar_type() == at::kHalf) ? reinterpret_cast<const __half*>(sr_c.data_ptr<at::Half>()) : nullptr;
 
   fitq_decode_rotated_kernel<<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const uint32_t*>(tr_c.data_ptr<int16_t>()),
+      reinterpret_cast<const uint32_t*>(tr_c.data_ptr()),
       sr_f32, sr_f16, out.data_ptr<float>(),
       (int)tk, (int)tn, words_per_tile,
       (int)layout, (int)qmode, (int)L_bits, (int)kS, (int)f_bits, (int)sc, (int)delta,

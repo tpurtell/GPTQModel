@@ -535,9 +535,10 @@ struct V4IO {
   int B, K, n_items, out_dim, persistent;
 };
 
+// FITQ 2.0 row-major in-tile order: p = 16*n + k.
 __device__ __forceinline__ size_t v4_block_index(int out_dim, int b, int p, int& out_col) {
-  const int row = (((p >> 1) & 1) << 3) | (((p >> 3) & 3) << 1) | (p & 1);
-  out_col = b * 16 + ((((p >> 2) & 1) << 3) | (p >> 5));
+  const int row = p & 15;
+  out_col = b * 16 + (p >> 4);
   return (size_t)row * (size_t)out_dim + (size_t)out_col;
 }
 

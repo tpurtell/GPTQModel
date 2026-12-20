@@ -33,12 +33,13 @@ void fitq_plain8_block_batch(
     bool has_u);
 
 // Fused plain8 finalize for M matrices: takes u8 [M, n_out, n_in] (flipped-input orientation) and s [M, n_out, 1],
-// writes weight_q [M, n_in, n_out] = (s * (u8 - 128)).T.flip(0) and trellis [M, n_in/16, n_out/16, 128] int16 = _tile(u8.T.flip(0)).view(int16).
+// writes weight_q [M, n_in, n_out] = (s * (u8 - 128)).T.flip(0) and FITQ 2.0 raw row-major
+// q_out [M, n_out, n_in] uint8 = u8.flip(-1).
 void fitq_plain8_finalize_tile(
     at::Tensor u8,
     at::Tensor s,
     at::Tensor weight_q_out,
-    at::Tensor trellis_out);
+    at::Tensor q_out);
 
 // Certified fused FP64 row-scale refit reduction for FITQ 2.0 plain8 (FP32 row scales): computes
 // num = sum(qH * W_ref), den = sum(qH * (u8 - 128)), and certifies every row via IEEE directed-rounding

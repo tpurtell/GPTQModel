@@ -59,10 +59,17 @@ def validate_core_tensors(packed, logical_shape, *, codebook="mcg"):
     elif marked.name == "mul1":
         widths = widths + (24, 40, 56)  # Half-rate MUL1 tiles are 24/40/56 int16 (1.5/2.5/3.5 bpw)
     # FITQ sign records are [width / R, R]: they carry the matrix's rotation block width R (fitq.validate_fitq_tensors
-    # checks R); the classic layout stores flat [width] signs and implies R = 128.
-    if (trellis.dtype != torch.int16 or trellis.ndim != 3
-            or tuple(trellis.shape[:2]) != (inputs // 16, stored_outputs // 16)
-            or trellis.shape[2] not in widths
+    # checks R); the classic layout stores flat [width] signs and implies R = 128. FITQ 2.0 plain8 stores raw row-major
+    # uint8 [stored_outputs, inputs] rather than 3D int16 tiles.
+    is_plain8 = fitq and trellis.dtype == torch.uint8 and trellis.ndim == 2
+    trellis_ok = (
+        tuple(trellis.shape) == (stored_outputs, inputs)
+        if is_plain8
+        else (trellis.dtype == torch.int16 and trellis.ndim == 3
+              and tuple(trellis.shape[:2]) == (inputs // 16, stored_outputs // 16)
+              and trellis.shape[2] in widths)
+    )
+    if (not trellis_ok
             or suh.dtype != torch.float16 or suh.numel() != inputs or suh.ndim != (2 if fitq else 1)
             or svh.dtype != torch.float16 or svh.numel() != stored_outputs or svh.ndim != (2 if fitq else 1)
             or marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,))):

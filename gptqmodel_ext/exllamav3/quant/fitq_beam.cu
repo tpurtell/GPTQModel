@@ -1191,13 +1191,8 @@ __device__ __noinline__ int ldlq_load_tile(
   int bad_x = 0;
   for (int i = threadIdx.x; i < n * 4; i += NT) {
     const int p = i;
-    const int b_col = p >> 5;
-    const int a_row = (p >> 3) & 3;
-    const int qq = (p >> 2) & 1;
-    const int nn = (p >> 1) & 1;
-    const int m = p & 1;
-    const int row16 = (nn << 3) | (a_row << 1) | m;
-    const int out_col = b * 16 + ((qq << 3) | b_col);
+    const int row16 = p & 15;
+    const int out_col = b * 16 + (p >> 4);
     const int idx2d = row16 * out_dim + out_col;
     const float xv = __fdiv_rn(__fadd_rn(b_w[idx2d], comp[idx2d]), srow[out_col]);
     L::xs()[i] = xv;
@@ -1239,13 +1234,8 @@ __device__ __noinline__ void ldlq_finalize_tile(
       f_pack |= ((uint32_t)best_f << (4 * v));
       const uint32_t qv = (uint32_t)(base_q + a.delta * best_f) & 0xFFu;
       const int p = 4 * t + v;
-      const int b_col = p >> 5;
-      const int a_row = (p >> 3) & 3;
-      const int qq = (p >> 2) & 1;
-      const int nn = (p >> 1) & 1;
-      const int m = p & 1;
-      const int row16 = (nn << 3) | (a_row << 1) | m;
-      const int out_col = b * 16 + ((qq << 3) | b_col);
+      const int row16 = p & 15;
+      const int out_col = b * 16 + (p >> 4);
       const int idx2d = row16 * out_dim + out_col;
       const float val_q = __fmul_rn(__fsub_rn((float)qv, a.centre), a.unit);
       const float bq_val = __fmul_rn(val_q, io.srow[out_col]);
@@ -1271,29 +1261,29 @@ __device__ __noinline__ void ldlq_finalize_tile(
     if (a.f_bits == 2) {
       const uint32_t fj = f0 | (f1 << 2) | (f2 << 4) | (f3 << 6);
       if (io.trellis_u32_out != nullptr) {
-        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 32u + (size_t)(2 * j);
-        tp[0] = cj;
-        tp[1] = fj;
+        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 32u;
+        tp[j] = cj;
+        tp[16 + j] = fj;
       }
       if (io.words_out != nullptr) {
-        int64_t* const wp = io.words_out + (size_t)b * 32u + (size_t)(2 * j);
-        wp[0] = (int64_t)(unsigned long long)cj;
-        wp[1] = (int64_t)(unsigned long long)fj;
+        int64_t* const wp = io.words_out + (size_t)b * 32u;
+        wp[j] = (int64_t)(unsigned long long)cj;
+        wp[16 + j] = (int64_t)(unsigned long long)fj;
       }
     } else {
       const uint32_t fj0 = f0 | (f1 << 4);
       const uint32_t fj1 = f2 | (f3 << 4);
       if (io.trellis_u32_out != nullptr) {
-        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 48u + (size_t)(3 * j);
-        tp[0] = cj;
-        tp[1] = fj0;
-        tp[2] = fj1;
+        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 48u;
+        tp[j] = cj;
+        tp[16 + 2 * j] = fj0;
+        tp[16 + 2 * j + 1] = fj1;
       }
       if (io.words_out != nullptr) {
-        int64_t* const wp = io.words_out + (size_t)b * 48u + (size_t)(3 * j);
-        wp[0] = (int64_t)(unsigned long long)cj;
-        wp[1] = (int64_t)(unsigned long long)fj0;
-        wp[2] = (int64_t)(unsigned long long)fj1;
+        int64_t* const wp = io.words_out + (size_t)b * 48u;
+        wp[j] = (int64_t)(unsigned long long)cj;
+        wp[16 + 2 * j] = (int64_t)(unsigned long long)fj0;
+        wp[16 + 2 * j + 1] = (int64_t)(unsigned long long)fj1;
       }
     }
   }
@@ -1927,7 +1917,7 @@ static bool launch_best(
   if (n == 64 && K <= 1024 && ((QM == 3 && f_bits == 2) || (QM == 4 && f_bits == 4))) {
     constexpr int SN_QM = (QM == 4) ? fitq_sn::SN_Q4 : fitq_sn::SN_Q3;
     constexpr int PACK_MODE = LDLQ_MODE
-        ? ((QM == 4) ? fitq_sn::SN_PACK_MC4 : fitq_sn::SN_PACK_MC2)
+        ? ((QM == 4) ? fitq_sn::SN_PACK_PLANAR4 : fitq_sn::SN_PACK_PLANAR2)
         : fitq_sn::SN_PACK_NONE;
     if (B <= 2 * di.sm_count) {
       dispatch_sn_one<SN_QM, PACK_MODE, 512, 16, 2, LDLQ_MODE>(

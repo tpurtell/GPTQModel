@@ -53,15 +53,15 @@ def _arr(b64, dtype, shape=None):
 
 
 def _spec_decode_tile(T):
-    """Scalar t4 decoder written from docs/exl3-fitq-layout.md section 3.2 (MC word order)."""
+    """Scalar fq4 (t4) decoder written from FITQ 2.0 planar stream layout (16 coarse then 16 fine words)."""
     q = []
     for t in range(64):
         j, i = t >> 2, t & 3
-        C, P = T[2 * j], T[2 * ((j - 1) & 15)]
+        C, P = T[j], T[(j - 1) & 15]
         x = (((P << 32) | C) >> (8 * (3 - i))) & M32
         A, B = (x * K0[i]) & M32, (x * K1[i]) & M32
         c = (A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F) + (B & 0x0F0F0F0F)
-        r = c + 4 * ((T[2 * j + 1] >> (2 * i)) & 0x03030303)
+        r = c + 4 * ((T[16 + j] >> (2 * i)) & 0x03030303)
         q += [(r >> (8 * v)) & 255 for v in range(4)]
     return q
 
@@ -81,7 +81,7 @@ def test_decode_matches_fitq_spec_vectors():
     assert [b & M32 for b in w.view(torch.int32).tolist()] == vec["w8"]
 
 
-def test_mc_tile_layout_matches_spec_decoder():
+def test_planar_tile_layout_matches_spec_decoder():
     code = F.T4
     gold = GOLD["decode"][code.name]
     tile = _arr(gold["tile_int16_b64"], np.int16)
@@ -89,9 +89,8 @@ def test_mc_tile_layout_matches_spec_decoder():
     words = [int(w, 16) for w in gold["fitq_words_hex"]]
     assert words == _xorshift(32)
     T = [w & M32 for w in tile.view(torch.int32).to(torch.int64).tolist()]
-    # interleave: T[2j]=C[j], T[2j+1]=F[j]
-    for j in range(16):
-        assert (T[2 * j], T[2 * j + 1]) == (words[j], words[16 + j])
+    # FITQ 2.0 planar stream: T[0..15]=C[0..15], T[16..31]=F[0..15]
+    assert T == words
     expected = _arr(gold["q_u8_b64"], np.uint8).tolist()
     assert _spec_decode_tile(T) == expected
     assert F.decode_tiles(tile, code).tolist() == expected
@@ -104,31 +103,27 @@ def test_mc_tile_layout_matches_spec_decoder():
             assert dec[a, b].tolist() == _spec_decode_tile(Tr)
 
 
-def test_plain8_tile_and_value_arithmetic():
+def test_plain8_raw_row_major_and_value_arithmetic():
     gold = GOLD["decode"]["fitq_plain8"]
-    tile = _arr(gold["tile_int16_b64"], np.int16)
-    q = F.decode_tiles(tile, F.PLAIN8)
-    assert q.tolist() == _arr(gold["q_i16_b64"], np.int16).tolist()
-    assert q.tolist() == [b - 128 for b in tile.numpy().tobytes()]   # byte p of the tile is value p
+    u = _arr(gold["q_u8_b64"], np.uint8, (16, 16))
+    q_i16 = _arr(gold["q_i16_b64"], np.int16, (16, 16))
+    assert torch.equal(u.to(torch.int16) - 128, q_i16)
     srow = torch.tensor([0x3EAAAAAB] * 16, dtype=torch.int32).view(torch.float32)
-    w = F.reconstruct_rotated(tile.reshape(1, 1, 128), srow, F.PLAIN8)
+    w = F.reconstruct_rotated(u, srow, F.PLAIN8)
     s = float(srow[0])
-    perm = F._untile(torch.arange(256).reshape(1, 1, 256))
-    expect = torch.tensor([np.float32(s) * np.float32(v) for v in q.tolist()], dtype=torch.float32)[perm]
+    expect = torch.tensor([[np.float32(s) * np.float32(int(q_i16[n, k])) for n in range(16)] for k in range(16)],
+                          dtype=torch.float32)
     assert torch.equal(w.view(torch.int32), expect.view(torch.int32))
+    # decode_tiles returns FITQ 2.0 row-major tiled int16 codes matching _untile -> q_i16.T
+    assert torch.equal(F._untile(F.decode_tiles(u, F.PLAIN8)), q_i16.T)
 
 
-def test_tile_order_is_tensor_core_perm():
-    from gptqmodel.exllamav3.modules.quant.exl3_lib.quantize import tensor_core_perm, tile_core_permute
-
+def test_tile_order_is_fitq2_row_major():
     rows = torch.arange(16 * 48, dtype=torch.float32).reshape(16, 48)
     tiles = F._tile(rows)
-    assert torch.equal(tiles[0], tile_core_permute(rows, 3))
-    assert torch.equal(tiles[0, 0], rows[:, :16].reshape(-1)[tensor_core_perm("cpu").long()])
     assert torch.equal(F._untile(tiles), rows)
-    for p in range(256):  # docs/exl3-fitq-layout.md 3.1
-        b, a, qq, nn, m = p >> 5, (p >> 3) & 3, (p >> 2) & 1, (p >> 1) & 1, p & 1
-        assert tiles[0, 1, p] == rows[8 * nn + 2 * a + m, 16 + 8 * qq + b]
+    for p in range(256):  # FITQ 2.0 row-major in-tile order: p = 16*n + k
+        assert tiles[0, 1, p] == rows[p & 15, 16 + (p >> 4)]
 
 
 @pytest.mark.parametrize("keep", [64, 1024])
@@ -139,10 +134,10 @@ def test_cpu_encoder_matches_fitq_reference_kernel(keep):
     states = F.encode_tiles(X, code, keep)
     assert torch.equal(states, gold)
     assert F.check_tailbiting(states)
-    # states -> FITQ stream -> FITQ reference decode == the encoder's own values
+    # states -> FITQ 2.0 planar stream -> FITQ reference decode == the encoder's own values
     words = F.states_to_fitq_words(states, code)
     assert torch.equal(F.decode_fitq_words(words, code).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
-    tile = F._words_to_trellis(F.interleave_words(words, code))
+    tile = F._words_to_trellis(words)
     assert torch.equal(F.decode_tiles(tile, code).to(torch.uint8).reshape(-1, 64, 4), F.states_to_qbytes(states, code))
 
 
@@ -221,7 +216,10 @@ def test_round_trip_random_matrix_with_synthetic_hessian(bits):
     packed, metrics = F.quantize_fitq_layer({"proj": W}, {"proj": raw}, bits, rotation=(128, 128), device=device, keep=keep)
     assert set(packed) == {f"proj.{s}" for s in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
     tensors = {k.split(".", 1)[1]: v for k, v in packed.items()}
-    assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
+    if bits == 8:
+        assert tensors["trellis"].shape == (256, 256) and tensors["trellis"].dtype == torch.uint8
+    else:
+        assert tensors["trellis"].shape == (16, 16, 16 * bits) and tensors["trellis"].dtype == torch.int16
     assert int(tensors["fitq"]) == F.FITQP_CODES[bits].code_id and tensors["fitq"].dtype == torch.int32
     assert tensors["fitq_srow"].dtype == torch.float32 and tensors["fitq_srow"].shape == (256,)
     assert bool((tensors["suh"].abs() == 1).all()) and bool((tensors["svh"].abs() == 1).all())
@@ -315,7 +313,8 @@ def test_fitq_storage_entry_meta_shell(bits):
     # Metadata-only shells have no storage values; use the documented layout,
     # not fabricated materialized quantized values.
     stored_tensors = {
-        "p.trellis": {"shape": [8, 8, F.FITQP_CODES[bits].tile_width], "torch_dtype": "int16"},
+        "p.trellis": ({"shape": [128, 128], "torch_dtype": "uint8"} if bits == 8
+                      else {"shape": [8, 8, F.FITQP_CODES[bits].tile_width], "torch_dtype": "int16"}),
         "p.suh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.svh": {"shape": [1, 128], "torch_dtype": "float16"},
         "p.fitq": {"shape": [], "torch_dtype": "int32"},
@@ -906,7 +905,7 @@ def test_code_ids_and_tile_widths():
     assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 4.5: 72, 5: 80,
                                                                    5.5: 88, 6: 96, 8: 128}
     assert set(F.CODES_BY_ID.values()) == set(F.FITQP_CODES.values())
-    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 72, 80, 88, 96, 128}
+    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 72, 80, 88, 96}
     assert all(code.default_keep == 1024 for code in F.CODES_BY_ID.values())
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
     assert F.code_for_width(2.5).name == "fitq_q3k2p5" and F.code_of_id(10325) is F.Q3K2P5

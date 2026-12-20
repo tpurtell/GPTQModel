@@ -4,12 +4,11 @@
 
 #include <ATen/Tensor.h>
 
-// Decode packed FITQ trellis int16 [tk, tn, tile_width] + row scales [tn*16] (fp16 or fp32)
-// into rotated weights fp32 [tk*16, tn*16].
+// Decode packed FITQ 2.0 trellis int16 [tk, tn, 2*W] or int32/uint32 [tk, tn, W] + row scales [tn*16] (fp16 or fp32)
+// into rotated weights fp32 [tk*16, tn*16] using FITQ 2.0 row-major tile placement (p = 16*n + k).
 // layout:
-//   0 = QCode (L=32, kS=8, f_bits in {0, 1})
-//   1 = StreamCode (L in {24, 32}, kS in {6, 8, 10}, f_bits in {0, 1, 2, 3, 4})
-//   2 = SplitCode interleaved MC2/MC4 (L=32, kS=8, f_bits in {2, 4})
+//   1 = FITQ 2.0 planar stream layout (2*kS coarse words followed by 8*f_bits planar fine words;
+//       covers all 9 FITQ 2.0 trellis codes fq2..fq6: L in {24, 32}, kS in {6, 8, 10}, f_bits in {0..4})
 // qmode: 2=Q2, 3=Q3, 4=Q4
 at::Tensor fitq_decode_rotated(
     at::Tensor trellis,

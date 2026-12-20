@@ -318,34 +318,44 @@ __global__ void __launch_bounds__(PLAIN8_THREADS) fitq_plain8_refit_reduce_kerne
   }
 }
 
-// 1 CTA = 1 tile (256 threads = 256 elements) for matrix m, tile (ti, tj)
+// 1 CTA = 16x16 tile (256 threads) for matrix m, tile (ti, tj): coalesced read of flipped u8 [M, n_out, n_in],
+// coalesced write of FITQ 2.0 raw row-major q_u8_out [M, n_out, n_in] and transposed weight_q_out [M, n_in, n_out].
 __global__ void __launch_bounds__(256) fitq_plain8_finalize_tile_kernel(
     const uint8_t* __restrict__ u8,
     const float* __restrict__ s,
     float* __restrict__ weight_q_out,
-    uint8_t* __restrict__ trellis_u8_out,
+    uint8_t* __restrict__ q_u8_out,
     int tk,
     int tn) {
-  const int p = threadIdx.x;
+  __shared__ uint8_t smem_u8[16][17];
+  __shared__ float smem_q[16][17];
+
+  const int tid = threadIdx.x;
+  const int ty = tid >> 4;  // 0..15
+  const int tx = tid & 15;  // 0..15
   const int tile_idx = blockIdx.x;
   const int m = blockIdx.y;
   const int n_in = tk * 16;
   const int n_out = tn * 16;
   const int ti = tile_idx / tn;
   const int tj = tile_idx - ti * tn;
+  const int k_base = ti * 16;
+  const int n_base = tj * 16;
 
-  const int row_in_tile = (((p >> 1) & 1) << 3) | (((p >> 3) & 3) << 1) | (p & 1);
-  const int col_in_tile = (((p >> 2) & 1) << 3) | (p >> 5);
-  const int k_idx = ti * 16 + row_in_tile;
-  const int n_idx = tj * 16 + col_in_tile;
-  const int src_col = (n_in - 1) - k_idx;
-
+  // Coalesced load along reversed input column: src_col = (n_in - 16 - k_base) + tx -> dk = 15 - tx.
+  const int n_idx = n_base + ty;
+  const int src_col = (n_in - 16 - k_base) + tx;
   const uint8_t u_val = __ldg(&u8[((size_t)m * (size_t)n_out + (size_t)n_idx) * (size_t)n_in + (size_t)src_col]);
   const float sr = __ldg(&s[(size_t)m * (size_t)n_out + (size_t)n_idx]);
   const float q_val = __fmul_rn(sr, __fsub_rn((float)u_val, 128.0f));
 
-  trellis_u8_out[((size_t)m * (size_t)(tk * tn) + (size_t)tile_idx) * 256u + (size_t)p] = u_val;
-  weight_q_out[((size_t)m * (size_t)n_in + (size_t)k_idx) * (size_t)n_out + (size_t)n_idx] = q_val;
+  const int dk = 15 - tx;
+  smem_u8[ty][dk] = u_val;
+  smem_q[dk][ty] = q_val;
+  __syncthreads();
+
+  q_u8_out[((size_t)m * (size_t)n_out + (size_t)(n_base + ty)) * (size_t)n_in + (size_t)(k_base + tx)] = smem_u8[ty][tx];
+  weight_q_out[((size_t)m * (size_t)n_in + (size_t)(k_base + ty)) * (size_t)n_out + (size_t)(n_base + tx)] = smem_q[ty][tx];
 }
 
 }  // namespace
@@ -499,7 +509,7 @@ void fitq_plain8_finalize_tile(
     at::Tensor u8,
     at::Tensor s,
     at::Tensor weight_q_out,
-    at::Tensor trellis_out) {
+    at::Tensor q_out) {
   TORCH_CHECK(u8.is_cuda() && u8.scalar_type() == at::kByte && u8.dim() == 3 && u8.is_contiguous(),
               "fitq_plain8_finalize_tile: u8 must be contiguous CUDA uint8 [M, n_out, n_in]");
   const int64_t M = u8.size(0), n_out = u8.size(1), n_in = u8.size(2);
@@ -512,19 +522,18 @@ void fitq_plain8_finalize_tile(
                   && weight_q_out.is_contiguous() && weight_q_out.dim() == 3
                   && weight_q_out.size(0) == M && weight_q_out.size(1) == n_in && weight_q_out.size(2) == n_out,
               "fitq_plain8_finalize_tile: bad weight_q_out");
+  TORCH_CHECK(q_out.device() == u8.device() && q_out.scalar_type() == at::kByte
+                  && q_out.is_contiguous() && q_out.dim() == 3
+                  && q_out.size(0) == M && q_out.size(1) == n_out && q_out.size(2) == n_in,
+              "fitq_plain8_finalize_tile: bad q_out");
   const int64_t tk = n_in / 16, tn = n_out / 16;
-  TORCH_CHECK(trellis_out.device() == u8.device() && trellis_out.scalar_type() == at::kShort
-                  && trellis_out.is_contiguous() && trellis_out.dim() == 4
-                  && trellis_out.size(0) == M && trellis_out.size(1) == tk && trellis_out.size(2) == tn
-                  && trellis_out.size(3) == 128,
-              "fitq_plain8_finalize_tile: bad trellis_out");
   const at::cuda::OptionalCUDAGuard guard(u8.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const dim3 grid((unsigned)(tk * tn), (unsigned)M, 1u);
   fitq_plain8_finalize_tile_kernel<<<grid, 256, 0, stream>>>(
       u8.data_ptr<uint8_t>(), s.data_ptr<float>(),
       weight_q_out.data_ptr<float>(),
-      reinterpret_cast<uint8_t*>(trellis_out.data_ptr<int16_t>()),
+      q_out.data_ptr<uint8_t>(),
       (int)tk, (int)tn);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

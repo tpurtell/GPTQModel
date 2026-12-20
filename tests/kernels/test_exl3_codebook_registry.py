@@ -226,6 +226,8 @@ def test_plugin_codebook_owns_quantize_reconstruct_and_extra_tensors(monkeypatch
 
     monkeypatch.setattr(quantize, "exl3_cpu_offload_scratch_bytes", lambda *a, **kw: 0)
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: torch.cuda.current_stream(device))
+    monkeypatch.setattr(quantize, "_checkout_quant_stream", lambda device: _FakeStream())
+    monkeypatch.setattr(quantize, "_checkin_quant_stream", lambda device, stream: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: _FakeStream())
     weight = torch.zeros(16, 16)

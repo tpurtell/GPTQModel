@@ -138,9 +138,8 @@ def test_rotated_matrix_value_arithmetic(code):
     got = F.reconstruct_rotated(trellis, srow, code)
     assert torch.equal(got.view(torch.int32), rotated.view(torch.int32))
     unit = np.float32(_f32(code.unit_bits))
-    for p in range(0, 256, 7):                                   # docs/exl3-fitq-layout.md 3.1 and 4
-        b, a, qq, nn, m = p >> 5, (p >> 3) & 3, (p >> 2) & 1, (p >> 1) & 1, p & 1
-        row, col = 16 + 8 * nn + 2 * a + m, 16 * 3 + 8 * qq + b
+    for p in range(0, 256, 7):                                   # FITQ 2.0 row-major p = 16*n + k
+        row, col = 16 + (p & 15), 16 * 3 + (p >> 4)
         want = np.float32(np.float32(np.float32(int(q[1, 3, p])) - np.float32(code.centre)) * unit) * np.float32(float(srow[col]))
         assert float(got[row, col]) == float(want)
 

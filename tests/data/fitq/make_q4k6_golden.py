@@ -58,7 +58,7 @@ def main():
     words[0, 0] = torch.tensor(xorshift(code.words))
     words[0, 1], words[0, 2] = 0, F.M32
     words[0, 3] = torch.tensor(extreme_words(code))
-    trellis = F._words_to_trellis(F.interleave_words(words, code))
+    trellis = F._words_to_trellis(words)
     srow = torch.rand(128, generator=g) * 0.05 + 1e-3
     q = F.decode_tiles(trellis, code)
     gold = {"code": code.name, "marker": code.code_id, "centre": code.centre, "unit_f32_hex": f"{code.unit_bits:08X}",

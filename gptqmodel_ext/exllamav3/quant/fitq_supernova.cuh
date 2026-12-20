@@ -44,11 +44,11 @@ enum SnScreenKind : int {
 };
 
 enum SnPackMode : int {
-  SN_PACK_NONE   = 0,  // states_out only (or b_q + states_out)
-  SN_PACK_MC2    = 1,  // 32 u32/tile interleaved [C[j], F[j]] (fq4)
-  SN_PACK_MC4    = 2,  // 48 u32/tile interleaved [C[j], F[2j], F[2j+1]] (fq6)
-  SN_PACK_Q0     = 3,  // 16 u32/tile C[0..15] (fq2)
-  SN_PACK_STREAM = 4,  // 2*kS_c + 8*f_bits u32/tile stream order (fq3p5, fq5)
+  SN_PACK_NONE    = 0,  // states_out only (or b_q + states_out)
+  SN_PACK_PLANAR2 = 1,  // 32 u32/tile FITQ 2.0 planar [C[0..15], F[0..15]] (fq4)
+  SN_PACK_PLANAR4 = 2,  // 48 u32/tile FITQ 2.0 planar [C[0..15], F[0..31]] (fq6)
+  SN_PACK_Q0      = 3,  // 16 u32/tile C[0..15] (fq2)
+  SN_PACK_STREAM  = 4,  // 2*kS_c + 8*f_bits u32/tile stream order (fq3, fq3p5, fq5)
 };
 
 static __device__ const uint8_t sn_n_q2[32] = {
@@ -412,9 +412,11 @@ __device__ __forceinline__ int sn_dp4a_eval(
   }
 }
 
+// FITQ 2.0 row-major in-tile order: p = 16 * n_in_tile + k_in_tile.
+// Inside a [16, out_dim] LDLQ block (rows = K, cols = N), row = p & 15, out_col = b * 16 + (p >> 4).
 __device__ __forceinline__ size_t sn_block_index(int out_dim, int b, int p, int& out_col) {
-  const int row = (((p >> 1) & 1) << 3) | (((p >> 3) & 3) << 1) | (p & 1);
-  out_col = b * 16 + ((((p >> 2) & 1) << 3) | (p >> 5));
+  const int row = p & 15;
+  out_col = b * 16 + (p >> 4);
   return (size_t)row * (size_t)out_dim + (size_t)out_col;
 }
 
@@ -2886,9 +2888,9 @@ __device__ __noinline__ void close_and_trace_sn(const SnIO& io) {
     if (io.states_out != nullptr) {
       io.states_out[(size_t)b * 64u + (size_t)t] = (int64_t)((uint64_t)sv | (f_pack << 32));
     }
-    if constexpr (PACK_MODE == SN_PACK_MC2 || PACK_MODE == SN_PACK_MC4 || PACK_MODE == SN_PACK_Q0) {
+    if constexpr (PACK_MODE == SN_PACK_PLANAR2 || PACK_MODE == SN_PACK_PLANAR4 || PACK_MODE == SN_PACK_Q0) {
       if ((t & 3) == 3) x_smem[t >> 2] = sv;
-      if constexpr (PACK_MODE == SN_PACK_MC2 || PACK_MODE == SN_PACK_MC4) f_plan[t] = fp_bytes;
+      if constexpr (PACK_MODE == SN_PACK_PLANAR2 || PACK_MODE == SN_PACK_PLANAR4) f_plan[t] = fp_bytes;
     } else if constexpr (PACK_MODE == SN_PACK_STREAM) {
       sym_tx[t] = (uint16_t)(sv & MASK_SYM);
       f_plan[t] = fp_bytes;
@@ -2900,36 +2902,39 @@ __device__ __noinline__ void close_and_trace_sn(const SnIO& io) {
   }
   __syncthreads();
 
-  if constexpr (PACK_MODE == SN_PACK_MC2) {
+  if constexpr (PACK_MODE == SN_PACK_PLANAR2) {
     if (tid < 16) {
       const int j = tid;
       const uint32_t cj = x_smem[j];
       const uint32_t fj = f_plan[4 * j + 0] | (f_plan[4 * j + 1] << 2) | (f_plan[4 * j + 2] << 4) | (f_plan[4 * j + 3] << 6);
       if (io.trellis_u32_out != nullptr) {
-        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 32u + (size_t)(2 * j);
-        tp[0] = cj; tp[1] = fj;
+        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 32u;
+        tp[j] = cj;
+        tp[16 + j] = fj;
       }
       if (io.words_out != nullptr) {
-        int64_t* const wp = io.words_out + (size_t)b * 32u + (size_t)(2 * j);
-        wp[0] = (int64_t)(unsigned long long)cj;
-        wp[1] = (int64_t)(unsigned long long)fj;
+        int64_t* const wp = io.words_out + (size_t)b * 32u;
+        wp[j] = (int64_t)(unsigned long long)cj;
+        wp[16 + j] = (int64_t)(unsigned long long)fj;
       }
     }
-  } else if constexpr (PACK_MODE == SN_PACK_MC4) {
+  } else if constexpr (PACK_MODE == SN_PACK_PLANAR4) {
     if (tid < 16) {
       const int j = tid;
       const uint32_t cj = x_smem[j];
       const uint32_t fj0 = f_plan[4 * j + 0] | (f_plan[4 * j + 1] << 4);
       const uint32_t fj1 = f_plan[4 * j + 2] | (f_plan[4 * j + 3] << 4);
       if (io.trellis_u32_out != nullptr) {
-        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 48u + (size_t)(3 * j);
-        tp[0] = cj; tp[1] = fj0; tp[2] = fj1;
+        uint32_t* const tp = io.trellis_u32_out + (size_t)b * 48u;
+        tp[j] = cj;
+        tp[16 + 2 * j] = fj0;
+        tp[16 + 2 * j + 1] = fj1;
       }
       if (io.words_out != nullptr) {
-        int64_t* const wp = io.words_out + (size_t)b * 48u + (size_t)(3 * j);
-        wp[0] = (int64_t)(unsigned long long)cj;
-        wp[1] = (int64_t)(unsigned long long)fj0;
-        wp[2] = (int64_t)(unsigned long long)fj1;
+        int64_t* const wp = io.words_out + (size_t)b * 48u;
+        wp[j] = (int64_t)(unsigned long long)cj;
+        wp[16 + 2 * j] = (int64_t)(unsigned long long)fj0;
+        wp[16 + 2 * j + 1] = (int64_t)(unsigned long long)fj1;
       }
     }
   } else if constexpr (PACK_MODE == SN_PACK_Q0) {

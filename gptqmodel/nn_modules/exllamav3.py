@@ -221,15 +221,19 @@ class ExllamaV3Linear(nn.Module):
     def _stored_features(self) -> tuple[int, int]:
         """Infer storage geometry; architecture dimensions remain logical."""
         trellis = getattr(self, "trellis", None)
-        if trellis is None or trellis.ndim != 3:
+        fitq = stored_codebook(self).marker_suffix == "fitq"
+        if fitq and trellis is not None and trellis.ndim == 2 and trellis.dtype == torch.uint8:
+            outputs, inputs = int(trellis.shape[0]), int(trellis.shape[1])
+        elif trellis is not None and trellis.ndim == 3:
+            inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
+        else:
             raise ValueError(f"EXL3 module `{self.name}` has invalid trellis geometry")
-        inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
         padded_outputs = ((self.out_features + 127) // 128) * 128
         if (inputs != self.in_features or outputs not in (self.out_features, padded_outputs)
                 or outputs < self.out_features):
             raise ValueError(f"EXL3 module `{self.name}` storage differs from logical dimensions")
         # FITQ sign records are [width / R, R] (they carry the rotation block width R); the classic ones are flat.
-        flat = stored_codebook(self).marker_suffix != "fitq"
+        flat = not fitq
         for suffix, expected in (("suh", inputs), ("svh", outputs)):
             scale = getattr(self, suffix, None)
             if scale is not None and (scale.numel() != expected or scale.ndim != (1 if flat else 2)):

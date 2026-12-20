@@ -1,11 +1,13 @@
-# MC-FITQ: FITQ codes in the EXL3 / MC tensor layout
+# FITQ 2.0 layout in GPT-QModel EXL3
 
-This is the exact storage and decode contract for the FITQ codes of the EXL3 quantizer (`fitq_fq2`, `fitq_q3k2p5`,
-`fitq_fq3`, `fitq_q2k3p5`, `fitq_t4`, `fitq_q3k4p5`, `fitq_q3k5`, `fitq_q3k5p5`, `fitq_q4k6`, `fitq_plain8`). It is normative
-for the quantizer in this repository and for any engine that reads its output. The reference implementation is
-`gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py` (`decode_tiles`, `reconstruct_rotated`; the codes of sections 3.6
-and 3.7 in `fitq_stream.py`); golden tiles are in `tests/data/fitq/mc_fitq_golden.json` (t4, plain8),
-`tests/data/fitq/mc_fitq_q4k6_golden.json` (q4k6) and `tests/data/fitq/mc_<code>_golden.json` (sections 3.6 and 3.7).
+This is the exact storage and decode contract for the FITQ 2.0 codes in GPT-QModel (`fitq_fq2`, `fitq_q3k2p5`,
+`fitq_fq3`, `fitq_q2k3p5`, `fitq_t4`, `fitq_q3k4p5`, `fitq_q3k5`, `fitq_q3k5p5`, `fitq_q4k6`, `fitq_plain8`,
+corresponding to FITQ 2.0's `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5`, `fq5p5`, `fq6`, `plain8`).
+The reference implementations are `gptqmodel/exllamav3/modules/quant/exl3_lib/fitq.py` (`decode_tiles`,
+`reconstruct_rotated`; stream-order search in `fitq_stream.py`) and the FITQ 2.0 native encoder/decoder/container
+writer `gptqmodel/exllamav3/modules/quant/exl3_lib/fitq2.py`. Golden tiles are in
+`tests/data/fitq/mc_fitq_golden.json` (t4, plain8), `tests/data/fitq/mc_fitq_q4k6_golden.json` (q4k6), and
+`tests/data/fitq/mc_<code>_golden.json` (sections 3.6 and 3.7).
 
 One codebook of the EXL3 codebook registry, `fitq` (`exl3_lib/codebooks/fitq.py`), reads and writes these tensors:
 
@@ -22,7 +24,9 @@ value arithmetic (§6.7), `plain8` (§5.2) and the FITQ 2.0 codes and units (`FO
 definitions of `fitq_q4k6` (its value function, `3*c + 4*f`, centre and unit), `fitq_q2k3p5` (its 24-bit window with
 6 coarse bits per step, value function, `c + 4*f`, centre and unit) and the codes of section 3.7 are FITQ's too, under
 the same license.
-FITQ's `.fitq` container, its row-major tile order and its large input Hadamard blocks are **not** used.
+FITQ 2.0's native row-major tile order (`p = 16*n + k`), planar coarse/fine streams for all 9 trellis codes,
+raw row-major `uint8 [out, in]` `plain8`, and `fitq_manifest.json` + 256B/16KiB-aligned safetensors container
+format are all supported directly (`fitq2.py`).
 
 ## 1. What stays the same as an MCG / MUL1 EXL3 tensor
 
@@ -31,7 +35,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
-| `<name>.trellis` | int16 | `[in/16, out/16, 16*K]` | same shape, same tile order; `K` is the code's rate (section 2.1); a tile is `32*K` bytes (`fitq_q3k2p5`: 40 int16 = 80 bytes; `fitq_q2k3p5`: 56 int16 = 112 bytes) |
+| `<name>.trellis` | int16 (trellis) or uint8 (`plain8`) | `[in/16, out/16, 16*K]` (trellis) or `[out, in]` (`plain8`) | input-major 16x16 tiles for `fq2`..`fq6` (planar coarse then fine u32 words viewed as int16); raw row-major `uint8 [out, in]` for `plain8` |
 | `<name>.suh` | fp16 | `[in/R_in, R_in]` | input signs, `+1.0` or `-1.0`: FITQ stores no per-channel input scales; the row length is the input rotation block `R_in` |
 | `<name>.svh` | fp16 | `[out/R_out, R_out]` | output signs, `+1.0` or `-1.0`; exactly `0.0` for an all-zero (or padded) output channel; the row length is the output rotation block `R_out` |
 
@@ -60,7 +64,7 @@ For a linear `<name>` with `in` input features and `out` stored output features 
 
 | tensor | dtype | shape | notes |
 |---|---|---|---|
-| `<name>.fitq` | int32 | `[]` (scalar) | codebook marker, the analogue of `.mcg` / `.mul1`. Value = the **code id** (section 2.1). `trellis.shape[-1]` must equal `16*K` of that code. |
+| `<name>.fitq` | int32 | `[]` (scalar) | codebook marker, the analogue of `.mcg` / `.mul1`. Value = the **code id** (section 2.1). `trellis.shape[-1]` must equal `16*K` of that code for trellis codes (`fq2`..`fq6`), or raw row-major `uint8 [out, in]` for `fitq_plain8`. |
 | `<name>.fitq_srow` | fp32 | `[out]` | FITQ `s_row`: one scale per output feature, **in the rotated basis** (it multiplies `Wr`, before the output Hadamard and `svh`). IEEE-754 FP32, a finite normal value `>= 2^-126` for every entry: FITQ 2.0 stores every linear matrix's `s_row` in FP32 (`FORMAT_2_DEV.md` §1.2 rule 9), and every encode writes it so. Readers also take fp16 `[out]`, finite and `> 0`: the packages encoded before FITQ 2.0 (CuteAFD `fitq_format` 2), which decode with that value converted exactly to fp32. |
 
 - A tensor carries exactly one of `.mcg`, `.mul1`, `.fitq` (none = 3INST).
@@ -85,7 +89,7 @@ its **code id**:
 | `fitq_q3k5` | fq5 | 5 | 8 | 80 | 40 | 1035 |
 | `fitq_q3k5p5` | fq5p5 | 5.5 | 6 | 88 | 44 | 10355 |
 | `fitq_q4k6` | fq6 | 6 | - | 96 | 48 | 1046 |
-| `fitq_plain8` | plain8 | 8 | - | 128 | 64 | 8 |
+| `fitq_plain8` | plain8 | 8 | - | raw `u8 [out, in]` | - | 8 |
 
 - `fitq_t4` and `fitq_plain8` have the code id `K`. `fitq_fq2` and `fitq_fq3` have `2000 + 10*K`. The other ids are
   `1000 + 10*v + K` for value function Qv (sections 3.2, 3.6 and 3.7); a half width writes the digits of `K` without
@@ -109,7 +113,7 @@ flowchart TD
     D -- no --> X
     D -- yes --> E{"declared is None or equals the marker's code?"}
     E -- no --> X
-    E -- yes --> F{"trellis width == code tile width?"}
+    E -- yes --> F{"trellis layout matches code<br/>(int16 [in/16, out/16, 16*K] or u8 [out, in] for plain8)?"}
     F -- no --> X
     C -- "no (meta, metadata only)" --> G{"exactly one code with this width<br/>and the declared name?"}
     G -- no --> X
@@ -126,34 +130,28 @@ A tile is read as little-endian u32 words `T[0 .. 8*K-1]`, the same view the MCG
 (`T[w] = u16(trellis[.., 2w]) | u16(trellis[.., 2w+1]) << 16`; byte `b` of the tile is bits `8*(b%4) ..` of
 `T[b/4]`).
 
-### 3.1 Value order inside a tile (all codes)
+### 3.1 Value order inside a tile (all trellis codes)
 
-A tile holds 256 values `q[p]`, `p = 0 .. 255`, in the **tensor-core order** MCG / MUL1 already use
-(`tensor_core_perm`). Value `p` is the weight at input row `r` and output column `c` of the tile:
+A tile holds 256 values `q[p]`, `p = 0 .. 255`, in **FITQ 2.0 row-major order** over `[N, K]` (`p = 16 * c + r`,
+matching `FORMAT_2_DEV.md`). Value `p` is the weight at input row `r` and output column `c` of the `[16, 16]` tile:
 
-    b  = p >> 5          (0..7)
-    a  = (p >> 3) & 3    (0..3)
-    qq = (p >> 2) & 1
-    nn = (p >> 1) & 1
-    m  = p & 1
-    r = 8*nn + 2*a + m       input feature  16*ti + r
-    c = 8*qq + b             output feature 16*tj + c
+    r = p & 15           input feature  16*ti + r
+    c = p >> 4           output feature 16*tj + c
 
-So lane `l = p >> 3` (0..31) holds the 8 values `p = 8l .. 8l+7`, the same fragment a lane holds for MCG / MUL1.
-A FITQ step `t` (4 values `p = 4t .. 4t+3`, `t = 0 .. 63`) is the four input rows `{2a, 2a+1, 2a+8, 2a+9}` of one
-output column; lane `l` holds steps `2l` and `2l+1`.
+A FITQ step `t` (4 values `p = 4t .. 4t+3`, `t = 0 .. 63`) is the four consecutive input features
+`{4*(t & 3) .. 4*(t & 3) + 3}` of one output column `c = t >> 2`.
 
-### 3.2 `fitq_t4` (K = 4, 32 words) and `fitq_q4k6` (K = 6, 48 words)
+### 3.2 `fitq_t4` (`fq4`, K = 4, 32 words) and `fitq_q4k6` (`fq6`, K = 6, 48 words)
 
-The tile is one FITQ split-trellis stream (`FORMAT.md` §6.3) of 64 steps: 16 coarse words `C[0..15]` and
-`W_f` fine words `F[..]` (`t4`: 16, `q4k6`: 32). FITQ stores `C` then `F`. **We store them interleaved per group of
-four steps** (a whole-word permutation, nothing else changes):
+The tile is one FITQ 2.0 split-trellis stream (`FORMAT_2_DEV.md` §3) of 64 steps, stored in **planar order**
+(all coarse words followed by all fine words, identical to the stream codes of sections 3.6 and 3.7):
 
-    fitq_t4:   T[2j]   = C[j]      T[2j+1] = F[j]                             j = 0 .. 15
-    fitq_q4k6: T[3j]   = C[j]      T[3j+1] = F[2j]      T[3j+2] = F[2j+1]     j = 0 .. 15
+    fitq_t4   (fq4): T[0..15] = C[0..15],  T[16..31] = F[0..15]
+    fitq_q4k6 (fq6): T[0..15] = C[0..15],  T[16..47] = F[0..31]
 
-Group `j` is steps `4j .. 4j+3` = values `p = 16j .. 16j+15` = lanes `2j` and `2j+1`. A group needs only its own
-words plus the previous group's coarse word `C[(j-1) & 15]` (tail-biting: group 0 uses `C[15]`).
+Group `j = 0 .. 15` is steps `4j .. 4j+3` = values `p = 16j .. 16j+15` (output row `j` of the 16x16 tile). A group
+needs only `C[j]`, the previous group's coarse word `C[(j-1) & 15]` (tail-biting: group 0 uses `C[15]`), and its
+fine word(s) `F[j]` (`fq4`) or `F[2j], F[2j+1]` (`fq6`).
 
 **Coarse state.** The coarse stream is `C[0], C[1], ...` read most significant bit first (stream bit `x` is bit
 `31 - (x % 32)` of `C[x / 32]`), 8 bits per step, circular over 512 bits. Step `t` uses the 32-bit window ending
@@ -179,8 +177,8 @@ oldest in the top byte.
 
 **Fine word** (uncoded, planar, one byte lane per value):
 
-    fitq_t4:   f = (F[j] >> (2*i)) & 0x03030303                    F[j] = T[2j+1]
-    fitq_q4k6: f = (F[2j + (i >> 1)] >> (4*(i & 1))) & 0x0F0F0F0F  F[2j + h] = T[3j+1+h]
+    fitq_t4:   f = (F[j] >> (2*i)) & 0x03030303                    F[j] = T[16 + j]
+    fitq_q4k6: f = (F[2j + (i >> 1)] >> (4*(i & 1))) & 0x0F0F0F0F  F[2j + h] = T[16 + 2j + h]
 
 **Value word and values:**
 
@@ -188,17 +186,14 @@ oldest in the top byte.
     fitq_q4k6: r = 3*c + 4*f       q range 0 .. 240    centre 120       unit = fp32 0x3D116618 (0.03549775)
     q[4t + v] = (r >> (8*v)) & 0xFF        v = 0 .. 3
 
-No byte lane carries into its neighbour. Every bit pattern of a tile is a legal stream.
+No byte lane carries into its neighbour. Every bit pattern of a tile is a legal stream. Both word layout and
+in-tile value order (`p = 16*n + k`) match FITQ 2.0 (`FORMAT_2_DEV.md`) bit-for-bit with zero transcoding.
 
-Un-interleaving the words (`C` then `F`) gives exactly a FITQ `t4` tile stream (for `q4k6` the same stream with 32
-fine words and the Q4 value function), and `q[0..255]` is then exactly what FITQ's normative C decoder (`decode_tile`,
-`FORMAT.md` §6.6) returns for it. Only the meaning of index `p` differs (section 3.1 instead of FITQ's row-major order).
+### 3.4 `fitq_plain8` (`plain8`, K = 8, raw row-major `uint8 [out, in]`)
 
-### 3.4 `fitq_plain8` (K = 8, 64 words = 256 bytes)
-
-Byte `p` of the tile (little-endian: bits `8*(p%4) .. 8*(p%4)+7` of `T[p/4]`) is the unsigned byte `u[p]` of value
-`p` (section 3.1 order). `q = u - 128`, so `q` is in `-128 .. 127`; the quantizer only writes `u` in `1 .. 255`.
-Lane `l` holds bytes `8l .. 8l+7` = words `T[2l], T[2l+1]`. There is no trellis and no state.
+`fitq_plain8` is stored directly in FITQ 2.0's raw row-major `uint8 [out, in]` representation (`q[n, k] = u`),
+with no 16x16 tiling. `q = u - 128` is in `-128 .. 127`; the quantizer writes `u` in `1 .. 255` (`128` on exact
+zero rows). There is no trellis and no state.
 
 ### 3.6 `fitq_q2k3p5` (K = 3.5, 28 words)
 

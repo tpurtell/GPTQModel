@@ -93,10 +93,10 @@ __device__ __forceinline__ void record_tile_status(const KernelIO& io, int b, in
   }
 }
 
-// Index in a [16, out_dim] block of value p of tile b (docs/exl3-fitq-layout.md section 3.1), and its output column.
+// Index in a [16, out_dim] block of value p of tile b (FITQ 2.0 row-major: p = 16*n + k), and its output column.
 __device__ __forceinline__ size_t block_index(const KernelIO& io, int b, int p, int& out_col) {
-  const int row = (((p >> 1) & 1) << 3) | (((p >> 3) & 3) << 1) | (p & 1);
-  out_col = b * 16 + ((((p >> 2) & 1) << 3) | (p >> 5));
+  const int row = p & 15;
+  out_col = b * 16 + (p >> 4);
   return (size_t)row * (size_t)io.out_dim + (size_t)out_col;
 }
 

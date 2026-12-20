@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# FITQ codes as an EXL3 codebook, packed in the MC / EXL3 tensor layout: the split codes t4 (the Q3 value function with 2
-# fine bits) and q4k6 (the Q4 value function with 4 fine bits), the stream-order split codes fq2, q3k2p5, fq3, q2k3p5,
-# q3k4p5, q3k5 and q3k5p5 (fitq_stream.py) and plain8. Every code decodes by its `fitq` marker, the code id.
+# FITQ 2.0 codes as an EXL3 codebook, packed in FITQ 2.0 native layout (input-major 16x16 tiles with row-major
+# in-tile placement p = 16*n + k, planar coarse/fine word streams for all 9 trellis codes, and raw row-major
+# uint8 [N, K] for plain8): fq2, q3k2p5 (fq2p5), fq3, q2k3p5 (fq3p5), t4 (fq4), q3k4p5 (fq4p5), q3k5 (fq5),
+# q3k5p5 (fq5p5), q4k6 (fq6), and plain8. Every code decodes by its `fitq` marker, the code id.
 #
 # The code math (split-trellis value functions, value arithmetic, plain8 rounding and row-scale refit, tail-biting
 # two-pass beam rules) is ported from FITQ, https://github.com/Morrowmake/fitq (Apache-2.0, Copyright 2026 Morrowmake):
@@ -114,7 +115,7 @@ CODES_BY_ID = {code.code_id: code for code in (FQ2, Q3K2P5, FQ3, Q2K3P5, T4, Q3K
 # The codes the `fitq` codebook encodes, by MC width key (bits per weight).
 FITQP_CODES = {2: FQ2, 2.5: Q3K2P5, 3: FQ3, 3.5: Q2K3P5, 4: T4, 4.5: Q3K4P5, 5: Q3K5, 5.5: Q3K5P5, 6: Q4K6,
                8: PLAIN8}
-TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values())
+TILE_WIDTHS = frozenset(code.tile_width for code in CODES_BY_ID.values() if code is not PLAIN8)
 
 
 def width_key(bits) -> int | float:
@@ -195,26 +196,8 @@ def states_to_fitq_words(states: torch.Tensor, code: SplitCode) -> torch.Tensor:
     return torch.cat([coarse, fine], dim=-1)
 
 
-def interleave_words(words: torch.Tensor, code: SplitCode) -> torch.Tensor:
-    """FITQ stream order (C[0..15], F[..]) -> MC tile order of the split codes (docs/exl3-fitq-layout.md 3.2)."""
-    c, f = words[..., :16], words[..., 16:]
-    if code.bits == 4:
-        return torch.stack([c, f], dim=-1).reshape(*words.shape[:-1], 32)
-    f2 = f.reshape(*words.shape[:-1], 16, 2)
-    return torch.cat([c.unsqueeze(-1), f2], dim=-1).reshape(*words.shape[:-1], 48)
-
-
-def deinterleave_words(tile: torch.Tensor, code: SplitCode) -> torch.Tensor:
-    """MC tile order -> FITQ stream order."""
-    if code.bits == 4:
-        g = tile.reshape(*tile.shape[:-1], 16, 2)
-        return torch.cat([g[..., 0], g[..., 1]], dim=-1)
-    g = tile.reshape(*tile.shape[:-1], 16, 3)
-    return torch.cat([g[..., 0], g[..., 1:].reshape(*tile.shape[:-1], 32)], dim=-1)
-
-
 def decode_fitq_words(words: torch.Tensor, code: SplitCode) -> torch.Tensor:
-    """FITQ reference decode (FORMAT.md 6.6 decode_tile) of stream words [..., W] -> q u8 [..., 256]."""
+    """FITQ 2.0 reference decode (FORMAT.md 6.6 / FORMAT_2_DEV.md) of planar stream words [..., W] -> q u8 [..., 256]."""
     w = words.to(torch.int64) & M32
     c, wf = w[..., :16], w[..., 16:]
     prev = torch.roll(c, 1, dims=-1)
@@ -233,9 +216,10 @@ def decode_fitq_words(words: torch.Tensor, code: SplitCode) -> torch.Tensor:
 
 
 def _trellis_to_words(trellis: torch.Tensor) -> torch.Tensor:
-    """int16 [..., 16K] -> little-endian u32 words [..., 8K] as int64."""
-    t = trellis.contiguous().view(torch.int32).to(torch.int64) & M32
-    return t
+    """int16 [..., 16K] or int32/uint32 [..., 8K] -> little-endian u32 words [..., 8K] as int64."""
+    if trellis.dtype in (torch.int32, torch.uint32):
+        return trellis.contiguous().to(torch.int64) & M32
+    return trellis.contiguous().view(torch.int32).to(torch.int64) & M32
 
 
 def _words_to_trellis(words: torch.Tensor) -> torch.Tensor:
@@ -246,35 +230,37 @@ def _words_to_trellis(words: torch.Tensor) -> torch.Tensor:
 
 
 def decode_tiles(trellis: torch.Tensor, code) -> torch.Tensor:
-    """Packed MC-FITQ tiles int16 [..., 16K] of `code` -> 256 integer codes per tile (int16) in tensor-core order:
-    q in 0 .. 2 * centre (0..45 for fq2, 0..240 for q4k6), or u - 128 in -128..127 (plain8). A stored tensor names its
-    code by its marker (`validate_fitq_tensors`)."""
-    if int(trellis.shape[-1]) != code.tile_width:
-        raise ValueError(f"{code.name} tiles are {code.tile_width} int16 wide, not {int(trellis.shape[-1])}")
+    """Packed FITQ 2.0 tiles int16 [..., 2*W] (or u32/i32 [..., W]) of `code` -> 256 integer codes per tile
+    (int16) in FITQ 2.0 row-major order (p = 16*n + k): q in 0 .. 2 * centre (0..45 for fq2, 0..240 for q4k6),
+    or u - 128 in -128..127 (plain8 from raw row-major uint8 [N, K])."""
     if code is PLAIN8:
-        u = trellis.contiguous().view(torch.uint8)
-        return u.to(torch.int16) - 128
+        if trellis.dtype != torch.uint8 or trellis.ndim != 2 or trellis.shape[0] % 16 or trellis.shape[1] % 16:
+            raise ValueError(f"fitq_plain8 expects raw row-major uint8 [N, K] with 16-aligned dims, "
+                             f"got {trellis.dtype} {tuple(trellis.shape)}")
+        return _tile(trellis.T.to(torch.int16) - 128)
+    expected = code.words if trellis.dtype in (torch.int32, torch.uint32) else code.tile_width
+    if int(trellis.shape[-1]) != expected:
+        raise ValueError(f"{code.name} tiles are {expected} wide for {trellis.dtype}, not {int(trellis.shape[-1])}")
     if isinstance(code, StreamCode):
         return fitq_stream.decode_words(_trellis_to_words(trellis), code).to(torch.int16)
-    words = deinterleave_words(_trellis_to_words(trellis), code)
-    return decode_fitq_words(words, code).to(torch.int16)
+    return decode_fitq_words(_trellis_to_words(trellis), code).to(torch.int16)
 
 
 def _untile(tiles: torch.Tensor) -> torch.Tensor:
-    """[tk, tn, 256] in tensor-core order -> [tk*16, tn*16]."""
+    """[tk, tn, 256] in FITQ 2.0 row-major order (p = 16*n + k) -> [tk*16, tn*16]."""
     tk, tn = tiles.shape[:2]
-    return tiles.reshape(tk, tn, 8, 4, 2, 2, 2).permute(0, 5, 3, 6, 1, 4, 2).reshape(tk * 16, tn * 16)
+    return tiles.reshape(tk, tn, 16, 16).permute(0, 3, 1, 2).reshape(tk * 16, tn * 16)
 
 
 def _tile(rows: torch.Tensor) -> torch.Tensor:
-    """[tk*16, tn*16] -> [tk, tn, 256] in tensor-core order (same map as quantize.tile_core_permute)."""
+    """[tk*16, tn*16] -> [tk, tn, 256] in FITQ 2.0 row-major order (p = 16*n + k)."""
     k, n = rows.shape
     tk, tn = k // 16, n // 16
-    return rows.reshape(tk, 2, 4, 2, tn, 2, 8).permute(0, 4, 6, 2, 5, 1, 3).reshape(tk, tn, 256)
+    return rows.reshape(tk, 16, tn, 16).permute(0, 2, 3, 1).reshape(tk, tn, 256)
 
 
 def _cuda_decode_available(trellis: torch.Tensor) -> bool:
-    if not trellis.is_cuda or trellis.dtype != torch.int16 or trellis.ndim != 3:
+    if not trellis.is_cuda or trellis.ndim != 3 or trellis.dtype not in (torch.int16, torch.int32, torch.uint32):
         return False
     from ..... import extension
     from ....ext import exllamav3_runtime_available
@@ -282,24 +268,28 @@ def _cuda_decode_available(trellis: torch.Tensor) -> bool:
 
 
 def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor, code) -> torch.Tensor:
-    """Reference decode of the rotated matrix Wr [in, out] (fp32) from packed tiles of `code` and fitq_srow."""
-    if code is not PLAIN8 and _cuda_decode_available(trellis):
-        if int(trellis.shape[-1]) != code.tile_width:
-            raise ValueError(f"{code.name} tiles are {code.tile_width} int16 wide, not {int(trellis.shape[-1])}")
+    """Reference decode of the rotated matrix Wr [in, out] (fp32) from FITQ 2.0 packed tiles (or plain8 uint8 [out, in])
+    of `code` and fitq_srow."""
+    if code is PLAIN8:
+        if trellis.dtype != torch.uint8 or trellis.ndim != 2:
+            raise ValueError(f"fitq_plain8 expects raw row-major uint8 [N, K], got {trellis.dtype} {tuple(trellis.shape)}")
+        s = srow.to(device=trellis.device, dtype=torch.float32).reshape(1, -1)
+        return (trellis.T.to(torch.float32) - 128.0) * s
+    if _cuda_decode_available(trellis):
+        expected = code.words if trellis.dtype in (torch.int32, torch.uint32) else code.tile_width
+        if int(trellis.shape[-1]) != expected:
+            raise ValueError(f"{code.name} tiles are {expected} wide for {trellis.dtype}, not {int(trellis.shape[-1])}")
         if isinstance(code, StreamCode):
-            layout = 1
             qmode = {"q2": 2, "q3": 3, "q4": 4}[code.coarse]
             L_bits, kS = code.L, code.kS
         else:
-            layout, qmode, L_bits, kS = 2, code.qmode, 32, 8
+            qmode, L_bits, kS = code.qmode, 32, 8
         sr = srow.to(device=trellis.device, dtype=torch.float16 if srow.dtype == torch.float16 else torch.float32).flatten()
         return _ext().fitq_decode_rotated(
-            trellis, sr, layout, qmode, L_bits, kS, code.f_bits, code.sc, code.delta, code.centre, code.unit
+            trellis, sr, 1, qmode, L_bits, kS, code.f_bits, code.sc, code.delta, code.centre, code.unit
         )
     codes = _untile(decode_tiles(trellis, code)).to(torch.float32)
     s = srow.to(device=trellis.device, dtype=torch.float32).reshape(1, -1)
-    if code is PLAIN8:
-        return s * codes
     unit = torch.tensor(code.unit, dtype=torch.float32, device=trellis.device)
     return ((codes - code.centre) * unit) * s
 
@@ -327,7 +317,8 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
     path calls this before decoding. It needs nothing but the tensors, so it holds for any caller:
       - exactly one codebook marker is stored, and it is `fitq`;
       - `fitq` is one int32, a code id of `CODES_BY_ID`; it names the code;
-      - `trellis` is int16 [in/16, out/16, the code's tile width] with 128-aligned in / out;
+      - `trellis` is int16 [in/16, out/16, the code's tile width] (trellis codes) or raw row-major uint8 [out, in]
+        (`fitq_plain8`) with 128-aligned in / out;
       - `suh` is fp16 [in / R_in, R_in] of exactly +-1 (the input signs; FITQ has no input scales), and `svh` fp16
         [out / R_out, R_out] of exactly +-1 or 0: each sign record carries its rotation block width R as its row
         length, a power of two >= 128 (`fitq_rotation`); with `rotation` = (R_in, R_out) given (the matrix record's
@@ -360,9 +351,6 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         fail("tensors are on different devices")
     if marker.dtype != torch.int32 or tuple(marker.shape) not in ((), (1,)):
         fail("`fitq` must be one int32")
-    if trellis.dtype != torch.int16 or trellis.ndim != 3:
-        fail("`trellis` must be int16 [in/16, out/16, tile width]")
-    width = int(trellis.shape[-1])
     if marker.device.type != "meta":
         marker_value = int(marker.reshape(()).item())
         if marker_value not in CODES_BY_ID:
@@ -370,17 +358,35 @@ def validate_fitq_tensors(tensors, *, name: str = "tensor", allow_meta: bool = F
         code = CODES_BY_ID[marker_value]
         if declared is not None and declared != code.name:
             fail(f"`fitq` marker {marker_value} ({code.name}) disagrees with the declared code {declared}")
-        if width != code.tile_width:
-            fail(f"`fitq` marker {marker_value} ({code.name}) has {code.tile_width}-int16 tiles, not {width} "
-                 f"(the trellis tile width)")
+        if code is PLAIN8:
+            if trellis.dtype != torch.uint8 or trellis.ndim != 2:
+                fail("`trellis` for fitq_plain8 must be raw row-major uint8 [out, in]")
+            outputs, inputs = int(trellis.shape[0]), int(trellis.shape[1])
+        else:
+            if trellis.dtype != torch.int16 or trellis.ndim != 3:
+                fail("`trellis` must be int16 [in/16, out/16, tile width]")
+            width = int(trellis.shape[-1])
+            if width != code.tile_width:
+                fail(f"`fitq` marker {marker_value} ({code.name}) has {code.tile_width}-int16 tiles, not {width} "
+                     f"(the trellis tile width)")
+            inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
     else:
-        named = [code for code in CODES_BY_ID.values()
-                 if code.tile_width == width and (declared is None or code.name == declared)]
-        if len(named) != 1:
-            fail(f"a meta `fitq` marker cannot name the code of {width}-int16 tiles "
-                 f"({', '.join(c.name for c in named) or 'no code'}; declared {declared})")
-        code = named[0]
-    inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
+        if trellis.dtype == torch.uint8 and trellis.ndim == 2:
+            if declared is not None and declared != PLAIN8.name:
+                fail(f"uint8 [out, in] plain8 storage disagrees with the declared code {declared}")
+            code = PLAIN8
+            outputs, inputs = int(trellis.shape[0]), int(trellis.shape[1])
+        else:
+            if trellis.dtype != torch.int16 or trellis.ndim != 3:
+                fail("`trellis` must be int16 [in/16, out/16, tile width] or uint8 [out, in] (fitq_plain8)")
+            width = int(trellis.shape[-1])
+            named = [c for c in CODES_BY_ID.values()
+                     if c is not PLAIN8 and c.tile_width == width and (declared is None or c.name == declared)]
+            if len(named) != 1:
+                fail(f"a meta `fitq` marker cannot name the code of {width}-int16 tiles "
+                     f"({', '.join(c.name for c in named) or 'no code'}; declared {declared})")
+            code = named[0]
+            inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
     if inputs <= 0 or outputs <= 0 or inputs % 128 or outputs % 128:
         fail("stored dimensions must be positive multiples of 128")
     if suh.ndim == 1 and svh.ndim == 1:
@@ -780,7 +786,7 @@ def _ldlq_split_impl(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCo
             st = _encode_two_pass(X, code, keep, reference, fma) if (not use_beam and device.type == "cuda") else encode_tiles(X, code, keep, reference=reference, fma=fma)
             q = qbytes_to_values(states_to_qbytes(st, code), code).reshape(1, tn, 256)
             b_q[bi:bj] = _untile(q) * srow
-            words[(i + bi) // 16] = interleave_words(states_to_fitq_words(st, code), code)
+            words[(i + bi) // 16] = states_to_fitq_words(st, code)
             done += 1
             if pb:
                 pb.update(done)
@@ -1124,9 +1130,9 @@ def _ldlq_plain8_many(weights: list[torch.Tensor], Hs: list[torch.Tensor], lazy:
     del qH, W_ref
 
     weight_q_all = torch.empty((count, k, n), dtype=torch.float32, device=device)
-    trellis_all = torch.empty((count, k // 16, n // 16, 128), dtype=torch.int16, device=device)
-    ext.fitq_plain8_finalize_tile(u8, s, weight_q_all, trellis_all)
-    return [(weight_q_all[m], trellis_all[m], s[m].flatten()) for m in range(count)]
+    q_all = torch.empty((count, n, k), dtype=torch.uint8, device=device)
+    ext.fitq_plain8_finalize_tile(u8, s, weight_q_all, q_all)
+    return [(weight_q_all[m], q_all[m], s[m].flatten()) for m in range(count)]
 
 
 _REFIT_CHUNK_ELEMENTS = 1 << 24      # elements per column chunk of the refit's FP64 work matrices
@@ -1624,19 +1630,34 @@ def _fitq_prepare(weight: torch.Tensor, H_data: dict, quant_args: dict, code, ve
         generator = torch.Generator(device=device)
         generator.manual_seed(int(quant_args["seed"]))
 
-    # Same sign streams, in the same order, as the MCG / MUL1 path.
+    # Same sign streams, in the same order, as the MCG / MUL1 path (optional caller-supplied fitq_su / fitq_sv
+    # allow deterministic shared input signs across distinct Hessians/devices).
     q_fallback, su, _diag_skew, _diag_reg = Q.prepare_capture_H(H_data, quant_args, verbose, generator=generator)
-    su = su.to(device).contiguous()
-    sv = (torch.randn(n, device=device, generator=generator).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+    if quant_args.get("fitq_su") is not None:
+        su = quant_args["fitq_su"].to(device=device, dtype=torch.float32).reshape(k, 1).contiguous()
+        if not bool((su.abs() == 1.0).all()):
+            raise ValueError("quant_args['fitq_su'] must hold +-1 signs")
+    else:
+        su = su.to(device).contiguous()
+    if quant_args.get("fitq_sv") is not None:
+        sv_signs = quant_args["fitq_sv"].to(device=device, dtype=torch.float32).reshape(1, n).contiguous()
+        if not bool((sv_signs.abs() == 1.0).all()):
+            raise ValueError("quant_args['fitq_sv'] must hold +-1 signs")
+    else:
+        sv_signs = (torch.randn(n, device=device, generator=generator).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
 
     zero_out = (weight.abs().amax(dim=0, keepdim=True) <= 1e-30)
-    weight *= sv                                   # signs, then Hadamard (FITQ 7.1)
+    dead_outputs = tuple(int(i) for i in zero_out.flatten().nonzero(as_tuple=False).flatten().tolist())
+    weight *= sv_signs                             # signs, then Hadamard (FITQ 7.1)
     Q.blockwise_preapply_had_r_(weight, rotation[1])
     weight /= su                                   # input signs, then Hadamard
     Q.blockwise_preapply_had_l_(weight, rotation[0])
-    sv = sv.clone()
+    sv = sv_signs.clone()
     sv[zero_out] = 0.0
     quant_args["zeros"] = bool(zero_out.all())
+    quant_args["dead_outputs"] = dead_outputs
+    if quant_args.get("preserve_fitq_sv_signs"):
+        quant_args["_fitq_sv_signs"] = sv_signs.detach().cpu()
     if save_reg:
         Q.save_tensor_image(weight, save_reg)
 
@@ -1684,7 +1705,7 @@ def _fitq_ldlq(state: dict, pb=None):
         # our block LDLQ (ldlq_split, quantize.ldlq), so K8 sees the Hessian the way K4 / K6 do.
         weight_q, u8, srow = ldlq_plain8(weight.flip(0), None if H is None else H.flip(0, 1))
         weight_q, u8 = weight_q.flip(0), u8.flip(0)
-        return weight_q, _tile(u8).contiguous().view(torch.int16), srow
+        return weight_q, u8.T.contiguous(), srow
     if isinstance(code, StreamCode):
         return fitq_stream.ldlq_many([weight], [L], code, keep, pb)[0]
     return _ldlq_split_impl(weight, L, code, keep, pb, direct_trellis=True)
@@ -1700,7 +1721,10 @@ def _fitq_finish(state: dict, weight_q: torch.Tensor, trellis: torch.Tensor, sro
         "weight", "su", "sv", "H", "q_fallback", "code", "keep", "k", "n", "count", "rotation"))
     state.clear()
 
-    trellis = trellis.reshape(k // 16, n // 16, code.tile_width)
+    if code is PLAIN8:
+        trellis = trellis.reshape(n, k)
+    else:
+        trellis = trellis.reshape(k // 16, n // 16, code.tile_width)
     reg = float(quant_args.get("hessian_regularization_diagonal_addend", 0.0))
     # One refit for every FITQ code, decoded by the code itself; it changes only fitq_srow, never
     # suh. plain8 refits its scales inside ldlq_plain8.
@@ -1870,18 +1894,20 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
                     raw_key is not None
                     and H_data.get("single_use")
                     and not H_data.get("finalized")
-                    and "seed" in arguments[i]
+                    and ("seed" in arguments[i] or arguments[i].get("fitq_su") is not None)
                 )
                 if can_dedup:
+                    custom_su = arguments[i].get("fitq_su")
                     dkey = (
                         raw_key,
-                        int(arguments[i]["seed"]),
+                        int(arguments[i]["seed"]) if custom_su is None else None,
+                        id(custom_su) if custom_su is not None else None,
                         float(arguments[i].get("sigma_reg", 0.025)),
                         states[i]["rotation"][0],
                         int(H_data["count"]),
                     )
                     leader = dedup_leaders.get(dkey)
-                    if leader is not None:
+                    if leader is not None and torch.equal(states[i]["su"], states[leader]["su"]):
                         dup_of[i] = leader
                         continue
                     dedup_leaders[dkey] = i

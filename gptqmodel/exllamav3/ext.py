@@ -663,10 +663,10 @@ class _ExllamaV3TorchOpsFacade:
         u8: torch.Tensor,
         s: torch.Tensor,
         weight_q_out: torch.Tensor,
-        trellis_out: torch.Tensor,
+        q_out: torch.Tensor,
     ) -> None:
-        """Fused flip + dequant + tile pack for M plain8 matrices."""
-        _runtime_op("fitq_plain8_finalize_tile")(u8, s, weight_q_out, trellis_out)
+        """Fused flip + dequant + FITQ 2.0 raw row-major uint8 [M, n_out, n_in] pack for M plain8 matrices."""
+        _runtime_op("fitq_plain8_finalize_tile")(u8, s, weight_q_out, q_out)
 
     def fitq_plain8_refit_reduce(
         self,

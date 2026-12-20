@@ -2575,8 +2575,8 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
     if constexpr (LDLQ_MODE) {
       if (tid < 256) {
         const int p = tid;
-        const int r = 8 * ((p >> 1) & 1) + 2 * ((p >> 3) & 3) + (p & 1);
-        const int col = 16 * b + 8 * ((p >> 2) & 1) + (p >> 5);
+        const int r = p & 15;
+        const int col = 16 * b + (p >> 4);
         const int idx = r * io.out_dim + col;
         const float sr = __ldg(&io.srow[col]);
         const float xv = (__ldg(&io.b_w[idx]) + __ldg(&io.comp[idx])) / sr;
@@ -2652,8 +2652,8 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) split_fast_kern(
         const uint32_t cw = sf_coarse_from_ab<QMODE>(x * a.K0[ph], (QMODE == 3) ? (x * a.K1[ph]) : 0u);
         const int cv = (int)((cw >> (8 * v)) & 0xFFu);
         const int qv = a.sc * cv + a.delta * fv;
-        const int r = 8 * ((p >> 1) & 1) + 2 * ((p >> 3) & 3) + (p & 1);
-        const int col = 16 * b + 8 * ((p >> 2) & 1) + (p >> 5);
+        const int r = p & 15;
+        const int col = 16 * b + (p >> 4);
         const int idx = r * io.out_dim + col;
         const float sr = __ldg(&io.srow[col]);
         const float bq = __fmul_rn(__fmul_rn(__fsub_rn((float)qv, a.centre), a.unit), sr);

@@ -40,14 +40,14 @@ def _f32(bits):
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
-def _decode_mc_tile(T):
-    """The tile's 256 codes from its 48 words in MC order: nibble by nibble, no SWAR."""
+def _decode_planar_tile(T):
+    """The tile's 256 codes from its 48 words in FITQ 2.0 planar order: nibble by nibble, no SWAR."""
     q = []
     for t in range(64):
         j, i = t >> 2, t & 3
-        x = (((T[3 * ((j - 1) & 15)] << 32) | T[3 * j]) >> (8 * (3 - i))) & M32
+        x = (((T[(j - 1) & 15] << 32) | T[j]) >> (8 * (3 - i))) & M32
         A, B = (x * K0[i]) & M32, (x * K1[i]) & M32
-        fine = T[3 * j + 1 + (i >> 1)]
+        fine = T[16 + 2 * j + (i >> 1)]
         for v in range(4):
             c = sum((w >> (8 * v + s)) & 15 for w in (A, B) for s in (0, 4))
             q.append(3 * c + 4 * ((fine >> (8 * v + 4 * (i & 1))) & 15))
@@ -88,13 +88,12 @@ def test_the_code_and_its_golden_header():
 def test_decode_matches_both_scalar_decoders():
     trellis, q, _, _ = _golden_tiles()
     words = trellis.contiguous().view(torch.int32).to(torch.int64) & M32
-    stream = F.deinterleave_words(words, CODE)
-    assert stream[0, 0].tolist() == [int(w, 16) for w in GOLD["decode"]["fitq_words_tile0_hex"]]
+    assert words[0, 0].tolist() == [int(w, 16) for w in GOLD["decode"]["fitq_words_tile0_hex"]]
     for a in range(trellis.shape[0]):
         for b in range(trellis.shape[1]):
             want = q[a, b].tolist()
-            assert _decode_mc_tile(words[a, b].tolist()) == want
-            assert _decode_stream(stream[a, b].tolist()) == want
+            assert _decode_planar_tile(words[a, b].tolist()) == want
+            assert _decode_stream(words[a, b].tolist()) == want
     assert torch.equal(F.decode_tiles(trellis, CODE), q.to(torch.int16))
     # The goldens reach both ends of the range (no carry between lanes at 240). Byte lane 0 takes its coarse value from
     # the step's own 8 bits alone; over all 4 phases c = 57 .. 60 never occurs there.
@@ -110,9 +109,8 @@ def test_rotated_matrix_value_arithmetic():
     got = F.reconstruct_rotated(trellis, srow, CODE)
     assert torch.equal(got.view(torch.int32), rotated.view(torch.int32))
     unit = np.float32(_f32(0x3D116618))
-    for p in range(0, 256, 7):                                   # docs/exl3-fitq-layout.md 3.1 and 4
-        b, a, qq, nn, m = p >> 5, (p >> 3) & 3, (p >> 2) & 1, (p >> 1) & 1, p & 1
-        row, col = 16 * 2 + 8 * nn + 2 * a + m, 16 * 3 + 8 * qq + b
+    for p in range(0, 256, 7):                                   # FITQ 2.0 row-major p = 16*n + k
+        row, col = 16 * 2 + (p & 15), 16 * 3 + (p >> 4)
         want = np.float32(np.float32(np.float32(int(q[2, 3, p])) - np.float32(120.0)) * unit) * np.float32(float(srow[col]))
         assert float(got[row, col]) == float(want)
 
@@ -213,7 +211,7 @@ def test_reference_beam_matches_golden_and_packs(keep):
     assert torch.equal(states, _arr(GOLD["encode"][f"keep{keep}"], np.int64, (-1, 64)))
     assert F.check_tailbiting(states)
     q = F.states_to_qbytes(states, CODE)
-    tile = F._words_to_trellis(F.interleave_words(F.states_to_fitq_words(states, CODE), CODE))
+    tile = F._words_to_trellis(F.states_to_fitq_words(states, CODE))
     assert torch.equal(F.decode_tiles(tile, CODE).to(torch.uint8).reshape(-1, 64, 4), q)
     # The fine nibbles are the best ones for the chosen coarse values.
     c = q.to(torch.int64) - 4 * torch.stack([(states >> (32 + 4 * v)) & 15 for v in range(4)], -1)

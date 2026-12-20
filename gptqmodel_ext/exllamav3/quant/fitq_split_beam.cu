@@ -1181,13 +1181,8 @@ __device__ __noinline__ int ldlq_load_tile(
   int bad_x = 0;
   for (int i = threadIdx.x; i < n * 4; i += NT) {
     const int p = i;
-    const int b_col = p >> 5;
-    const int a_row = (p >> 3) & 3;
-    const int qq = (p >> 2) & 1;
-    const int nn = (p >> 1) & 1;
-    const int m = p & 1;
-    const int row16 = (nn << 3) | (a_row << 1) | m;
-    const int out_col = b * 16 + ((qq << 3) | b_col);
+    const int row16 = p & 15;
+    const int out_col = b * 16 + (p >> 4);
     const int idx2d = row16 * out_dim + out_col;
     const float xv = __fdiv_rn(__fadd_rn(b_w[idx2d], comp[idx2d]), srow[out_col]);
     L::xs()[i] = xv;
@@ -1233,13 +1228,8 @@ __device__ __noinline__ void ldlq_finalize_tile(
       }
       const int qv = base_q + a.delta * best_f;
       const int p = 4 * t + v;
-      const int b_col = p >> 5;
-      const int a_row = (p >> 3) & 3;
-      const int qq = (p >> 2) & 1;
-      const int nn = (p >> 1) & 1;
-      const int m = p & 1;
-      const int row16 = (nn << 3) | (a_row << 1) | m;
-      const int out_col = b * 16 + ((qq << 3) | b_col);
+      const int row16 = p & 15;
+      const int out_col = b * 16 + (p >> 4);
       const int idx2d = row16 * out_dim + out_col;
       const float val_q = __fmul_rn(__fsub_rn((float)qv, a.centre), a.unit);
       const float bq_val = __fmul_rn(val_q, io.srow[out_col]);

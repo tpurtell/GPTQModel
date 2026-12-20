@@ -442,18 +442,21 @@ class ExllamaV3TorchLinear(nn.Module):
         codebook = stored_codebook(self) if trellis is not None else None
         codebook_name = None if codebook is None else codebook.name
         fitq = codebook is not None and codebook.marker_suffix == "fitq"
-        if fitq:
-            from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
-            width_ok = int(trellis.shape[-1]) in TILE_WIDTHS
-        elif codebook_name == "mul1":
-            width = int(trellis.shape[-1])
-            width_ok = (width % 16 == 0) or (width in (24, 40, 56))
+        if fitq and trellis is not None and trellis.ndim == 2 and trellis.dtype == torch.uint8:
+            outputs, inputs = int(trellis.shape[0]), int(trellis.shape[1])
         else:
-            width_ok = trellis is not None and trellis.shape[-1] % 16 == 0
-        if (trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16 or trellis.shape[-1] <= 0
-                or not width_ok):
-            raise ValueError(f"EXL3 module `{self.name}` has invalid trellis geometry or dtype")
-        inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
+            if fitq:
+                from ..exllamav3.modules.quant.exl3_lib.fitq import TILE_WIDTHS
+                width_ok = trellis is not None and int(trellis.shape[-1]) in TILE_WIDTHS
+            elif codebook_name == "mul1":
+                width = int(trellis.shape[-1])
+                width_ok = (width % 16 == 0) or (width in (24, 40, 56))
+            else:
+                width_ok = trellis is not None and trellis.shape[-1] % 16 == 0
+            if (trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16 or trellis.shape[-1] <= 0
+                    or not width_ok):
+                raise ValueError(f"EXL3 module `{self.name}` has invalid trellis geometry or dtype")
+            inputs, outputs = int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
         padded_outputs = ((self.out_features + 127) // 128) * 128
         if (self.in_features <= 0 or self.out_features <= 0
                 or inputs != self.in_features or inputs % 128 != 0
@@ -588,14 +591,20 @@ class ExllamaV3TorchLinear(nn.Module):
 
         codebook = self._codebook_name()
         if stored_codebook(self).marker_suffix == "fitq":
-            # FITQ tiles decode straight to the rotated weight (docs/exl3-fitq-layout.md): no 16-bit state LUT.
-            from ..exllamav3.modules.quant.exl3_lib.fitq import reconstruct_rotated
+            # FITQ 2.0 tiles (and plain8 raw row-major u8 [N, K]) decode straight to the rotated weight.
+            from ..exllamav3.modules.quant.exl3_lib.fitq import PLAIN8, reconstruct_rotated
 
             self._stored_features()
+            code = self._validate_fitq()
             srow = getattr(self, "fitq_srow")
+            if code is PLAIN8:
+                end = int(trellis.shape[0]) // 16 if tile_n_end is None else tile_n_end
+                return reconstruct_rotated(
+                    trellis[tile_n_start * 16:end * 16, :], srow[tile_n_start * 16:end * 16], code
+                ).contiguous()
             end = int(trellis.shape[1]) if tile_n_end is None else tile_n_end
             return reconstruct_rotated(
-                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16], self._validate_fitq()
+                trellis[:, tile_n_start:end], srow[tile_n_start * 16:end * 16], code
             ).contiguous()
 
         encoded = self._unpack_indices(tile_n_start, tile_n_end)

@@ -17,9 +17,9 @@ std::vector<at::Tensor> fitq_beam_encode_tiles(
     double unit);
 
 // Zero-sync fused LDLQ 16-row block quantizer:
-// Reads (b_w + comp) / srow directly in tensor-core tile order, runs both tail-biting beam passes,
-// writes dequantized b_q_out [16, out], optional diff_out = b_w - b_q_out [16, out], and either
-// MC-interleaved words_out (int64 [out/16, 8*bits]) or packed trellis_u32_out (int32 [out/16, 8*bits]).
+// Reads (b_w + comp) / srow directly in FITQ 2.0 row-major tile order (p = 16*n + k), runs both
+// tail-biting beam passes, writes dequantized b_q_out [16, out], optional diff_out = b_w - b_q_out [16, out],
+// and either FITQ 2.0 planar words_out (int64 [out/16, 8*bits]) or packed trellis_u32_out (int32 [out/16, 8*bits]).
 // Accumulates non-finite / retry flags into status_acc [1] int32 on device (zero host sync).
 void fitq_beam_encode_ldlq_block(
     at::Tensor b_w,
