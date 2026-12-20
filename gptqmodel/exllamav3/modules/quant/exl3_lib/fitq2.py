@@ -10,14 +10,20 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import ctypes
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import struct
+import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -579,6 +585,8 @@ def _prepare_encode_entry(
     sign_in: torch.Tensor | np.ndarray | None,
     sign_in_key: str | None,
     allow_inexact_dead_outputs: bool,
+    su_cache: dict[tuple[str, int, int], torch.Tensor] | None = None,
+    default_shared_raw_key: Any = None,
 ):
     code_name = v2_code_name(code)
     icode = V2_CODES[code_name]["internal"]
@@ -611,7 +619,13 @@ def _prepare_encode_entry(
             su_t = sign_in if isinstance(sign_in, torch.Tensor) else torch.as_tensor(sign_in)
             su_override = su_t.to(dtype=torch.float32).reshape(k)
     elif sign_in_key is not None:
-        su_override = derive_sign_in(sign_in_key, k, seed=seed)
+        cache_k = (sign_in_key, k, int(seed))
+        if su_cache is not None and cache_k in su_cache:
+            su_override = su_cache[cache_k]
+        else:
+            su_override = derive_sign_in(sign_in_key, k, seed=seed)
+            if su_cache is not None:
+                su_cache[cache_k] = su_override
 
     H_work = {
         "H": H_data["H"].to(device=target_dev, dtype=torch.float32, copy=True),
@@ -621,6 +635,8 @@ def _prepare_encode_entry(
     }
     if "_shared_raw_key" in H_data:
         H_work["_shared_raw_key"] = H_data["_shared_raw_key"]
+    elif default_shared_raw_key is not None and not H_work["finalized"] and H_work["single_use"]:
+        H_work["_shared_raw_key"] = default_shared_raw_key
     if "H_mean" in H_data:
         H_work["H_mean"] = H_data["H_mean"]
     if "su_scale" in H_data:
@@ -656,9 +672,14 @@ def encode_projection(
     rot_out: int = ROTATION,
     sign_in: torch.Tensor | np.ndarray | None = None,
     sign_in_key: str | None = None,
-    allow_inexact_dead_outputs: bool = False,
+    allow_inexact_dead_outputs: bool = False,  # diagnostics-only; Fitq2ContainerWriter always refuses inexact dead outputs
 ) -> tuple[LinearRecord, dict[str, Any]]:
-    """Encode one native ``[N, K]`` weight matrix to a FITQ 2.0 :class:`LinearRecord` and error metrics."""
+    """Encode one native ``[N, K]`` weight matrix to a FITQ 2.0 :class:`LinearRecord` and error metrics.
+
+    ``allow_inexact_dead_outputs=True`` is **diagnostics-only** (for measuring error on projections that contain
+    dead output rows on trellis codes or isolated dead rows on ``plain8``). :class:`Fitq2ContainerWriter`
+    unconditionally refuses any record whose ``dead_outputs`` fail exact-zero FP64 reconstruction.
+    """
     w_kn, H_work, qargs, code_name, shape, eff, full_dead = _prepare_encode_entry(
         weight, H_data, code, seed=seed, sigma_reg=sigma_reg, device=device, keep=keep,
         effort=effort, rot_in=rot_in, rot_out=rot_out, sign_in=sign_in, sign_in_key=sign_in_key,
@@ -679,7 +700,7 @@ def encode_projections(
     device: torch.device | str | None = None,
     max_batch: int = fitq.MANY_MAX_BATCH,
     max_batch_bytes: int | None = None,
-    allow_inexact_dead_outputs: bool = False,
+    allow_inexact_dead_outputs: bool = False,  # diagnostics-only; Fitq2ContainerWriter always refuses inexact dead outputs
 ) -> list[tuple[LinearRecord, dict[str, Any]]]:
     """Encode multiple ``[N, K]`` projections in lockstep via ``fitq.quantize_fitq_many`` (bit-identical to
     calling :func:`encode_projection` on each).
@@ -687,17 +708,27 @@ def encode_projections(
     Each spec mapping contains ``weight`` (`[N, K]`), ``H_data``, ``code``, and optional ``seed`` (787),
     ``sigma_reg`` (0.025), ``keep``, ``effort`` (``"default"``), ``rot_in`` (128), ``rot_out`` (128),
     ``sign_in``, ``sign_in_key``.
+
+    Reuses a canonical ``custom_su`` tensor per ``(sign_in_key, K, seed)`` and tags shared raw Hessians so
+    projections sharing an input Hessian and sign stream (e.g. ``q``/``k``/``v`` or ``gate``/``up``) factor
+    ``H`` only once.
+
+    ``allow_inexact_dead_outputs=True`` is **diagnostics-only** (for measuring error on dead-output projections).
+    :class:`Fitq2ContainerWriter` unconditionally refuses inexact dead outputs.
     """
     if not specs:
         return []
     entries = []
     meta_list = []
+    su_cache: dict[tuple[str, int, int], torch.Tensor] = {}
     for sp in specs:
         rot_in = int(sp.get("rot_in", ROTATION))
         rot_out = int(sp.get("rot_out", ROTATION))
+        h_data = sp["H_data"]
+        shared_raw_key = ("fitq2_H", id(h_data["H"])) if not h_data.get("finalized", False) else None
         w_kn, H_work, qargs, code_name, shape, eff, full_dead = _prepare_encode_entry(
             sp["weight"],
-            sp["H_data"],
+            h_data,
             sp["code"],
             seed=int(sp.get("seed", 787)),
             sigma_reg=float(sp.get("sigma_reg", 0.025)),
@@ -709,6 +740,8 @@ def encode_projections(
             sign_in=sp.get("sign_in"),
             sign_in_key=sp.get("sign_in_key"),
             allow_inexact_dead_outputs=allow_inexact_dead_outputs,
+            su_cache=su_cache,
+            default_shared_raw_key=shared_raw_key,
         )
         entries.append((w_kn, H_work, qargs))
         meta_list.append((qargs, code_name, shape, eff, rot_in, rot_out, full_dead))
@@ -827,6 +860,44 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entry metadata to disk (no-op only if the filesystem rejects fsync on directories)."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:
+                raise
+    finally:
+        os.close(fd)
+
+
+def _try_rename_exchange(src: Path, dst: Path) -> bool:
+    """Atomically exchange two existing directories on Linux via renameat2(RENAME_EXCHANGE).
+    Returns True if swapped, or False if unavailable on this OS/filesystem."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            return False
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+    except OSError:
+        return False
+    AT_FDCWD = -100
+    RENAME_EXCHANGE = 2
+    rc = renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_EXCHANGE)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
 @dataclass
 class _PendingPart:
     st_name: str
@@ -924,7 +995,8 @@ class Fitq2ContainerWriter:
         if k % rot_in != 0 or n % rot_out != 0:
             raise ValueError(f"{name}: shape {(n, k)} not divisible by rot=({rot_in}, {rot_out})")
 
-        # Always enforce exact dead-output reconstruction before accepting into the container.
+        # Unconditionally enforce exact dead-output reconstruction fail-closed, even for diagnostics-only
+        # records produced with allow_inexact_dead_outputs=True.
         if record.dead_outputs:
             verify_dead_outputs(record, rot_in=rot_in, rot_out=rot_out)
 
@@ -1180,18 +1252,36 @@ class Fitq2ContainerWriter:
         names: Mapping[str, str] | None = None,
         config: Mapping[str, Any] | None = None,
         model_type: str | None = None,
+        config_sha256: str | None = None,
+        required_features: Sequence[str] | None = None,
         partial: dict[str, Any] | None = None,
         a8_block_size: int | None = A8_BLOCK_DEFAULT,
         max_shard_bytes: int | None = None,
         overwrite: bool = False,
     ) -> dict[str, Any]:
         """Write a complete spec-valid FITQ 2.0 directory (`model*.safetensors`, `model.safetensors.index.json`,
-        `fitq_manifest.json`, and `config.json`). Returns a summary dict with `weights_sha256`, `shards`, `tensors`."""
+        `fitq_manifest.json`, and `config.json`).
+
+        Stages all shards, index, config, and manifest into a sibling temporary directory on the same filesystem,
+        fsyncs them, and atomically publishes/replaces ``output_dir`` so ``overwrite=True`` is crash-safe and
+        leaves zero stale extra shards from an earlier larger write.
+
+        Returns a summary dict with ``output_dir``, ``weights_sha256``, ``shards``, and ``records``.
+        """
         out_path = Path(output_dir)
+        resolved_out = out_path.resolve()
+        parent = resolved_out.parent
         manifest_path = out_path / MANIFEST
-        if manifest_path.exists() and not overwrite:
-            raise FileExistsError(f"refusing to overwrite existing FITQ 2.0 checkpoint at {out_path}")
-        out_path.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            if not out_path.is_dir():
+                raise FileExistsError(f"output path {out_path} exists and is not a directory")
+            if not overwrite:
+                if manifest_path.exists():
+                    raise FileExistsError(f"refusing to overwrite existing FITQ 2.0 checkpoint at {out_path}")
+                if any(out_path.iterdir()):
+                    raise FileExistsError(
+                        f"refusing to overwrite non-empty directory at {out_path} without overwrite=True"
+                    )
 
         default_names = {
             "embedding": "model.embed_tokens.weight",
@@ -1205,6 +1295,26 @@ class Fitq2ContainerWriter:
         ):
             raise ValueError("meta.names must map embedding/experts/head/layers to non-empty strings")
 
+        req_feats: list[str] = []
+        if required_features is not None:
+            req_feats = sorted(set(str(f) for f in required_features))
+            if any(not f for f in req_feats):
+                raise ValueError("meta.required_features must contain only non-empty strings")
+
+        cfg_doc = config_document(config)
+        cfg_bytes = (json.dumps(cfg_doc, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+        model_doc: dict[str, str] | None = None
+        if model_type is not None or config_sha256 is not None:
+            mt = model_type
+            if mt is None and isinstance(config, Mapping) and isinstance(config.get("model_type"), str) and config["model_type"]:
+                mt = config["model_type"]
+            if not isinstance(mt, str) or not mt:
+                raise ValueError("meta.model requires a non-empty string model_type when config_sha256 is set")
+            csha = hashlib.sha256(cfg_bytes).hexdigest() if config_sha256 is None else str(config_sha256)
+            if not re.fullmatch(r"[0-9a-f]{64}", csha):
+                raise ValueError(f"meta.model.config_sha256 must be 64 lowercase hex digits, got {csha!r}")
+            model_doc = {"model_type": mt, "config_sha256": csha}
+
         planned = self._plan_shards(max_shard_bytes)
         n_shards = len(planned)
         shard_files = (
@@ -1213,63 +1323,92 @@ class Fitq2ContainerWriter:
             else [f"model-{i:05d}-of-{n_shards:05d}.safetensors" for i in range(1, n_shards + 1)]
         )
 
-        shards_meta: list[dict[str, Any]] = []
-        tensors_doc: dict[str, dict[str, Any]] = {}
-        tensor_sha256: dict[str, str] = {}
-        weight_map: dict[str, str] = {}
-        total_payload_bytes = 0
+        parent.mkdir(parents=True, exist_ok=True)
+        dir_mode = stat.S_IMODE(resolved_out.stat().st_mode) if resolved_out.exists() else 0o755
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".{resolved_out.name}.fitq2-stage-", dir=parent))
+        os.chmod(stage_dir, dir_mode)
 
-        for si, ((grp, recs), fname) in enumerate(zip(planned, shard_files)):
-            nbytes, doff, shard_sha = self._write_shard(out_path / fname, recs)
-            shards_meta.append({
-                "file": fname,
-                "bytes": nbytes,
-                "data_offset": doff,
-                "sha256": shard_sha,
-                "group": grp,
-            })
-            for r in recs:
-                rec_entry = deepcopy(r.record)
-                rec_entry["shard"] = si
-                tensors_doc[r.name] = rec_entry
-                # tensor_sha256 hashes part bytes in sorted(logical part name) order (FORMAT_2_DEV §1.2).
-                part_by_field = {p.field: p for p in r.parts}
-                th = hashlib.sha256()
-                for field in sorted(part_by_field):
-                    part = part_by_field[field]
-                    th.update(part.data)
-                    weight_map[part.st_name] = fname
-                    total_payload_bytes += len(part.data)
-                tensor_sha256[r.name] = th.hexdigest()
+        try:
+            shards_meta: list[dict[str, Any]] = []
+            tensors_doc: dict[str, dict[str, Any]] = {}
+            tensor_sha256: dict[str, str] = {}
+            weight_map: dict[str, str] = {}
+            total_payload_bytes = 0
 
-        w_sha = weights_sha256(tensor_sha256, tensors_doc)
-        meta_doc: dict[str, Any] = {
-            "snapshot": SNAPSHOT,
-            "partial": partial,
-            "names": names_doc,
-            "shards": shards_meta,
-            "tensor_sha256": tensor_sha256,
-            "weights_sha256": w_sha,
-            "required_features": [],
-            "a8_block_size": a8_block_size,
-        }
-        if model_type is not None:
-            meta_doc["model_type"] = str(model_type)
+            for si, ((grp, recs), fname) in enumerate(zip(planned, shard_files)):
+                nbytes, doff, shard_sha = self._write_shard(stage_dir / fname, recs)
+                shards_meta.append({
+                    "file": fname,
+                    "bytes": nbytes,
+                    "data_offset": doff,
+                    "sha256": shard_sha,
+                    "group": grp,
+                })
+                for r in recs:
+                    rec_entry = deepcopy(r.record)
+                    rec_entry["shard"] = si
+                    tensors_doc[r.name] = rec_entry
+                    # tensor_sha256 hashes part bytes in sorted(logical part name) order (FORMAT_2_DEV §1.2).
+                    part_by_field = {p.field: p for p in r.parts}
+                    th = hashlib.sha256()
+                    for field in sorted(part_by_field):
+                        part = part_by_field[field]
+                        th.update(part.data)
+                        weight_map[part.st_name] = fname
+                        total_payload_bytes += len(part.data)
+                    tensor_sha256[r.name] = th.hexdigest()
 
-        index_doc = {
-            "metadata": {"total_size": total_payload_bytes},
-            "weight_map": weight_map,
-        }
-        _atomic_write_bytes(
-            out_path / INDEX,
-            (json.dumps(index_doc, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8"),
-        )
-        cfg_doc = config_document(config)
-        _atomic_write_bytes(
-            out_path / "config.json",
-            (json.dumps(cfg_doc, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8"),
-        )
-        _atomic_write_bytes(manifest_path, manifest_bytes(meta_doc, tensors_doc))
+            w_sha = weights_sha256(tensor_sha256, tensors_doc)
+            meta_doc: dict[str, Any] = {
+                "snapshot": SNAPSHOT,
+                "partial": partial,
+                "names": names_doc,
+                "shards": shards_meta,
+                "tensor_sha256": tensor_sha256,
+                "weights_sha256": w_sha,
+                "a8_block_size": a8_block_size,
+            }
+            if req_feats:
+                meta_doc["required_features"] = req_feats
+            if model_doc is not None:
+                meta_doc["model"] = model_doc
+
+            index_doc = {
+                "metadata": {"total_size": total_payload_bytes},
+                "weight_map": weight_map,
+            }
+            _atomic_write_bytes(
+                stage_dir / INDEX,
+                (json.dumps(index_doc, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8"),
+            )
+            _atomic_write_bytes(stage_dir / "config.json", cfg_bytes)
+            _atomic_write_bytes(stage_dir / MANIFEST, manifest_bytes(meta_doc, tensors_doc))
+            _fsync_dir(stage_dir)
+
+            if not resolved_out.exists():
+                os.rename(stage_dir, resolved_out)
+            elif not any(resolved_out.iterdir()):
+                os.replace(stage_dir, resolved_out)
+            else:
+                if _try_rename_exchange(stage_dir, resolved_out):
+                    _fsync_dir(parent)
+                    shutil.rmtree(stage_dir)
+                else:
+                    backup_dir = Path(tempfile.mkdtemp(prefix=f".{resolved_out.name}.fitq2-old-", dir=parent))
+                    os.rmdir(backup_dir)
+                    os.rename(resolved_out, backup_dir)
+                    try:
+                        os.rename(stage_dir, resolved_out)
+                    except BaseException:
+                        os.rename(backup_dir, resolved_out)
+                        raise
+                    _fsync_dir(parent)
+                    shutil.rmtree(backup_dir)
+            _fsync_dir(parent)
+        except BaseException:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
 
         return {
             "output_dir": str(out_path),

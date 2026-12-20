@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 
@@ -879,7 +880,7 @@ def ldlq_split(weight: torch.Tensor, L: torch.Tensor | None, code: SplitCode, ke
     split-trellis tile encoder and FITQ's per-output row scale.
 
     weight [k, n] rotated; L block-LDL factor of the conjugated Hessian with a zero diagonal, or None (no
-    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in MC order, srow fp32 [n])."""
+    feedback). Returns (weight_q [k, n], tile words [k/16, n/16, 8K] int64 in FITQ 2.0 planar order, srow fp32 [n])."""
     return _ldlq_split_impl(weight, L, code, keep, pb, reference=reference, fma=fma, direct_trellis=False)
 
 
@@ -1018,7 +1019,7 @@ def ldlq_plain8(weight: torch.Tensor, H: torch.Tensor | None, lazy: int = 128, H
 @torch.no_grad()
 def _ldlq_plain8_many(weights: list[torch.Tensor], Hs: list[torch.Tensor], lazy: int = 128):
     """Batched FITQ 2.0 plain8 over M >= 1 matrices of identical [k, n] geometry on CUDA, bit-identical to
-    calling `_fitq_ldlq` (`ldlq_plain8` + flip + `_tile`) on each matrix individually.
+    calling `_fitq_ldlq` (`ldlq_plain8` + flip + row-major transpose to `uint8 [n, k]`) on each matrix individually.
 
     Deduplicates the FP64 reverse-Cholesky inverse factor U and symmetric refit Hessian Hf across
     matrices sharing the exact same Hessian tensor (e.g. gate_proj + up_proj), and eliminates the
@@ -1843,6 +1844,13 @@ def _ldlq_many(code, weights: list, Ls: list, keep: int):
     return _ldlq_split_batch(weights, Ls, code, keep)
 
 
+def _su_dedup_key(custom_su: torch.Tensor, target_su: torch.Tensor) -> tuple[str, str, tuple[int, ...], bytes]:
+    """Content key for custom input-sign H-factorization deduplication (device, dtype, shape, SHA-256 bytes)."""
+    cpu_su = custom_su.detach().cpu().to(torch.float32).reshape(-1).contiguous()
+    digest = hashlib.sha256(memoryview(cpu_su.numpy())).digest()
+    return (str(target_su.device), str(target_su.dtype), tuple(target_su.shape), digest)
+
+
 @torch.no_grad()
 def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bool = False, *,
                        max_batch: int = MANY_MAX_BATCH,
@@ -1898,10 +1906,11 @@ def quantize_fitq_many(entries: list, return_weight_q: bool = False, verbose: bo
                 )
                 if can_dedup:
                     custom_su = arguments[i].get("fitq_su")
+                    su_key = _su_dedup_key(custom_su, states[i]["su"]) if custom_su is not None else None
                     dkey = (
                         raw_key,
                         int(arguments[i]["seed"]) if custom_su is None else None,
-                        id(custom_su) if custom_su is not None else None,
+                        su_key,
                         float(arguments[i].get("sigma_reg", 0.025)),
                         states[i]["rotation"][0],
                         int(H_data["count"]),

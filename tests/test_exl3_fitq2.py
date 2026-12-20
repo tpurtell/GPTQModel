@@ -46,6 +46,21 @@ _ORACLE_SPECS = {
 }
 
 
+# Tight ~1.5x measured Gaussian/Wishart relative MSE bounds ||W_oracle - W||_F^2 / ||W||_F^2 per code.
+_MAX_SOURCE_REL_ERR: dict[str, float] = {
+    "fq2":    0.125,
+    "fq2p5":  0.065,
+    "fq3":    0.032,
+    "fq3p5":  0.016,
+    "fq4":    0.008,
+    "fq4p5":  0.004,
+    "fq5":    0.002,
+    "fq5p5":  0.00125,
+    "fq6":    0.00055,
+    "plain8": 0.00008,
+}
+
+
 def _oracle_decode_tile_u32(words: list[int], code: str) -> list[int]:
     """Independent scalar bit-by-bit FITQ 2.0 tile decoder from FORMAT_2_DEV.md §2–§3."""
     sp = _ORACLE_SPECS[code]
@@ -384,6 +399,8 @@ def test_container_writer_alignment_hashes_sharding_and_refusals(tmp_path):
         manifest = json.loads(manifest_raw.decode("utf-8"))
         assert set(manifest) == {"format", "version", "tile_order", "meta", "tensors"}
         assert manifest["format"] == "FITQ" and manifest["version"] == 2 and manifest["tile_order"] == "input_major"
+        assert "required_features" not in manifest["meta"]
+        assert "model" not in manifest["meta"] and "model_type" not in manifest["meta"]
         sig = manifest["meta"]["signature"]
         zeroed = manifest_raw.replace(f'"signature":"{sig}"'.encode(), b'"signature":"' + b"0" * 64 + b'"')
         assert hashlib.sha256(zeroed).hexdigest() == sig
@@ -444,6 +461,119 @@ def test_container_writer_alignment_hashes_sharding_and_refusals(tmp_path):
         with pytest.raises(ValueError, match="row scale"):
             wr_s.add_linear("model.layers.0.bad_s.weight", bad_rec, layer=0)
 
+    # Manifest schema alignment (NIT 4): omit empty required_features, emit DESIGN §4 meta.model object.
+    out_model = _populate().write(
+        tmp_path / "with_model_auto",
+        config={"model_type": "qwen4_moe"},
+        model_type="qwen4_moe",
+        required_features=[],
+    )
+    m_auto = json.loads((tmp_path / "with_model_auto" / fitq2.MANIFEST).read_text())
+    assert "required_features" not in m_auto["meta"]
+    assert "model_type" not in m_auto["meta"]
+    cfg_sha = hashlib.sha256((tmp_path / "with_model_auto" / "config.json").read_bytes()).hexdigest()
+    assert m_auto["meta"]["model"] == {"model_type": "qwen4_moe", "config_sha256": cfg_sha}
+    assert out_model["weights_sha256"] == out_single["weights_sha256"]
+
+    explicit_sha = "ab" * 32
+    _populate().write(
+        tmp_path / "with_model_explicit",
+        config={"model_type": "qwen4_moe"},
+        model_type="qwen4_moe",
+        config_sha256=explicit_sha,
+    )
+    m_exp = json.loads((tmp_path / "with_model_explicit" / fitq2.MANIFEST).read_text())
+    assert m_exp["meta"]["model"] == {"model_type": "qwen4_moe", "config_sha256": explicit_sha}
+
+    with pytest.raises(ValueError, match="config_sha256"):
+        _populate().write(tmp_path / "bad_sha", model_type="qwen4_moe", config_sha256="not-hex")
+
+
+def test_container_writer_overwrite_crash_safe_and_cleans_stale_shards(tmp_path, monkeypatch):
+    """overwrite=True stages into a sibling dir and atomically swaps: crash leaves prior checkpoint intact,
+    and overwriting a multi-shard checkpoint with a smaller single-shard one removes all stale shards."""
+    g = torch.Generator().manual_seed(888)
+    w = torch.randn(128, 128, generator=g) * 0.05
+    H = _make_H_cpu(128)
+    r_fq4, _ = fitq2.encode_projection(w, H, "fq4", device="cpu", keep=8, sign_in_key="L0.in.core.k128")
+    r_fq6, _ = fitq2.encode_projection(w, H, "fq6", device="cpu", keep=8, sign_in_key="L0.in.core.k128")
+    r_p8, _ = fitq2.encode_projection(w, H, "plain8", device="cpu", sign_in_key="L0.in.core.k128")
+
+    wr_large = fitq2.Fitq2ContainerWriter()
+    wr_large.add_linear("model.layers.0.self_attn.q_proj.weight", r_fq4, layer=0, role="core",
+                        sign_in_name="L0.in.core.k128", group="core")
+    wr_large.add_linear("model.layers.1.self_attn.k_proj.weight", r_fq6, layer=1, role="core",
+                        sign_in_name="L0.in.core.k128", group="core")
+    wr_large.add_linear("model.layers.2.mlp.experts.0.down_proj.weight", r_p8, layer=2, role="expert",
+                        sign_in_name="L0.in.core.k128", group="experts")
+
+    ckpt_dir = tmp_path / "ckpt"
+    res_large = wr_large.write(ckpt_dir, max_shard_bytes=16384)
+    assert len(res_large["shards"]) >= 3
+    orig_shards = sorted(p.name for p in ckpt_dir.glob("*.safetensors"))
+    orig_manifest = (ckpt_dir / fitq2.MANIFEST).read_bytes()
+
+    wr_small = fitq2.Fitq2ContainerWriter()
+    wr_small.add_linear("model.layers.0.self_attn.q_proj.weight", r_p8, layer=0, role="core",
+                        sign_in_name="L0.in.core.k128", group="core")
+
+    # Simulate mid-write failure during overwrite=True: prior checkpoint must stay intact and zero staging dirs leak.
+    orig_write_shard = fitq2.Fitq2ContainerWriter._write_shard
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated disk error during overwrite")
+
+    monkeypatch.setattr(fitq2.Fitq2ContainerWriter, "_write_shard", staticmethod(_boom))
+    with pytest.raises(RuntimeError, match="simulated disk error"):
+        wr_small.write(ckpt_dir, overwrite=True)
+    assert sorted(p.name for p in ckpt_dir.glob("*.safetensors")) == orig_shards
+    assert (ckpt_dir / fitq2.MANIFEST).read_bytes() == orig_manifest
+    assert [p.name for p in tmp_path.iterdir()] == ["ckpt"]
+
+    # Real overwrite=True: smaller single-shard write atomically replaces multi-shard dir with zero stale shards.
+    monkeypatch.setattr(fitq2.Fitq2ContainerWriter, "_write_shard", staticmethod(orig_write_shard))
+    res_small = wr_small.write(ckpt_dir, max_shard_bytes=None, overwrite=True)
+    assert len(res_small["shards"]) == 1
+    assert sorted(p.name for p in ckpt_dir.glob("*.safetensors")) == ["model.safetensors"]
+    assert [p.name for p in tmp_path.iterdir()] == ["ckpt"]
+    new_manifest_raw = (ckpt_dir / fitq2.MANIFEST).read_bytes()
+    new_manifest = json.loads(new_manifest_raw.decode("utf-8"))
+    assert len(new_manifest["meta"]["shards"]) == 1
+    assert new_manifest["meta"]["weights_sha256"] == res_small["weights_sha256"]
+
+
+def test_encode_projections_reuses_canonical_sign_in_and_content_dedup_key(monkeypatch):
+    """encode_projections reuses one canonical fitq_su per (sign_in_key, K, seed) and tags shared raw Hessians;
+    fitq._su_dedup_key keys on sign content (not object id)."""
+    su_a = fitq2.derive_sign_in("L0.in.core.k128", 128, seed=787)
+    su_a_copy = su_a.clone()
+    su_b = fitq2.derive_sign_in("L0.in.other.k128", 128, seed=787)
+    assert su_a is not su_a_copy
+    assert F._su_dedup_key(su_a, su_a.reshape(128, 1)) == F._su_dedup_key(su_a_copy, su_a_copy.reshape(128, 1))
+    assert F._su_dedup_key(su_a, su_a.reshape(128, 1)) != F._su_dedup_key(su_b, su_b.reshape(128, 1))
+
+    captured_entries = []
+    real_many = F.quantize_fitq_many
+
+    def _spy_many(entries, *args, **kwargs):
+        captured_entries.extend([(h, qa) for _, h, qa in entries])
+        return real_many(entries, *args, **kwargs)
+
+    monkeypatch.setattr(F, "quantize_fitq_many", _spy_many)
+    g = torch.Generator().manual_seed(111)
+    H_shared = _make_H_cpu(128)
+    skey = fitq2.sign_in_record_name(0, "core", 128)
+    specs = [
+        {"weight": torch.randn(128, 128, generator=g) * 0.05, "H_data": H_shared, "code": "plain8", "sign_in_key": skey}
+        for _ in range(3)
+    ]
+    fitq2.encode_projections(specs, device="cpu")
+    assert len(captured_entries) == 3
+    sus = [qa["fitq_su"] for _, qa in captured_entries]
+    raw_keys = [h["_shared_raw_key"] for h, _ in captured_entries]
+    assert sus[0] is sus[1] is sus[2]
+    assert raw_keys[0] == raw_keys[1] == raw_keys[2]
+
 
 # --------------------------------------------------------------------------------------------- CUDA end-to-end 10 codes
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -493,10 +623,18 @@ def test_cuda_all_10_codes_solo_batched_decode_and_oracle(code, tmp_path):
     torch.cuda.synchronize()
     assert np.array_equal(rot_cuda.view(np.uint32), rot_oracle.view(np.uint32))
 
-    # Reasonable quantization fidelity
-    orig = fitq2.reconstruct_unrotated(src, rec0.s_row, code, sign_in=rec0.sign_in, out_signs=rec0.out_signs, unit=rec0.unit)
-    rel = float(np.sum((orig - w0.numpy()) ** 2) / np.sum(w0.numpy() ** 2))
-    assert rel < (0.25 if code == "fq2" else 0.12), f"{code} rel err {rel}"
+    # Tight per-code independent oracle check against original source weight W (never trusting fitq2's own decoder!)
+    orig_oracle = _oracle_unrotate(rot_oracle, rec0.sign_in, fitq2.ROTATION, rec0.out_signs, fitq2.ROTATION)
+    orig_f2 = fitq2.reconstruct_unrotated(src, rec0.s_row, code, sign_in=rec0.sign_in, out_signs=rec0.out_signs, unit=rec0.unit)
+    np.testing.assert_allclose(orig_f2, orig_oracle, rtol=1e-6, atol=1e-7)
+    w_np = w0.numpy()
+    rel = float(np.sum((orig_oracle - w_np) ** 2) / np.sum(w_np ** 2))
+    assert rel < _MAX_SOURCE_REL_ERR[code], f"{code} source rel err {rel:.6e} >= {_MAX_SOURCE_REL_ERR[code]}"
+    diff = (orig_oracle - w_np).astype(np.float64)
+    H_np = H0["H"].numpy().astype(np.float64)
+    h_rel = float(np.sum((diff @ H_np) * diff) / np.sum((w_np.astype(np.float64) @ H_np) * w_np.astype(np.float64)))
+    assert h_rel < _MAX_SOURCE_REL_ERR[code], f"{code} independent hessian rel err {h_rel:.6e} >= {_MAX_SOURCE_REL_ERR[code]}"
+    assert abs(h_rel - m0["hessian_weighted_relative_error"]) <= max(1e-6, 1e-3 * m0["hessian_weighted_relative_error"])
     assert m0["hessian_metric_status"] == "ok"
 
     # Container write passes
@@ -504,3 +642,159 @@ def test_cuda_all_10_codes_solo_batched_decode_and_oracle(code, tmp_path):
     wr.add_linear(f"model.layers.0.proj_{code}_0.weight", rec0, layer=0, role="core", sign_in_name=skey)
     wr.add_linear(f"model.layers.0.proj_{code}_1.weight", rec1, layer=0, role="core", sign_in_name=skey)
     wr.write(tmp_path / f"ckpt_{code}")
+
+
+@cuda
+@pytest.mark.parametrize("code", ("fq4", "fq6"))
+def test_cuda_beam_ldlq_keep_2048_fused_vs_ref_and_oracle(code):
+    """Exercise fitq_beam.cu keep in 1025..2048 (ldlq_load_tile / ldlq_finalize_tile) for fq4 & fq6:
+    fused-vs-ref exact match (both direct_trellis=True and False) + independent oracle vs source weight."""
+    icode = fitq2.internal_code(code)
+    g = torch.Generator().manual_seed(20480 + (0 if code == "fq4" else 1))
+    Wd = (torch.randn(128, 128, generator=g, dtype=torch.float32) * 0.05).cuda()
+    L_mat = torch.tril(torch.randn(128, 128, generator=g, dtype=torch.float32) * 0.01, diagonal=-1).cuda()
+
+    # 1. Fused (fitq_beam_kernel KM=2048, NT=1024, LDLQ_MODE=true) == pmsplit ref bit-for-bit
+    wq_f, tr_f, sr_f = F._ldlq_split_impl(Wd.clone(), L_mat, icode, 2048, direct_trellis=True, use_beam=True)
+    wq_r, tr_r, sr_r = F._ldlq_split_impl(Wd.clone(), L_mat, icode, 2048, direct_trellis=True, use_beam=False)
+    assert torch.equal(wq_f.view(torch.int32), wq_r.view(torch.int32))
+    assert torch.equal(tr_f, tr_r)
+    assert torch.equal(sr_f.view(torch.int32), sr_r.view(torch.int32))
+
+    # Also verify words_out path (direct_trellis=False) in ldlq_finalize_tile at keep=2048.
+    wq_w_f, wd_f, sr_w_f = F._ldlq_split_impl(Wd[:32].clone(), L_mat[:32, :32], icode, 2048, direct_trellis=False, use_beam=True)
+    wq_w_r, wd_r, sr_w_r = F._ldlq_split_impl(Wd[:32].clone(), L_mat[:32, :32], icode, 2048, direct_trellis=False, use_beam=False)
+    assert torch.equal(wq_w_f.view(torch.int32), wq_w_r.view(torch.int32))
+    assert torch.equal(wd_f, wd_r)
+    assert torch.equal(sr_w_f.view(torch.int32), sr_w_r.view(torch.int32))
+
+    # 2. End-to-end encode_projection(keep=2048) -> independent oracle decode vs source weight W
+    n, k = 128, 128
+    w0 = torch.randn(n, k, generator=g, dtype=torch.float32) * 0.05
+    acts = torch.randn(512, k, generator=g, dtype=torch.float32)
+    H0 = {"H": (acts.T @ acts).contiguous(), "count": 512, "finalized": False, "single_use": True}
+    skey = fitq2.sign_in_record_name(0, "core", k)
+    rec, m = fitq2.encode_projection(w0, H0, code, device="cuda:0", keep=2048, sign_in_key=skey)
+    rot_oracle = _oracle_reconstruct_rotated(rec.streams, rec.s_row, code)
+    rot_cuda = fitq2.reconstruct_rotated(
+        torch.from_numpy(rec.streams.view(np.int32)).cuda(),
+        torch.from_numpy(rec.s_row).cuda(),
+        code,
+        unit=rec.unit,
+    ).cpu().numpy()
+    torch.cuda.synchronize()
+    assert np.array_equal(rot_cuda.view(np.uint32), rot_oracle.view(np.uint32))
+    orig_oracle = _oracle_unrotate(rot_oracle, rec.sign_in, fitq2.ROTATION, rec.out_signs, fitq2.ROTATION)
+    rel = float(np.sum((orig_oracle - w0.numpy()) ** 2) / np.sum(w0.numpy() ** 2))
+    assert rel < _MAX_SOURCE_REL_ERR[code], f"{code} keep=2048 source rel err {rel:.6e} >= {_MAX_SOURCE_REL_ERR[code]}"
+    assert m["hessian_metric_status"] == "ok"
+
+
+@cuda
+@pytest.mark.parametrize("code", ("fq4", "fq6"))
+def test_cuda_supernova_gt_2xsm_tiles_fused_vs_ref_and_oracle(code):
+    """Exercise fitq_beam.cu Supernova > 2*SM tiles branch (NT=256, 4 blk/SM) for fq4 & fq6:
+    dynamically size N >= 32*SM + 128 (rounded up to multiple of 128), verify fused == ref bit-for-bit,
+    and verify independent oracle decode vs source weight W within tight per-code bound."""
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    n = ((32 * sm_count + 128 + 127) // 128) * 128
+    assert n % 128 == 0 and (n // 16) > 2 * sm_count
+    icode = fitq2.internal_code(code)
+    g = torch.Generator().manual_seed(32000 + (0 if code == "fq4" else 1))
+
+    # 1. Fused (Supernova > 2*SM NT=256) == pmsplit ref bit-for-bit across 2 K-blocks with LDLQ feedback.
+    Wd = (torch.randn(32, n, generator=g, dtype=torch.float32) * 0.05).cuda()
+    L_mat = torch.tril(torch.randn(32, 32, generator=g, dtype=torch.float32) * 0.01, diagonal=-1).cuda()
+    wq_f, tr_f, sr_f = F._ldlq_split_impl(Wd.clone(), L_mat, icode, 128, direct_trellis=True, use_beam=True)
+    wq_r, tr_r, sr_r = F._ldlq_split_impl(Wd.clone(), L_mat, icode, 128, direct_trellis=True, use_beam=False)
+    assert torch.equal(wq_f.view(torch.int32), wq_r.view(torch.int32))
+    assert torch.equal(tr_f, tr_r)
+    assert torch.equal(sr_f.view(torch.int32), sr_r.view(torch.int32))
+
+    # 2. End-to-end encode_projection on [N, 128] -> independent oracle decode on head/mid/tail 128-row blocks
+    #    (including the >2*SM tail tiles!) + full matrix rel error vs source weight W.
+    k = 128
+    w0 = torch.randn(n, k, generator=g, dtype=torch.float32) * 0.05
+    acts = torch.randn(512, k, generator=g, dtype=torch.float32)
+    H0 = {"H": (acts.T @ acts).contiguous(), "count": 512, "finalized": False, "single_use": True}
+    skey = fitq2.sign_in_record_name(0, "core", k)
+    rec, m = fitq2.encode_projection(w0, H0, code, device="cuda:0", keep=128, sign_in_key=skey)
+    rot_cuda = fitq2.reconstruct_rotated(
+        torch.from_numpy(rec.streams.view(np.int32)).cuda(),
+        torch.from_numpy(rec.s_row).cuda(),
+        code,
+        unit=rec.unit,
+    ).cpu().numpy()
+    torch.cuda.synchronize()
+    # Independent scalar oracle verification on head, middle, and >2*SM tail 128-row blocks.
+    w_np = w0.numpy()
+    for blk_row in (0, (n // 256) * 128, n - 128):
+        t0, t1 = blk_row // 16, (blk_row + 128) // 16
+        rot_blk_oracle = _oracle_reconstruct_rotated(rec.streams[:, t0:t1, :], rec.s_row[blk_row:blk_row + 128], code)
+        assert np.array_equal(rot_cuda[blk_row:blk_row + 128].view(np.uint32), rot_blk_oracle.view(np.uint32))
+        blk_os = rec.out_signs[blk_row // 32:(blk_row + 128) // 32]
+        orig_blk = _oracle_unrotate(rot_blk_oracle, rec.sign_in, fitq2.ROTATION, blk_os, fitq2.ROTATION)
+        blk_rel = float(np.sum((orig_blk - w_np[blk_row:blk_row + 128]) ** 2) / np.sum(w_np[blk_row:blk_row + 128] ** 2))
+        assert blk_rel < _MAX_SOURCE_REL_ERR[code], f"{code} supernova >2*SM blk@{blk_row} rel {blk_rel:.6e}"
+    orig_full = fitq2.reconstruct_unrotated(
+        rec.streams, rec.s_row, code, sign_in=rec.sign_in, out_signs=rec.out_signs, unit=rec.unit
+    )
+    full_rel = float(np.sum((orig_full - w_np) ** 2) / np.sum(w_np ** 2))
+    assert full_rel < _MAX_SOURCE_REL_ERR[code], f"{code} supernova >2*SM full rel {full_rel:.6e}"
+    assert m["hessian_metric_status"] == "ok"
+
+
+@cuda
+def test_cuda_qkv_shared_sign_in_factors_hessian_once(monkeypatch):
+    """q/k/v sharing H and sign_in (via sign_in_key OR distinct cloned sign_in tensors) factor H only once,
+    while distinct sign_in vectors never falsely deduplicate."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import quantize as Q
+
+    calls = 0
+    real_finalize = Q.finalize_capture_H
+
+    def _counting_finalize(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(Q, "finalize_capture_H", _counting_finalize)
+
+    g = torch.Generator().manual_seed(4242)
+    n, k = 128, 128
+    ws = [torch.randn(n, k, generator=g, dtype=torch.float32) * 0.05 for _ in range(3)]
+    acts = torch.randn(512, k, generator=g, dtype=torch.float32)
+    H_shared = {"H": (acts.T @ acts).contiguous(), "count": 512, "finalized": False, "single_use": True}
+    skey = fitq2.sign_in_record_name(0, "core", k)
+
+    # 1. Shared sign_in_key -> H factored once for all 3 (q, k, v).
+    calls = 0
+    res_key = fitq2.encode_projections(
+        [{"weight": w, "H_data": H_shared, "code": "fq4", "keep": 64, "sign_in_key": skey} for w in ws],
+        device="cuda:0",
+    )
+    assert calls == 1, f"expected 1 H factorization for q/k/v sharing sign_in_key, got {calls}"
+
+    # 2. Distinct cloned sign_in tensors with identical values -> still factored once (content hash dedup!).
+    su_base = fitq2.derive_sign_in(skey, k, seed=787)
+    calls = 0
+    res_clones = fitq2.encode_projections(
+        [{"weight": w, "H_data": H_shared, "code": "fq4", "keep": 64, "sign_in": su_base.clone()} for w in ws],
+        device="cuda:0",
+    )
+    assert calls == 1, f"expected 1 H factorization for q/k/v with distinct cloned sign_in tensors, got {calls}"
+    for (r_a, _), (r_b, _) in zip(res_key, res_clones):
+        assert np.array_equal(r_a.streams, r_b.streams)
+        assert np.array_equal(r_a.s_row.view(np.uint32), r_b.s_row.view(np.uint32))
+
+    # 3. Two distinct sign_in keys across 3 projections -> factored exactly twice (no false dedup!).
+    calls = 0
+    fitq2.encode_projections(
+        [
+            {"weight": ws[0], "H_data": H_shared, "code": "fq4", "keep": 64, "sign_in_key": "L0.in.a.k128"},
+            {"weight": ws[1], "H_data": H_shared, "code": "fq4", "keep": 64, "sign_in_key": "L0.in.a.k128"},
+            {"weight": ws[2], "H_data": H_shared, "code": "fq4", "keep": 64, "sign_in_key": "L0.in.b.k128"},
+        ],
+        device="cuda:0",
+    )
+    assert calls == 2, f"expected 2 H factorizations for 2 distinct sign_in keys, got {calls}"

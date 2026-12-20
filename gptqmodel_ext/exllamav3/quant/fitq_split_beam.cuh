@@ -24,7 +24,7 @@ std::vector<at::Tensor> fitq_split_encode_tiles(
     double unit);
 
 // Zero-sync fused LDLQ 16-row block quantizer for experimental Q2/Q3 split-trellis codes.
-// Reads (b_w + comp) / srow directly in tensor-core tile order, runs both tail-biting beam passes,
+// Reads (b_w + comp) / srow directly in FITQ 2.0 row-major tile order (p = 16*n + k), runs both tail-biting beam passes,
 // writes dequantized b_q_out [16, out], optional diff_out = b_w - b_q_out [16, out], and raw unpacked
 // states_out [out/16, 64] int64 (decoupled from tile word packing).
 // Accumulates status flags into status_acc [1] int32 on device (bit 0: non-finite target,

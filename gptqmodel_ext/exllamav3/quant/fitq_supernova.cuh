@@ -5,13 +5,13 @@
 //   - Q3, kS_c=8, L=32, f_bits=0 (fitq_fq2    / fq2,   SCR_UNI   2-IDP screen,     PACK_Q0)
 //   - Q2, kS_c=8, L=32, f_bits=1 (fitq_fq3    / fq3,   SCR_BIMOD 2-VABSDIFF4+IDP,  PACK_STREAM)
 //   - Q2, kS_c=6, L=24, f_bits=2 (fitq_q2k3p5 / fq3p5, USE_Q8    qerr1_u32+q23[36], PACK_STREAM)
-//   - Q3, kS_c=8, L=32, f_bits=2 (fitq_t4     / fq4,   USE_Q8    qerr1_u32+q23[52], PACK_MC2)
+//   - Q3, kS_c=8, L=32, f_bits=2 (fitq_t4     / fq4,   USE_Q8    qerr1_u32+q23[52], PACK_PLANAR2)
 //   - Q3, kS_c=8, L=32, f_bits=3 (fitq_q3k5   / fq5,   USE_Q8    qerr1_u32+q23[52], PACK_STREAM)
-//   - Q4, kS_c=8, L=32, f_bits=4 (fitq_q4k6   / fq6,   USE_Q8    3-load u8,        PACK_MC4)
+//   - Q4, kS_c=8, L=32, f_bits=4 (fitq_q4k6   / fq6,   USE_Q8    3-load u8,        PACK_PLANAR4)
 //
 // Preserves 100% bit-identical states, tie-breaks (min (cost, prev_cost, prev_g) on dedup;
 // min (tot, prev_cost, prev_g, sym) on exhaustive 4-step closure; min f on fine ties), and
-// packed MC / Q / stream tile words vs the reference beam rules on SM120 and SM121.
+// packed planar / Q0 / stream tile words vs the reference beam rules on SM120 and SM121.
 //
 // Include inside an anonymous namespace in each consumer .cu translation unit.
 
@@ -491,7 +491,7 @@ struct SnIO {
   float* b_q_out;            // LDLQ mode: [16, out_dim] or nullptr
   float* diff_out;           // LDLQ mode: [16, out_dim] or nullptr
   int64_t* states_out;       // [B, 64] or nullptr
-  int64_t* words_out;        // MC2/MC4 [B, 32|48] or nullptr
+  int64_t* words_out;        // planar fq4/fq6 [B, 32|48] or nullptr
   uint32_t* trellis_u32_out; // packed u32 [B, W] or nullptr
   int* status_out;           // optional [B] (q2_l24)
   int* status_acc;           // optional [1] device bitmask: 1=nonfin, 2=retry/nofin, 4=nonfin_q
