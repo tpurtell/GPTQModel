@@ -899,14 +899,22 @@ def test_the_projection_entry_checks_the_fitq_options():
 def test_code_ids_and_tile_widths():
     """docs/exl3-fitq-layout.md 2.1: the marker is the code id, each code has its own 16 * rate int16 tile, and no width
     is ever truncated (2.5 is q3k2p5, not fq2)."""
-    assert sorted(F.CODES_BY_ID) == [4, 8, 1035, 1046, 2020, 2030, 10235, 10325, 10345, 10355]
-    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {2: 2020, 2.5: 10325, 3: 2030, 3.5: 10235, 4: 4, 4.5: 10345,
-                                                                5: 1035, 5.5: 10355, 6: 1046, 8: 8}
-    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 4.5: 72, 5: 80,
+    assert sorted(F.CODES_BY_ID) == [4, 8, 1035, 1046, 2020, 2030, 10235, 10325, 10345, 10355,
+                                     20050, 20075, 20100, 20125, 20150, 20175]
+    assert {b: c.code_id for b, c in F.FITQP_CODES.items()} == {0.5: 20050, 0.75: 20075, 1: 20100, 1.25: 20125,
+                                                                1.5: 20150, 1.75: 20175, 2: 2020, 2.5: 10325, 3: 2030,
+                                                                3.5: 10235, 4: 4, 4.5: 10345, 5: 1035, 5.5: 10355,
+                                                                6: 1046, 8: 8}
+    assert {b: c.tile_width for b, c in F.FITQP_CODES.items()} == {0.5: 8, 0.75: 12, 1: 16, 1.25: 20, 1.5: 24, 1.75: 28,
+                                                                   2: 32, 2.5: 40, 3: 48, 3.5: 56, 4: 64, 4.5: 72, 5: 80,
                                                                    5.5: 88, 6: 96, 8: 128}
     assert set(F.CODES_BY_ID.values()) == set(F.FITQP_CODES.values())
-    assert F.TILE_WIDTHS == {32, 40, 48, 56, 64, 72, 80, 88, 96}
-    assert all(code.default_keep == 1024 for code in F.CODES_BY_ID.values())
+    assert F.TILE_WIDTHS == {8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96}
+    # FORMAT_2_DEV.md section 2 default keeps (effort 1x): 1024 from fq2 up, per code below 2 bits.
+    assert {c.name: c.default_keep for c in F.LOWBIT_CODES} == {
+        "fitq_fq0p5": 2048, "fitq_fq0p75": 512, "fitq_fq1": 1024, "fitq_fq1p25": 1024, "fitq_fq1p5": 512,
+        "fitq_fq1p75": 2048}
+    assert all(code.default_keep == 1024 for code in F.CODES_BY_ID.values() if code not in F.LOWBIT_CODES)
     assert F.width_key(2.0) == 2 and isinstance(F.width_key(2.0), int) and F.width_key(2.5) == 2.5
     assert F.code_for_width(2.5).name == "fitq_q3k2p5" and F.code_of_id(10325) is F.Q3K2P5
     for bad in (2.4, 7, 25, True, "2.5", None):
