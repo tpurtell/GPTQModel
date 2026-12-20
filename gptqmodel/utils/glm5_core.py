@@ -41,16 +41,18 @@ def _projection_inputs(weight, raw_hessian, *, bits, seed, sigma, device, codebo
         raise ValueError("unsupported EXL3 codebook")
     if apply_out_scales is not None and not isinstance(apply_out_scales, bool):
         raise ValueError("apply_out_scales must be None, True, or False")
-    # FITQ also takes 2.5 (q3k2p5), 3.5 (q2k3p5), 4.5 (q3k4p5) and 5.5 (q3k5p5), MUL1 half-rate 1.5 / 2.5 / 3.5.
+    # FITQ also takes 2.5 (q3k2p5), 3.5 (q2k3p5), 4.5 (q3k4p5) and 5.5 (q3k5p5) and the FITQ 2.0 codes below 2 bits
+    # 0.5, 0.75, 1.25, 1.5 and 1.75 (fq0p5..fq1p75); MUL1 half-rate 1.5 / 2.5 / 3.5.
     fractional = (
-        (codebook == "fitq" and isinstance(bits, float) and bits in (2.5, 3.5, 4.5, 5.5))
+        (codebook == "fitq" and isinstance(bits, float) and bits in (0.5, 0.75, 1.25, 1.5, 1.75, 2.5, 3.5, 4.5, 5.5))
         or (codebook == "mul1" and isinstance(bits, float) and bits in (1.5, 2.5, 3.5))
     )
     if ((isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 8) and not fractional
             or isinstance(seed, bool) or not isinstance(seed, int)
             or isinstance(sigma, bool) or not isinstance(sigma, (int, float))
             or not math.isfinite(sigma) or sigma <= 0):
-        raise ValueError("GLM projection requires integer bits in 1..8 (FITQ also 2.5/3.5/4.5/5.5, MUL1 also 1.5/2.5/3.5), "
+        raise ValueError("GLM projection requires integer bits in 1..8 (FITQ also 0.5/0.75/1.25/1.5/1.75/2.5/3.5/4.5/5.5, "
+                         "MUL1 also 1.5/2.5/3.5), "
                          "integer seed and positive finite sigma")
     if not marked.supports(bits):
         raise ValueError(f"the {codebook.upper()} codebook does not support {bits} bits")
