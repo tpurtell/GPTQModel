@@ -102,6 +102,7 @@ def _source_files() -> list[str]:
         "quant/fitq_ozaki.cu",
         "quant/fitq_q2_l24.cu",
         "quant/fitq_v4.cu",
+        "quant/fitq2_v4.cu",
         "quant/fitq2_v8.cu",
         "quant/fitq2_v16.cu",
         "quant/fitq2_lowbit.cu",

@@ -12,8 +12,8 @@
 # FORMAT.md sections 5.2, 6.1, 6.3, 6.6, 6.7, the FITQ 2.0-dev draft FORMAT_2_DEV.md and
 # fitq/convert/{trellis,quantizers,rounding}.py, fitq/convert/enc/{pmvit.py,pmsplit.cu}. The CUDA encoders are the
 # vendored gptqmodel_ext/exllamav3/quant/fitq_pmsplit.cu and fitq_beam.cu (t4, q4k6), fitq_split_beam.cu (fq2, fq3,
-# q3k5), fitq_q2_l24.cu (q2k3p5), fitq_v4.cu (q3k2p5, q3k4p5, q3k5p5, fq1p75), fitq2_v16.cu (fq0p5, fq0p75) and
-# fitq2_v8.cu (fq1, fq1p25, fq1p5); the last two and the fq1p75 path are the 2.0 reference's fused encoders
+# q3k5), fitq_q2_l24.cu (q2k3p5), fitq_v4.cu (q3k2p5, q3k4p5, q3k5p5), fitq2_v16.cu (fq0p5, fq0p75), fitq2_v8.cu
+# (fq1, fq1p25, fq1p5) and fitq2_v4.cu (fq1p75); the last three are the 2.0 reference's fused encoders
 # (fitq/convert/enc/fitq2_v16_fused.cu, fitq2_v8_fused.cu, fitq2_v4_fused.cu), byte-identical to fitq2_viterbi.cu.
 #
 # The FITQ codes and their units are FITQ 2.0's (FORMAT_2_DEV.md section 2: fq0p5, fq0p75, fq1, fq1p25, fq1p5,

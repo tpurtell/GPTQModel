@@ -15,6 +15,6 @@ std::vector<at::Tensor> fitq2_lowbit_encode_tiles(
   if (V == 8 && L == 32 && ((mode == 16 && kS == 8 && max_c == 15) || (mode == 1 && (kS == 10 || kS == 12) && max_c == 30)))
     return fitq2_v8_encode_tiles(X, mode, L, kS, max_c, K, centre, unit, exact);
   if (V == 4 && mode == 1 && L == 32 && kS == 7 && max_c == 30)
-    return fitq2_v4_encode_tiles(X, K, centre, unit, exact);
+    return fitq2_v4_encode_tiles(X, mode, L, kS, max_c, K, centre, unit, exact);
   TORCH_CHECK(false, "fitq2_lowbit: no encoder for mode ", mode, ", V ", V, ", L ", L, ", kS ", kS, ", max_c ", max_c);
 }
