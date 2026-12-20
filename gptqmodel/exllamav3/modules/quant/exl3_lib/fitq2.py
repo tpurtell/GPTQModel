@@ -2,7 +2,7 @@
 #
 # FITQ 2.0 native encoder interface, decoder, dead-output policy, and safetensors container writer.
 # Conforms to FORMAT_2_DEV.md (input-major 16x16 tiles, row-major in-tile placement p = 16*n + k,
-# planar coarse/fine streams for all 9 trellis codes fq2..fq6, raw row-major uint8 [N, K] for plain8,
+# planar coarse/fine streams for all 15 trellis codes fq0p5..fq6, raw row-major uint8 [N, K] for plain8,
 # 128-wide Sylvester Hadamard input/output rotations with LSB-first packed 1-bit sign streams,
 # canonical fitq_manifest.json with float-free weights_sha256 and signature, 256B tensor alignment,
 # and 16 KiB shard alignment).
@@ -56,8 +56,15 @@ SHARD_METADATA: dict[str, str] = {
 
 V1_FORBIDDEN_CODES: frozenset[str] = frozenset({"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"})
 
-# Canonical 10-code FITQ 2.0 ladder supported by GPT-QModel's fast CUDA/Torch encoders.
+# Canonical 16-code FITQ 2.0 ladder supported by GPT-QModel's fast CUDA/Torch encoders (the codes below 2 bits
+# have 16 steps of 16 values, 32 steps of 8 or, fq1p75, 64 steps of 4 per tile).
 V2_CODES: dict[str, dict[str, Any]] = {
+    "fq0p5":  {"internal": fitq.FQ0P5,  "bits": 0.5,  "words": 4,  "centre": 1.5,   "unit_bits": 0x3F40BFF2},
+    "fq0p75": {"internal": fitq.FQ0P75, "bits": 0.75, "words": 6,  "centre": 1.0,   "unit_bits": 0x3FA43882},
+    "fq1":    {"internal": fitq.FQ1,    "bits": 1,    "words": 8,  "centre": 7.5,   "unit_bits": 0x3E56958A},
+    "fq1p25": {"internal": fitq.FQ1P25, "bits": 1.25, "words": 10, "centre": 15.0,  "unit_bits": 0x3E18AD25},
+    "fq1p5":  {"internal": fitq.FQ1P5,  "bits": 1.5,  "words": 12, "centre": 15.0,  "unit_bits": 0x3E19EED5},
+    "fq1p75": {"internal": fitq.FQ1P75, "bits": 1.75, "words": 14, "centre": 15.0,  "unit_bits": 0x3E24ED9B},
     "fq2":    {"internal": fitq.FQ2,    "bits": 2,   "words": 16, "centre": 22.5,  "unit_bits": 0x3E004030},
     "fq2p5":  {"internal": fitq.Q3K2P5, "bits": 2.5, "words": 20, "centre": 22.5,  "unit_bits": 0x3E05617A},
     "fq3":    {"internal": fitq.FQ3,    "bits": 3,   "words": 24, "centre": 19.0,  "unit_bits": 0x3E18A01C},
@@ -119,8 +126,8 @@ _ALIGNED_PART_FIELDS: frozenset[str] = frozenset({"streams", "u8", "s_row", "sca
 
 # --------------------------------------------------------------------------------------------- code lookup
 def v2_code_name(code_or_bits: Any) -> str:
-    """Resolve a FITQ 2.0 code name (`fq2`..`fq6`, `plain8`), internal name (`fitq_t4`..), code object,
-    or width (`2`, `2.5`, .., `8`) to its canonical FITQ 2.0 name. Refuses illegal v1 names (`t2`..`t6`)."""
+    """Resolve a FITQ 2.0 code name (`fq0p5`..`fq6`, `plain8`), internal name (`fitq_t4`..), code object,
+    or width (`0.5`, `0.75`, .., `8`) to its canonical FITQ 2.0 name. Refuses illegal v1 names (`t2`..`t6`)."""
     if isinstance(code_or_bits, str):
         if code_or_bits in V1_FORBIDDEN_CODES:
             raise ValueError(f"FITQ 1.0 code {code_or_bits!r} is illegal in FITQ 2.0 (use {ALL_V2_CODES})")
@@ -235,7 +242,7 @@ def derive_sign_in(key: str, k: int, *, seed: int = 787) -> torch.Tensor:
 class LinearRecord:
     """One FITQ 2.0 encoded matrix in native 2.0 order, matching MCQ C8's ``LinearRecord`` contract.
 
-    - ``code``: canonical FITQ 2.0 code name (`fq2`..`fq6`, `plain8`).
+    - ``code``: canonical FITQ 2.0 code name (`fq0p5`..`fq6`, `plain8`).
     - ``shape``: ``(N, K)`` output-by-input dimensions.
     - ``s_row``: ``float32 [N]``, finite normal positive values.
     - ``sign_in``: ``uint32 [(K + 31) // 32]`` LSB-first input signs (or None only when ``rot_in == 1``).
@@ -470,8 +477,9 @@ def _check_dead_outputs_policy(
 ) -> list[tuple[int, int]]:
     """Validate dead outputs before packing; return list of full dead ``[lo, hi)`` ``rot_out``-blocks for ``plain8``.
 
-    Exhaustive reachability proves no 64-step tail-biting tile of any FITQ 2.0 trellis code (`fq2`..`fq6`,
-    including `fq6`) can decode to all zero, and on `plain8` an isolated dead row inside a live `rot_out`-block
+    Exhaustive reachability proves no 64-step tail-biting tile of the trellis codes `fq2`..`fq6` (including `fq6`)
+    can decode to all zero; the codes below 2 bits are refused the same way (FITQ 2.0 1-bit out_signs cannot encode a
+    zero sign), and on `plain8` an isolated dead row inside a live `rot_out`-block
     receives Hadamard-mixed quantization error. Only full dead `rot_out`-blocks on `plain8` reconstruct to exact 0.0.
     """
     if not dead_outputs:
@@ -493,7 +501,7 @@ def _check_dead_outputs_policy(
         if not allow_inexact_dead_outputs:
             raise ValueError(
                 f"refusing to pack {code_name} projection with {len(dead_outputs)} dead output row(s) "
-                f"(first: {list(dead_outputs[:8])}): no 64-step tail-biting {code_name} tile can decode to exact 0.0 "
+                f"(first: {list(dead_outputs[:8])}): trellis code tiles do not decode dead rows to exact 0.0 "
                 f"and FITQ 2.0 1-bit out_signs cannot encode zero signs"
             )
         return []
