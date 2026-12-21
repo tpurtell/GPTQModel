@@ -3,8 +3,8 @@
 //
 // Adapted from the FITQ project by Morrowmake, licensed under the Apache License, Version 2.0
 // (http://www.apache.org/licenses/LICENSE-2.0): its fused CUDA encoder of the FITQ 2.0 codes with 4 values per
-// step, used here for fq1p75. The search, its exact fallback kernel and the launch table are vendored as they are;
-// changes for GPTQModel:
+// step, used here for fq1p75. The original exact fallback is retained.
+// Changes for GPTQModel:
 //   - the host entry point is fitq2_v4_encode_tiles (fitq2_lowbit.cuh), one start (the 2.0 default), with `exact`
 //     sending every tile to the exact fallback kernel;
 //   - the Python module, the row-major LDLQ wrapper and the decoder are removed (the GPTQModel encoder scales,
@@ -2806,7 +2806,9 @@ __device__ __noinline__ void dedup_smem_v4() {
     while (true) {
       const uint32_t prev = sf_smem_atomic_cas_u32(&ht_u[slot], 0xFFFFFFFFu, u);
       if (prev == 0xFFFFFFFFu || prev == u) break;
-      slot = (slot + 1u) & (uint32_t)(HT_N - 1);
+      // Different odd strides break up clusters and visit every slot of
+      // the power-of-two table. The selected slot is kept for the tie pass.
+      slot = (slot + ((u >> 9) | 1u)) & (uint32_t)(HT_N - 1);
     }
     sf_smem_red_min_u32(&ht_uc[slot], uc);
     return slot;
@@ -3135,7 +3137,7 @@ __device__ __noinline__ void select_beam_v4() {
     else return (uint32_t)buf_uniq_jb[i];
   };
 
-  constexpr int R_CACHE = (NT == 512) ? 4 : 8;  // 2048 items cached in registers (zero local spill!)
+  constexpr int R_CACHE = (NT == 512) ? 6 : 12;  // cache 3072 costs across selection passes
   uint32_t uc_reg[R_CACHE];
   #pragma unroll
   for (int r = 0; r < R_CACHE; r++) {

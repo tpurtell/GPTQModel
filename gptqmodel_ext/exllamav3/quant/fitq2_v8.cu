@@ -3,8 +3,8 @@
 //
 // Adapted from the FITQ project by Morrowmake, licensed under the Apache License, Version 2.0
 // (http://www.apache.org/licenses/LICENSE-2.0): its fused CUDA encoder of the FITQ 2.0 codes with 8 values per
-// step (fq1, fq1p25, fq1p5). The search, its exact fallback kernel and the launch table are vendored as they are;
-// changes for GPTQModel:
+// step (fq1, fq1p25, fq1p5). The original exact fallback is retained.
+// Changes for GPTQModel:
 //   - the host entry point is fitq2_v8_encode_tiles (fitq2_lowbit.cuh): one start (the 2.0 default), and
 //     `exact` sends every tile to the exact fallback kernel;
 //   - the Python module, the row-major LDLQ wrapper and the decoder are removed: the GPTQModel encoder scales,
@@ -37,6 +37,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <cfloat>
 #include <math.h>
 #include <algorithm>
 #include <map>
@@ -1721,6 +1722,153 @@ __device__ __noinline__ void flush_err8_2x_v8(int q_off_words, int qn) {
 // Candidate Evaluation: Kcur==1, ns==1, and Ultra-Fast e04 + Zero-Mul DP4A
 // ============================================================================
 
+#ifndef __HIP_PLATFORM_AMD__
+// fq1p5: a parent only contributes its low nibble to the low 16 bits of
+// (parent << 12 | symbol) * k. Thus four of the eight errors are shared
+// across a group. Separate the first eighth of the cost-bucketed beam so
+// that those cheap parents do not loosen every group's screening bound.
+template <int KSC, int KM, int NT>
+__device__ __noinline__ void eval_groups_v8() {
+    using L = LayV8<MODE_Q2, KSC, KM, NT>;
+    static_assert(KSC == 12 && KM == 512 && NT == 256);
+    auto* F = L::F();
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int parents = F->Kcur;
+    const uint32_t k0 = F->cur_K0p, k1 = F->cur_K1p;
+    const float T = F->T;
+    // Overlay the later hash scratch. Each warp can append 32 to either
+    // queue before draining 32 prefixes or 64 exact candidates.
+    uint32_t* queue = L::qlow_base() + wid * L::Q_PER_WARP;
+    uint32_t* prefix = L::qlow_base() + L::NW * L::Q_PER_WARP + wid * 64;
+    uint32_t* ids = L::qlow_base() + L::NW * (L::Q_PER_WARP + 64);
+    constexpr int NG = 32;
+    constexpr int NH = 1 << (KSC - 8);
+    int* bins = reinterpret_cast<int*>(ids + KM);
+    static_assert(L::o_qlow + (L::NW * (L::Q_PER_WARP + 64) + KM + NG) * 4 <= L::total);
+    auto group = [&](int j) { return (L::bGM()[j].x & 15) | ((j >= parents / 8) << 4); };
+    if (tid < NG) bins[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < parents; j += NT)
+        atomicAdd(&bins[group(j)], 1);
+    __syncthreads();
+    if (!wid) {
+        int inc = bins[lane];
+#pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            int y = __shfl_up_sync(V8_FULL, inc, d);
+            if (lane >= d) inc += y;
+        }
+        bins[lane] = inc;
+    }
+    __syncthreads();
+    for (int j = tid; j < parents; j += NT)
+        ids[atomicSub(&bins[group(j)], 1) - 1] = j;
+    __syncthreads();
+    const uint32_t bmq0 = F->dp_bmq0, bmq1 = F->dp_bmq1;
+    int qn = 0;
+    while (true) {
+        int bucket = lane == 0 ? atomicAdd(&F->next, 1) : 0;
+        bucket = __shfl_sync(V8_FULL, bucket, 0);
+        if (bucket >= NG) break;
+        const int end = bucket == NG - 1 ? parents : bins[bucket + 1];
+        for (int begin = bins[bucket]; begin < end; begin += 32) {
+            int j = begin + lane < end ? ids[begin + lane] : 0;
+            uint2 gm = L::bGM()[j];
+            float min_cost = __uint_as_float(__reduce_min_sync(V8_FULL, begin + lane < end ? gm.y : 0x7f800000u));
+            // As in the e04 screen, round the available budget up and the
+            // error bounds down. 1.00001 covers the seven FP32 additions.
+            float budget = fmaxf(FLT_MIN, __fmul_ru(__fsub_ru(T, min_cost), 1.00001f));
+            float limit0145 = __fsub_ru(budget, F->emin_other4_rd);
+            float limit04 = __fsub_ru(budget, F->emin_other6_rd);
+            int negative_threshold = begin + lane < end
+                                         ? v8_dp4a_neg_thr<MODE_Q2>(T, __uint_as_float(gm.y), true, F->dp_A_mul,
+                                                                    F->dp_slack_sum, F->dp_sum_4q2)
+                                         : 100000;
+            const uint32_t hi0 = (gm.x << KSC) * k0, hi1 = (gm.x << KSC) * k1;
+            int queued = 0;
+            // Transpose the work: each lane now holds one symbol. Accumulate
+            // the integer DP4A screen for bytes 0,1 once, then combine it
+            // with bytes 2,3 for each parent. Only exact FP32 costs are stored.
+            auto consume = [&](int count) {
+                uint32_t tag = prefix[lane < count ? lane : 0];
+                uint32_t sym = (tag & 0xf00) | L::ro()[tag & 255];
+                uint32_t sk0 = sym * k0, sk1 = sym * k1;
+                uint32_t lo =
+                    __byte_perm(sk0 + ((bucket & 15) << KSC) * k0, sk1 + ((bucket & 15) << KSC) * k1, 0x5410);
+                uint32_t c = lo - 15u * ((lo >> 4) & 0x0f0f0f0fu);
+                int partial = v8_dp4a_s8(c, c, 0);
+                partial = v8_dp4a_s8(c, __byte_perm(bmq0, bmq1, 0x5410), partial);
+                unsigned hits = 0;
+                // Round up to eight parents. Padding has negative_threshold=100000, greater
+                // than the maximum negative dot magnitude (8 * 30 * 128).
+                int width = min(end - begin, 32);
+#pragma unroll 1
+                for (int r = 0; r < width; r += 8) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        uint32_t a = sk0 + __shfl_sync(V8_FULL, hi0, r + i);
+                        uint32_t d = sk1 + __shfl_sync(V8_FULL, hi1, r + i);
+                        uint32_t hi = __byte_perm(a, d, 0x7632);
+                        uint32_t upper = hi - 15u * ((hi >> 4) & 0x0f0f0f0fu);
+                        int z = v8_dp4a_s8(upper, upper, partial + __shfl_sync(V8_FULL, negative_threshold, r + i));
+                        z = v8_dp4a_s8(upper, __byte_perm(bmq0, bmq1, 0x7632), z);
+                        hits = __funnelshift_l((uint32_t)z, hits, 1);
+                    }
+                }
+                hits = lane < count ? hits << (32 - ((width + 7) & ~7)) : 0;
+                for (unsigned m; (m = __ballot_sync(V8_FULL, hits != 0));) {
+                    int parent = __shfl_sync(V8_FULL, j, __clz(hits) & 31);
+                    if (hits) queue[qn + __popc(m & v8_lanemask_lt())] = (parent << 12) | tag;
+                    hits &= ~(0x80000000u >> (__clz(hits) & 31));
+                    qn += __popc(m);
+                    if (qn >= 64) {
+                        V8_SYNCWARP();
+                        flush_err8_2x_v8<MODE_Q2, KSC, KM, NT>(wid * L::Q_PER_WARP, 64);
+                        V8_SYNCWARP();
+                        qn -= 64;
+                        if (lane < qn) queue[lane] = queue[lane + 64];
+                        V8_SYNCWARP();
+                    }
+                }
+                V8_SYNCWARP();
+            };
+            // Enumerate all 16 high nibbles of each surviving low byte.
+            // The queue stores the low byte's sorted index for the usual flush.
+            for (int base = 0; base < 256 && F->e04_c8[base / 32] <= limit04; base += 32) {
+                int ki = base + lane;
+                float e = L::e04s()[ki];
+                uint2 sc = L::ro_sc()[ki];
+#pragma unroll 1
+                for (int h = 0; h < NH; h++) {
+                    int r0 = ((sc.x >> 8) + (((bucket & 15) * NH + h) * k0)) & 255;
+                    int r1 = ((sc.y >> 8) + (((bucket & 15) * NH + h) * k1)) & 255;
+                    float e15 = __fadd_rd(F->tab_err[1][(r0 >> 4) + (r0 & 15)], F->tab_err[5][(r1 >> 4) + (r1 & 15)]);
+                    bool ok = __fadd_rd(e, e15) <= limit0145;
+                    uint32_t m = __ballot_sync(V8_FULL, ok);
+                    if (ok) prefix[queued + __popc(m & v8_lanemask_lt())] = (h << 8) | ki;
+                    queued += __popc(m);
+                    if (queued >= 32) {
+                        V8_SYNCWARP();
+                        consume(32);
+                        queued -= 32;
+                        if (lane < queued) prefix[lane] = prefix[lane + 32];
+                        V8_SYNCWARP();
+                    }
+                }
+            }
+            if (queued) {
+                V8_SYNCWARP();
+                consume(queued);
+            }
+        }
+    }
+    if (qn) {
+        V8_SYNCWARP();
+        flush_err8_2x_v8<MODE_Q2, KSC, KM, NT>(wid * L::Q_PER_WARP, qn);
+    }
+}
+#endif
+
 template <int MODE, int KSC, int KM, int NT>
 __device__ __noinline__ void eval_hits_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
@@ -1784,6 +1932,38 @@ __device__ __noinline__ void eval_hits_v8(const V8FastIO& io) {
         return;
     }
 
+    auto finish = [&]() __attribute__((always_inline)) {
+        __syncthreads();
+
+        if (wid == 0) {
+            const int c = (lane < L::NP) ? F->p_cnt[lane] : 0;
+            const int ovf = __any_sync(V8_FULL, c > L::P_CAP) ? 1 : 0;
+            int inc = c;
+            #pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                const int y = __shfl_up_sync(V8_FULL, inc, off);
+                if (lane >= off) inc += y;
+            }
+            if (lane < L::NP) F->p_pref[lane] = (uint16_t)(inc - c);
+            if (lane == L::NP - 1) F->p_pref[L::NP] = (uint16_t)inc;
+            const int tot = __shfl_sync(V8_FULL, inc, L::NP - 1);
+            if (lane == 0) {
+                F->nraw = tot;
+                F->p_ovf = ovf;
+            }
+        }
+        __syncthreads();
+    };
+#ifndef __HIP_PLATFORM_AMD__
+    if constexpr (KSC == 12 && KM == 512 && NT == 256) {
+        if (!F->cur_c_bits && F->dp_use && F->dp4a_ok && T < 1e12f) {
+            eval_groups_v8<KSC, KM, NT>();
+            finish();
+            return;
+        }
+    }
+#endif
+
     // Main Fast Path: e04 sorted cutoff + zero-mul 2-IDP DP4A screen + 2x-ILP exact flush
     const unsigned lt = v8_lanemask_lt();
     const uint32_t bmq0 = F->dp_bmq0;
@@ -1807,7 +1987,8 @@ __device__ __noinline__ void eval_hits_v8(const V8FastIO& io) {
     // Load-balanced task splitting across warps
     const int nw = (Kcur + 31) >> 5;
     constexpr int SPLIT_WAYS = (KSC == 12) ? 4 : 2;
-    constexpr int NSP_MAX = (MODE == MODE_U4_V8) ? 12 : 16;
+    // Short U4 scans cost less than an extra warp task and queue flush.
+    constexpr int NSP_MAX = (MODE == MODE_U4_V8) ? 0 : 16;
     const int ns_p = (nw > NSP_MAX) ? NSP_MAX : nw;
     const int n_tasks = ns_p * SPLIT_WAYS + (nw - ns_p);
 
@@ -2113,26 +2294,7 @@ __device__ __noinline__ void eval_hits_v8(const V8FastIO& io) {
         V8_SYNCWARP();
         flush_err8_2x_v8<MODE, KSC, KM, NT>(wid * L::Q_PER_WARP, qn0);
     }
-    __syncthreads();
-
-    if (wid == 0) {
-        const int c = (lane < L::NP) ? F->p_cnt[lane] : 0;
-        const int ovf = __any_sync(V8_FULL, c > L::P_CAP) ? 1 : 0;
-        int inc = c;
-        #pragma unroll
-        for (int off = 1; off < 16; off <<= 1) {
-            const int y = __shfl_up_sync(V8_FULL, inc, off);
-            if (lane >= off) inc += y;
-        }
-        if (lane < L::NP) F->p_pref[lane] = (uint16_t)(inc - c);
-        if (lane == L::NP - 1) F->p_pref[L::NP] = (uint16_t)inc;
-        const int tot = __shfl_sync(V8_FULL, inc, L::NP - 1);
-        if (lane == 0) {
-            F->nraw = tot;
-            F->p_ovf = ovf;
-        }
-    }
-    __syncthreads();
+    finish();
 }
 
 // ============================================================================
@@ -4452,7 +4614,9 @@ void encode_tiles_core(
 
     const int64_t total_work = B * n_starts;
     const bool use_512 = (K <= 1024) && (total_work <= 2LL * dinfo.sm_count);
-    const bool use_256_q2_10 = (K <= 1024) && (!use_512) && (total_work <= 4LL * dinfo.sm_count);
+    // Prefer eight warps per CTA on long Q2-10 queues when occupancy allows it.
+    const bool use_256_q2_10 = (K <= 1024) && !use_512 &&
+        (total_work <= 4LL * dinfo.sm_count || 2 * dinfo.occ_fq1p25_1k_256 >= dinfo.occ_fq1p25_1k);
     int ctas_per_sm = 4;
     if (mode == MODE_U4_V8) {
         ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1_1k_512 : dinfo.occ_fq1_1k) : dinfo.occ_fq1_2k;

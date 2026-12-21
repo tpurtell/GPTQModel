@@ -3,8 +3,8 @@
 //
 // Adapted from the FITQ project by Morrowmake, licensed under the Apache License, Version 2.0
 // (http://www.apache.org/licenses/LICENSE-2.0): its fused CUDA encoder of the FITQ 2.0 codes with 16 values per
-// step (fq0p5, fq0p75). The search, its exact fallback kernel and the launch table are vendored as they are;
-// changes for GPTQModel:
+// step (fq0p5, fq0p75). The original exact fallback is retained.
+// Changes for GPTQModel:
 //   - the host entry point is fitq2_v16_encode_tiles (fitq2_lowbit.cuh): one start (the 2.0 default), and
 //     `exact` sends every tile to the exact fallback kernel;
 //   - the Python module, the row-major LDLQ wrapper and the decoder are removed: the GPTQModel encoder scales,
@@ -434,16 +434,16 @@ struct LayV16 {
     static constexpr int o_scratch  = up(o_bGM + KM * 8);
 
     // Persistent step tables (kept intact across retries in Overlay A+D):
-    //   LIN  (4w): B0[256], B1[256], B2[256], B3[256], Bq1[128], Bq2[128], Bq3[128], ro_sc[260], q_pre[260]
-    //   TERN (6w): B0[256], B2[256], B3[256], B1lo[16], B1hi[16], Bq1[16], Bq2[128], Bq3[128], ro_sc[4100], q_pre[4100]
+    //   LIN  (4w): B0[256], B1[256], B2[256], B3[256], Bq1[256], Bq2[256], Bq3[256], ro_sc[260], q_pre[260]
+    //   TERN (6w): B0[256], B2[256], B3[256], B1lo[16], B1hi[16], Bq1[16], Bq2[256], Bq3[256], ro_sc[4100], q_pre[4100]
     static constexpr int o_B0_err   = o_scratch;                                    // B0[256] (1024 B)
     static constexpr int o_B2_err   = o_B0_err + 256 * 4;                           // B2[256] (1024 B)
     static constexpr int o_B3_err   = o_B2_err + 256 * 4;                           // B3[256] (1024 B)
     static constexpr int o_B1_err   = o_B3_err + 256 * 4;                           // LIN: B1[256] (1024 B); TERN: B1lo[16]+B1hi[16] (128 B)
-    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // LIN: 128 B (0-conflict); TERN: 16 B exact B1hi
-    static constexpr int o_Bq2      = up(o_Bq1 + (IS_TERN ? 16 : 128));             // 128 B (0-conflict!)
-    static constexpr int o_Bq3      = up(o_Bq2 + 128);                              // 128 B (0-conflict!)
-    static constexpr int o_ro_sc    = up(o_Bq3 + 128);                              // (MAX_SYM_SMEM+4)*4 B
+    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // LIN: 256 B; TERN: 16 B exact B1hi
+    static constexpr int o_Bq2      = up(o_Bq1 + (IS_TERN ? 16 : 256));             // 256 B
+    static constexpr int o_Bq3      = up(o_Bq2 + 256);                              // 256 B
+    static constexpr int o_ro_sc    = up(o_Bq3 + 256);                              // (MAX_SYM_SMEM+4)*4 B
     static constexpr int o_q_pre    = up(o_ro_sc + (MAX_SYM_SMEM + 4) * 4);         // (MAX_SYM_SMEM+4) B
     static constexpr int o_trans    = up(o_q_pre + (MAX_SYM_SMEM + 4));
 
@@ -895,23 +895,23 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
         return (uint8_t)((q >= 255) ? 255 : ((q < 0) ? 0 : q));
     };
 
-    // Unified 0-bank-conflict uint8 byte tables (128 B each, 2-folded) + 32-bucket exact-prefix symbol pruning!
+    // Index the full product bytes. Folding two adjacent entries into
+    // their minimum sends many extra candidates to the costly FP32 flush.
+    // Keep the downward-rounded bounds and the existing safety margin.
     if (use_q8) {
         if constexpr (!IS_TERN) {
-            if (tid < 128) {
-                const int i0 = tid * 2, i1 = i0 + 1;
-                L::Bq1()[tid] = quant_u8(__fsub_rd(fminf(L::B1_full()[i0], L::B1_full()[i1]), F->B_min[1]));
-                L::Bq2()[tid] = quant_u8(__fsub_rd(fminf(L::B2_err()[i0],  L::B2_err()[i1]),  F->B_min[2]));
-                L::Bq3()[tid] = quant_u8(__fsub_rd(fminf(L::B3_err()[i0],  L::B3_err()[i1]),  F->B_min[3]));
+            if (tid < 256) {
+                L::Bq1()[tid] = quant_u8(__fsub_rd(L::B1_full()[tid], F->B_min[1]));
+                L::Bq2()[tid] = quant_u8(__fsub_rd(L::B2_err()[tid],  F->B_min[2]));
+                L::Bq3()[tid] = quant_u8(__fsub_rd(L::B3_err()[tid],  F->B_min[3]));
             }
         } else {
             if (tid < 16) {
                 L::Bq1()[tid] = quant_u8(__fsub_rd(L::B1hi_err()[tid], F->B_min[2]));
             }
-            if (tid < 128) {
-                const int i0 = tid * 2, i1 = i0 + 1;
-                L::Bq2()[tid] = quant_u8(__fsub_rd(fminf(L::B2_err()[i0], L::B2_err()[i1]), F->B_min[3]));
-                L::Bq3()[tid] = quant_u8(__fsub_rd(fminf(L::B3_err()[i0], L::B3_err()[i1]), F->B_min[4]));
+            if (tid < 256) {
+                L::Bq2()[tid] = quant_u8(__fsub_rd(L::B2_err()[tid], F->B_min[3]));
+                L::Bq3()[tid] = quant_u8(__fsub_rd(L::B3_err()[tid], F->B_min[4]));
             }
         }
     }
@@ -984,7 +984,7 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
                     const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
                     const int bkt = use_q8 ? (int)(qp >> 3) : 0;
                     const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
-                    dst_sc[pos] = (sc >> 1) | (sc << 31); // ROTR(sc, 1)
+                    dst_sc[pos] = sc;
                     dst_qp[pos] = qp;
                 }
             }
@@ -1025,10 +1025,8 @@ __device__ __noinline__ void flush_exact_v16(int q_off_words, int qn) {
     const uint32_t g0 = gm0.x, g1 = gm1.x;
     const float M0 = __uint_as_float(gm0.y), M1 = __uint_as_float(gm1.y);
 
-    const uint32_t scp0 = L::ro_sc()[ki0];
-    const uint32_t scp1 = v1 ? L::ro_sc()[ki1] : scp0;
-    const uint32_t sc0  = (scp0 << 1) | (scp0 >> 31); // ROTL(scp, 1) -> exact sc!
-    const uint32_t sc1  = (scp1 << 1) | (scp1 >> 31);
+    const uint32_t sc0 = L::ro_sc()[ki0];
+    const uint32_t sc1 = v1 ? L::ro_sc()[ki1] : sc0;
     const uint32_t sym0 = sc0 * K0p_inv;
     const uint32_t sym1 = sc1 * K0p_inv;
 
@@ -1179,24 +1177,13 @@ __device__ __noinline__ void eval_hits_v16() {
             }
         };
 
-        auto score4_q8 = [&](uint4 sc, uint32_t qp4, uint32_t hi_h, int neg_qlim, uint32_t& hmask) __attribute__((always_inline)) {
+        auto score4_q8 = [&](uint4 sc, uint32_t qp4, uint32_t hi, int neg_qlim, uint32_t& hmask) __attribute__((always_inline)) {
             auto eval1 = [&](uint32_t sc_p, uint32_t qp_u) __attribute__((always_inline)) -> uint32_t {
-                if constexpr (!IS_TERN) {
-                    const uint32_t A_m = (hi_h + sc_p) & 0x7F7F7F00u;
-                    const uint32_t o1 = __byte_perm(A_m, 0u, 0x4441u);
-                    const uint32_t o2 = __byte_perm(A_m, 0u, 0x4442u);
-                    const uint32_t o3 = A_m >> 24;
-                    const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
-                    return (uint32_t)s;
-                } else {
-                    const uint32_t A_h = hi_h + sc_p;
-                    const uint32_t A_m = A_h & 0x7F7F0000u;
-                    const uint32_t o1 = (A_h >> 11) & 0xFu;
-                    const uint32_t o2 = __byte_perm(A_m, 0u, 0x4442u);
-                    const uint32_t o3 = A_m >> 24;
-                    const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
-                    return (uint32_t)s;
-                }
+                const uint32_t product = hi + sc_p;
+                const uint32_t o1 = IS_TERN ? ((product >> 12) & 0xFu) : __byte_perm(product, 0u, 0x4441u);
+                const uint32_t o2 = __byte_perm(product, 0u, 0x4442u);
+                const uint32_t o3 = product >> 24;
+                return (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
             };
             const uint32_t d0 = eval1(sc.x, qp4 & 0xFFu);
             const uint32_t d1 = eval1(sc.y, __byte_perm(qp4, 0u, 0x4441u));
@@ -1211,8 +1198,7 @@ __device__ __noinline__ void eval_hits_v16() {
         auto score4_f32 = [&](uint4 sc, uint32_t hi, float lim_j, uint32_t& hmask) __attribute__((always_inline)) {
             auto eval1 = [&](uint32_t sc_p) __attribute__((always_inline)) -> uint32_t {
                 if (lim_j >= 1e35f) return 0x80000000u;
-                const uint32_t sc_u = (sc_p << 1) | (sc_p >> 31);
-                const uint32_t A = hi + sc_u;
+                const uint32_t A = hi + sc_p;
                 float est;
                 if constexpr (!IS_TERN) {
                     est = __fadd_rd(
@@ -1233,7 +1219,7 @@ __device__ __noinline__ void eval_hits_v16() {
             hmask = __funnelshift_l(eval1(sc.w), hmask, 1);
         };
 
-        auto scan_n4 = [&](int k4_start, int n_it, uint32_t hi, uint32_t hi_h, int neg_qlim, float lim_j) __attribute__((always_inline)) -> uint32_t {
+        auto scan_n4 = [&](int k4_start, int n_it, uint32_t hi, int neg_qlim, float lim_j) __attribute__((always_inline)) -> uint32_t {
             uint32_t hmask = 0u;
             if (use_q8) {
                 uint4 scA = src_sc4[k4_start];
@@ -1242,7 +1228,7 @@ __device__ __noinline__ void eval_hits_v16() {
                 for (int r = 0; r < n_it; r++) {
                     uint4 scN{}; uint32_t qpN = 0u;
                     if (r + 1 < n_it) { scN = src_sc4[k4_start + r + 1]; qpN = src_qp4[k4_start + r + 1]; }
-                    score4_q8(scA, qpA, hi_h, neg_qlim, hmask);
+                    score4_q8(scA, qpA, hi, neg_qlim, hmask);
                     scA = scN; qpA = qpN;
                 }
             } else {
@@ -1310,7 +1296,6 @@ __device__ __noinline__ void eval_hits_v16() {
 
             const uint32_t jb_sh = j << 13;
             const uint32_t hi = lane_act ? (gm.x * K0p_sh) : 0u;
-            const uint32_t hi_h = hi >> 1;
             int neg_qlim = 1;
             float lim_j = -1.0f;
             if (lane_act) {
@@ -1338,19 +1323,19 @@ __device__ __noinline__ void eval_hits_v16() {
                     for (int it = 0; it < 8; it++) {
                         const uint4 scN = src_sc4[k4 + it + 1];
                         const uint32_t qpN = src_qp4[k4 + it + 1];
-                        score4_q8(scA, qpA, hi_h, neg_qlim, h0);
+                        score4_q8(scA, qpA, hi, neg_qlim, h0);
                         scA = scN; qpA = qpN;
                     }
                     #pragma unroll
                     for (int it = 0; it < 8; it++) {
                         uint4 scN{}; uint32_t qpN = 0u;
                         if (it < 7) { scN = src_sc4[k4 + 8 + it + 1]; qpN = src_qp4[k4 + 8 + it + 1]; }
-                        score4_q8(scA, qpA, hi_h, neg_qlim, h1);
+                        score4_q8(scA, qpA, hi, neg_qlim, h1);
                         scA = scN; qpA = qpN;
                     }
                 } else {
-                    h0 = scan_n4(k4, 8, hi, hi_h, neg_qlim, lim_j);
-                    h1 = scan_n4(k4 + 8, 8, hi, hi_h, neg_qlim, lim_j);
+                    h0 = scan_n4(k4, 8, hi, neg_qlim, lim_j);
+                    h1 = scan_n4(k4 + 8, 8, hi, neg_qlim, lim_j);
                 }
                 drain64(h0, h1, kc, jb_sh);
             }
@@ -1359,11 +1344,11 @@ __device__ __noinline__ void eval_hits_v16() {
                 const int k4 = kc >> 2;
                 const int nA = (left >= 32) ? 8 : ((left + 3) >> 2);
                 const int nB = (left > 32) ? ((left - 32 + 3) >> 2) : 0;
-                uint32_t h0 = scan_n4(k4, nA, hi, hi_h, neg_qlim, lim_j);
+                uint32_t h0 = scan_n4(k4, nA, hi, neg_qlim, lim_j);
                 if (left < 32) { h0 <<= (32 - 4 * nA); h0 &= ~(0xFFFFFFFFu >> left); }
                 uint32_t h1 = 0u;
                 if (nB > 0) {
-                    h1 = scan_n4(k4 + 8, nB, hi, hi_h, neg_qlim, lim_j);
+                    h1 = scan_n4(k4 + 8, nB, hi, neg_qlim, lim_j);
                     h1 <<= (32 - 4 * nB); h1 &= ~(0xFFFFFFFFu >> (left - 32));
                 }
                 drain64(h0, h1, kc, jb_sh);
