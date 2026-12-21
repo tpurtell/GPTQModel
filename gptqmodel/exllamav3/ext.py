@@ -198,6 +198,8 @@ _EXLLAMAV3_TORCH_OPS_EXTENSION = TorchOpsJitExtension(
         "fitq_v4_encode_tiles",
         "fitq_v4_encode_ldlq_block",
         "fitq2_lowbit_encode_tiles",
+        "fitq2_lowbit_encode_ldlq_block",
+        "fitq2_lowbit_decode_rotated",
         "fitq_decode_rotated",
         "fitq_plain8_block",
         "fitq_plain8_block_batch",
@@ -612,6 +614,21 @@ class _ExllamaV3TorchOpsFacade:
         states, status = _runtime_op("fitq2_lowbit_encode_tiles")(
             X, int(mode), int(V), int(L), int(kS), int(max_c), int(K), float(centre), float(unit), bool(exact))
         return states, status
+
+    def fitq2_lowbit_encode_ldlq_block(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,
+                                       b_q_out: torch.Tensor, diff_out: torch.Tensor, trellis_u32_out: torch.Tensor,
+                                       status_acc: torch.Tensor, mode: int, V: int, L: int, kS: int, max_c: int,
+                                       K: int, centre: float, unit: float) -> None:
+        """Zero-sync fused 16-row LDLQ block encoder for FITQ 2.0 low-bit codes outputting packed tile words."""
+        _runtime_op("fitq2_lowbit_encode_ldlq_block")(
+            b_w, comp, srow, b_q_out, diff_out, trellis_u32_out, status_acc,
+            int(mode), int(V), int(L), int(kS), int(max_c), int(K), float(centre), float(unit))
+
+    def fitq2_lowbit_decode_rotated(self, trellis: torch.Tensor, srow: torch.Tensor, mode: int, V: int,
+                                    L_bits: int, kS: int, sc: int, centre: float, unit: float) -> torch.Tensor:
+        """Fused CUDA decoder for FITQ 2.0 low-bit codes returning rotated fp32 weights [in, out]."""
+        return _runtime_op("fitq2_lowbit_decode_rotated")(
+            trellis, srow, int(mode), int(V), int(L_bits), int(kS), int(sc), float(centre), float(unit))
 
     def fitq_v4_encode_ldlq_block(self, b_w: torch.Tensor, comp: torch.Tensor, srow: torch.Tensor,
                                   b_q_out: torch.Tensor, diff_out: torch.Tensor, trellis_u32_out: torch.Tensor,

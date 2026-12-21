@@ -858,3 +858,45 @@ def test_cuda_lowbit_overflowing_targets_refused_and_large_finite_exact(code):
     for kwargs in ({}, {"exact": True}, {"reference": True}):
         with pytest.raises(RuntimeError, match="no finite path"):
             S.encode_tiles(over, icode, 64, **kwargs)
+
+
+@cuda
+@pytest.mark.parametrize("code", [c for c in fitq2.PACKED_V2_CODES if fitq2.V2_CODES[c]["bits"] < 2])
+def test_cuda_lowbit_direct_ldlq_and_cuda_decode_bit_exact(code):
+    """Fused direct-pack LDLQ (solo + lockstep multi-matrix, with and without L) and CUDA rotated decode
+    (fp32/fp16 srow, int16/int32 trellis) match the reference path bit-for-bit across all 6 low-bit codes."""
+    from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_stream as S
+    icode = fitq2.internal_code(code)
+    g = torch.Generator().manual_seed(10690 + _SEED_INDEX[code])
+    w0 = (torch.randn(32, 64, generator=g, dtype=torch.float32) * 0.05).cuda()
+    w1 = (torch.randn(32, 64, generator=g, dtype=torch.float32) * 0.05).cuda()
+    L0 = torch.tril(torch.randn(32, 32, generator=g, dtype=torch.float32) * 0.01, diagonal=-1).cuda()
+    L1 = torch.tril(torch.randn(32, 32, generator=g, dtype=torch.float32) * 0.01, diagonal=-1).cuda()
+
+    for ws, Ls in (([w0], [L0]), ([w0, w1], [L0, L1]), ([w0, w1], [None, None])):
+        got = S.ldlq_many(ws, Ls, icode, 32, reference=False)
+        ref = S.ldlq_many(ws, Ls, icode, 32, reference=True)
+        for (wq_g, tr_g, sr_g), (wq_r, tr_r, sr_r) in zip(got, ref):
+            assert torch.equal(wq_g.view(torch.int32), wq_r.view(torch.int32))
+            assert torch.equal(tr_g, tr_r)
+            assert torch.equal(sr_g.view(torch.int32), sr_r.view(torch.int32))
+
+    # CUDA reconstruct_rotated on both int16 and int32 trellis and both fp32 and fp16 srow matches scalar oracle.
+    _, tr_i16, sr_f32 = S.ldlq_many([w0], [L0], icode, 32)[0]
+    tr_u32 = tr_i16.view(torch.int32)
+    streams_np = tr_u32.cpu().numpy().view(np.uint32)
+    for sr_t in (sr_f32, sr_f32.to(torch.float16)):
+        want_rot = _oracle_reconstruct_rotated(streams_np, sr_t.to(torch.float32).cpu().numpy(), code).T
+        for tr_t in (tr_i16, tr_u32):
+            got_rot = F.reconstruct_rotated(tr_t, sr_t, icode).cpu().numpy()
+            assert np.array_equal(got_rot.view(np.uint32), want_rot.view(np.uint32))
+
+    # Non-finite and overflowing LDLQ updates raise cleanly through fused status_acc.
+    L_nan = L0.clone()
+    L_nan[16, 0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite"):
+        S.ldlq_many([w0], [L_nan], icode, 32)
+    L_over = L0.clone()
+    L_over[16, 0] = 1e25
+    with pytest.raises(RuntimeError, match="no finite path"):
+        S.ldlq_many([w0], [L_over], icode, 32)

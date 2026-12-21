@@ -415,7 +415,8 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     ext = fitq_q._ext() if fused else None
     from ....ext import _ExllamaV3TorchOpsFacade
     direct_pack = fused and isinstance(ext, _ExllamaV3TorchOpsFacade) and (
-        kernel == "v4"
+        kernel == "fitq2"
+        or kernel == "v4"
         or kernel == "q2_l24"
         or (
             kernel == "split"
@@ -426,6 +427,7 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
             )
         )
     )
+    fitq2_direct = direct_pack and kernel == "fitq2"
     # Keep exact [count, k, n] layout for prod/diffs so baddbmm/addmm_ match solo strides bit-for-bit.
     srows = [fitq.rms_row_scale(w) for w in weights]
     scales = torch.cat(srows)
@@ -440,7 +442,7 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
     else:
         trellises_u32 = None
         states = torch.empty((count, k // 16, tn, code.steps), dtype=torch.int64, device=device)
-    if count > 1:
+    if count > 1 and not fitq2_direct:
         w_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
         c_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
         q_buf = torch.empty((16, count * n), dtype=torch.float32, device=device)
@@ -460,55 +462,65 @@ def ldlq_many(weights: list, Ls: list, code: StreamCode, keep: int = DEFAULT_KEE
             comp = prod[:, i + bi:i + bj]
             if feedback and bj < buf_k:
                 torch.baddbmm(comp, diagonal[:, bj:, bi:bj].transpose(1, 2), diffs[:, bj:], out=comp)
-            if count == 1:
-                w_cat = weights[0][i + bi:i + bj]
-                c_cat = comp[0]
-                q_cat = quant[0, i + bi:i + bj]
-                diff_cat = diffs[0, bi:bj]
-                tr_cat = trellises_u32[0, blk_idx] if direct_pack else None
-                st_cat = None if direct_pack else states[0, blk_idx]
+            if fitq2_direct:
+                w_blk = weights[0][i + bi:i + bj] if count == 1 else span[:, bi:bj]
+                c_blk = comp[0] if count == 1 else comp
+                q_blk = quant[0, i + bi:i + bj] if count == 1 else quant[:, i + bi:i + bj]
+                d_blk = diffs[0, bi:bj] if count == 1 else diffs[:, bi:bj]
+                tr_blk = trellises_u32[0, blk_idx] if count == 1 else trellises_u32[:, blk_idx]
+                ext.fitq2_lowbit_encode_ldlq_block(
+                    w_blk, c_blk, scales, q_blk, d_blk, tr_blk, status,
+                    code.mode, code.V, code.L, code.kS, code.cmax, int(keep), code.centre, code.unit)
             else:
-                w_buf.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
-                c_buf.view(16, count, n).copy_(comp.transpose(0, 1))
-                w_cat, c_cat, q_cat, diff_cat = w_buf, c_buf, q_buf, diff_buf
-                tr_cat, st_cat = tr_buf, st_buf
-            if direct_pack and kernel == "v4":
-                ext.fitq_v4_encode_ldlq_block(
-                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
-                    code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
-            elif direct_pack and kernel == "q2_l24":
-                ext.fitq_q2_l24_encode_ldlq_block_packed(
-                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
-                    code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
-            elif direct_pack and kernel == "split":
-                ext.fitq_split_encode_ldlq_block_packed(
-                    w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
-                    *_split_args(code, keep), 2)
-            elif fused and kernel == "split":
-                ext.fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
-                                                 *_split_args(code, keep))
-            elif fused and kernel == "q2_l24":
-                ext.fitq_q2_l24_encode_ldlq_block(
-                    w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
-                    code.centre, code.unit)
-            else:
-                X = fitq._tile((w_cat + c_cat) / scales).reshape(count * tn, code.steps, code.V).contiguous()
-                if fused:
-                    st_out, flags = _launch(kernel, X, code, keep, False)
-                    st_cat.copy_(st_out)
-                    status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
+                if count == 1:
+                    w_cat = weights[0][i + bi:i + bj]
+                    c_cat = comp[0]
+                    q_cat = quant[0, i + bi:i + bj]
+                    diff_cat = diffs[0, bi:bj]
+                    tr_cat = trellises_u32[0, blk_idx] if direct_pack else None
+                    st_cat = None if direct_pack else states[0, blk_idx]
                 else:
-                    st_cat.copy_(encode_tiles_ref(X, code, keep))
-                q = qbytes_to_values(states_to_qbytes(st_cat, code), code).reshape(1, count * tn, 256)
-                q_cat.copy_(fitq._untile(q) * scales)
-                torch.sub(w_cat, q_cat, out=diff_cat)
-            if count > 1:
-                quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
-                diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
-                if direct_pack:
-                    trellises_u32[:, blk_idx].copy_(tr_cat.view(count, tn, code.words))
+                    w_buf.view(16, count, n).copy_(span[:, bi:bj].transpose(0, 1))
+                    c_buf.view(16, count, n).copy_(comp.transpose(0, 1))
+                    w_cat, c_cat, q_cat, diff_cat = w_buf, c_buf, q_buf, diff_buf
+                    tr_cat, st_cat = tr_buf, st_buf
+                if direct_pack and kernel == "v4":
+                    ext.fitq_v4_encode_ldlq_block(
+                        w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                        code.L, code.kS, code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
+                elif direct_pack and kernel == "q2_l24":
+                    ext.fitq_q2_l24_encode_ldlq_block_packed(
+                        w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                        code.f_bits, code.sc, code.delta, int(keep), code.centre, code.unit)
+                elif direct_pack and kernel == "split":
+                    ext.fitq_split_encode_ldlq_block_packed(
+                        w_cat, c_cat, scales, q_cat, diff_cat, tr_cat, status,
+                        *_split_args(code, keep), 2)
+                elif fused and kernel == "split":
+                    ext.fitq_split_encode_ldlq_block(w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status,
+                                                     *_split_args(code, keep))
+                elif fused and kernel == "q2_l24":
+                    ext.fitq_q2_l24_encode_ldlq_block(
+                        w_cat, c_cat, scales, q_cat, diff_cat, st_cat, status, code.f_bits, code.sc, code.delta, int(keep),
+                        code.centre, code.unit)
                 else:
-                    states[:, blk_idx].copy_(st_cat.view(count, tn, code.steps))
+                    X = fitq._tile((w_cat + c_cat) / scales).reshape(count * tn, code.steps, code.V).contiguous()
+                    if fused:
+                        st_out, flags = _launch(kernel, X, code, keep, False)
+                        st_cat.copy_(st_out)
+                        status |= torch.where(flags == -999999, 1, (flags != 0) * 2).amax().to(torch.int32)
+                    else:
+                        st_cat.copy_(encode_tiles_ref(X, code, keep))
+                    q = qbytes_to_values(states_to_qbytes(st_cat, code), code).reshape(1, count * tn, 256)
+                    q_cat.copy_(fitq._untile(q) * scales)
+                    torch.sub(w_cat, q_cat, out=diff_cat)
+                if count > 1:
+                    quant[:, i + bi:i + bj].copy_(q_cat.view(16, count, n).transpose(0, 1))
+                    diffs[:, bi:bj].copy_(diff_cat.view(16, count, n).transpose(0, 1))
+                    if direct_pack:
+                        trellises_u32[:, blk_idx].copy_(tr_cat.view(count, tn, code.words))
+                    else:
+                        states[:, blk_idx].copy_(st_cat.view(count, tn, code.steps))
             done += 1
             if pb:
                 pb.update(done)

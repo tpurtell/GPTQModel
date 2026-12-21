@@ -21,3 +21,22 @@ std::vector<at::Tensor> fitq2_v8_encode_tiles(
     at::Tensor X, int64_t mode, int64_t L, int64_t kS_c, int64_t max_c, int64_t K, double centre, double unit, bool exact);
 std::vector<at::Tensor> fitq2_v4_encode_tiles(
     at::Tensor X, int64_t mode, int64_t L, int64_t kS_c, int64_t max_c, int64_t K, double centre, double unit, bool exact);
+
+void fitq2_v16_encode_tiles_ptr(
+    const float* x_ptr, torch::Device device, int64_t B, int64_t nsteps, int64_t mode, int64_t L, int64_t kS_c,
+    int64_t max_c, int64_t K, double centre, double unit, bool exact, int64_t* states_out, int32_t* stat_out);
+void fitq2_v8_encode_tiles_ptr(
+    const float* x_ptr, torch::Device device, int64_t B, int64_t nsteps, int64_t mode, int64_t L, int64_t kS_c,
+    int64_t max_c, int64_t K, double centre, double unit, bool exact, int64_t* states_out, int32_t* stat_out);
+void fitq2_v4_encode_tiles_ptr(
+    const float* x_ptr, torch::Device device, int64_t B, int64_t nsteps, int64_t mode, int64_t L, int64_t kS_c,
+    int64_t max_c, int64_t K, double centre, double unit, bool exact, int64_t* states_out, int32_t* stat_out);
+
+void fitq2_lowbit_encode_ldlq_block(
+    at::Tensor b_w, at::Tensor comp, at::Tensor srow, at::Tensor b_q_out, at::Tensor diff_out,
+    at::Tensor trellis_u32_out, at::Tensor status_acc,
+    int64_t mode, int64_t V, int64_t L, int64_t kS, int64_t max_c, int64_t K, double centre, double unit);
+
+at::Tensor fitq2_lowbit_decode_rotated(
+    at::Tensor trellis, at::Tensor srow,
+    int64_t mode, int64_t V, int64_t L_bits, int64_t kS, int64_t sc, double centre, double unit);

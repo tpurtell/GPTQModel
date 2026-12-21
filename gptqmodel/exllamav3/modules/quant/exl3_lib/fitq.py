@@ -294,7 +294,15 @@ def reconstruct_rotated(trellis: torch.Tensor, srow: torch.Tensor, code) -> torc
         s = srow.to(device=trellis.device, dtype=torch.float32).reshape(1, -1)
         return (trellis.T.to(torch.float32) - 128.0) * s
     # The CUDA decode knows the value functions with 4 values per step and windows of whole steps or 24 bits
-    # (fitq_decode.cu); the codes below 2 bits decode on the reference path.
+    # (fitq_decode.cu); the codes below 2 bits decode on fitq2_lowbit_decode_rotated.
+    if code in LOWBIT_CODES and _cuda_decode_available(trellis):
+        expected = code.words if trellis.dtype in (torch.int32, torch.uint32) else code.tile_width
+        if int(trellis.shape[-1]) != expected:
+            raise ValueError(f"{code.name} tiles are {expected} wide for {trellis.dtype}, not {int(trellis.shape[-1])}")
+        sr = srow.to(device=trellis.device, dtype=torch.float16 if srow.dtype == torch.float16 else torch.float32).flatten()
+        return _ext().fitq2_lowbit_decode_rotated(
+            trellis, sr, code.mode, code.V, code.L, code.kS, code.sc, code.centre, code.unit
+        )
     if code not in LOWBIT_CODES and _cuda_decode_available(trellis):
         expected = code.words if trellis.dtype in (torch.int32, torch.uint32) else code.tile_width
         if int(trellis.shape[-1]) != expected:
