@@ -446,7 +446,7 @@ struct alignas(16) FixedV16 {
     int16_t eb, prev_acc, m_eb, besti, nsteps, pass_n_loop, roll0, roll_cur;
 
     // 8-bit flags (21 B)
-    int8_t use_q8, raw_truncated, p1_last_step, c_bits;
+    int8_t use_q8, s1_drop, raw_truncated, p1_last_step, c_bits;
     int8_t attempt, flag, fail, cur_ph, cur_all_fit, pass_is2;
     int8_t p_ovf, p_large, sel_anc_mode, sel_upd_cal, cur_need_jb, hist_valid, dhist_sh, p1_done_early;
     int8_t bM_saved, bM_clobbered;
@@ -1054,6 +1054,22 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
         F->bkt_off[lane] = (uint16_t)(inc - c);
         if (lane == 31) F->bkt_off[32] = (uint16_t)inc;
         bkt_cur[lane] = inc - c;
+        if constexpr (!IS_TERN) {
+            int s1 = 0, s2 = 0, s3 = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const int idx = k * 32 + lane;
+                s1 += (int)L::Bq1()[idx];
+                s2 += (int)L::Bq2()[idx];
+                s3 += (int)L::Bq3()[idx];
+            }
+            s1 = __reduce_add_sync(V16_FULL, s1);
+            s2 = __reduce_add_sync(V16_FULL, s2);
+            s3 = __reduce_add_sync(V16_FULL, s3);
+            if (lane == 0) {
+                F->s1_drop = (s1 <= s2 && s1 <= s3) ? 0 : ((s2 <= s3) ? 1 : 2);
+            }
+        }
     }
     __syncthreads();
 
@@ -1287,19 +1303,11 @@ __device__ __noinline__ void eval_hits_v16() {
         const uint8_t* const Bq1 = L::Bq1();
         const uint8_t* const Bq2 = L::Bq2();
         const uint8_t* const Bq3 = L::Bq3();
-        // LIN has only 256 possible symbols. Include all three error
-        // bytes in its first screen instead of selecting a pair per
-        // attempt and then rescanning surviving lanes serially.
-        auto screen = [&](uint32_t sc, uint32_t hi, int neg) __attribute__((always_inline)) -> uint32_t {
-            const uint32_t A = hi + sc;
-            int sum = neg + (int)(sc & 0xFFu);
-            if constexpr (!IS_TERN) sum += (int)Bq1[v16_byte1(A)];
-            return (uint32_t)(sum + (int)Bq2[v16_byte2(A)] + (int)Bq3[A >> 24]);
-        };
+        const int s1_drop = IS_TERN ? 0 : (int)F->s1_drop;
 
         auto drain64 = [&](uint32_t h0, uint32_t h1, int k_base, uint32_t jb_sh,
                            uint32_t hi, int nlim) __attribute__((always_inline)) {
-            if (IS_TERN && use_q8 && (h0 | h1)) {
+            if (use_q8 && (h0 | h1)) {
                 auto filt32 = [&](uint32_t hm, int bk) __attribute__((always_inline)) -> uint32_t {
                     uint32_t out = 0u;
                     while (hm) {
@@ -1414,9 +1422,27 @@ __device__ __noinline__ void eval_hits_v16() {
 
         auto scan_n4 = [&](int k4_start, int n_it, uint32_t hi, int neg_lim, float lim_j) __attribute__((always_inline)) -> uint32_t {
             if (use_q8) {
-                return scan_n4_spec(k4_start, n_it, [&](uint32_t sc_v) __attribute__((always_inline)) {
-                    return screen(sc_v, hi, neg_lim);
-                });
+                if constexpr (IS_TERN) {
+                    return scan_n4_spec(k4_start, n_it, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                        const uint32_t A = hi + sc_v;
+                        return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq2[v16_byte2(A)]) + (int)Bq3[A >> 24]);
+                    });
+                } else if (s1_drop == 0) {
+                    return scan_n4_spec(k4_start, n_it, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                        const uint32_t A = hi + sc_v;
+                        return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq2[v16_byte2(A)]) + (int)Bq3[A >> 24]);
+                    });
+                } else if (s1_drop == 1) {
+                    return scan_n4_spec(k4_start, n_it, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                        const uint32_t A = hi + sc_v;
+                        return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq1[v16_byte1(A)]) + (int)Bq3[A >> 24]);
+                    });
+                } else {
+                    return scan_n4_spec(k4_start, n_it, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                        const uint32_t A = hi + sc_v;
+                        return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq1[v16_byte1(A)]) + (int)Bq2[v16_byte2(A)]);
+                    });
+                }
             }
             uint32_t hmask = 0u;
             #pragma unroll 1
@@ -1501,9 +1527,27 @@ __device__ __noinline__ void eval_hits_v16() {
                 uint32_t h0 = 0u, h1 = 0u;
                 const int k4 = kc >> 2;
                 if (use_q8) {
-                    scan64_q_spec(k4, [&](uint32_t sc_v) __attribute__((always_inline)) {
-                        return screen(sc_v, hi, neg_lim);
-                    }, h0, h1);
+                    if constexpr (IS_TERN) {
+                        scan64_q_spec(k4, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                            const uint32_t A = hi + sc_v;
+                            return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq2[v16_byte2(A)]) + (int)Bq3[A >> 24]);
+                        }, h0, h1);
+                    } else if (s1_drop == 0) {
+                        scan64_q_spec(k4, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                            const uint32_t A = hi + sc_v;
+                            return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq2[v16_byte2(A)]) + (int)Bq3[A >> 24]);
+                        }, h0, h1);
+                    } else if (s1_drop == 1) {
+                        scan64_q_spec(k4, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                            const uint32_t A = hi + sc_v;
+                            return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq1[v16_byte1(A)]) + (int)Bq3[A >> 24]);
+                        }, h0, h1);
+                    } else {
+                        scan64_q_spec(k4, [&](uint32_t sc_v) __attribute__((always_inline)) -> uint32_t {
+                            const uint32_t A = hi + sc_v;
+                            return (uint32_t)(((neg_lim + (int)(sc_v & 0xFFu)) + (int)Bq1[v16_byte1(A)]) + (int)Bq2[v16_byte2(A)]);
+                        }, h0, h1);
+                    }
                 } else {
                     h0 = scan_n4(k4, 8, hi, neg_lim, lim_j);
                     h1 = scan_n4(k4 + 8, 8, hi, neg_lim, lim_j);
