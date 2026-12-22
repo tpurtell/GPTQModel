@@ -467,7 +467,7 @@ struct LayV16 {
     static constexpr int P_CAP_L = 1024;
     static constexpr int P_STRIDE_L = P_CAP_L + 16;                   // coprime to L2 cache sets
     static constexpr int BUF_RAW_L = NP * P_STRIDE_L;
-    static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;               // scalar registers (0 B stack!): M_MAX=768 @ NT=256!
+    static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;               // reg-packed (0 extra spills!): M_MAX=768 @ NT=256!
     static constexpr int M_MAX_L = R_DEDUP * NT;                      // 768 (NT=256), 1024 (NT=512)
     // bG/bM split + OVERLAY_BM_HT -> HT_N_L=1792 (LIN NT=256, LF<=0.428), 2048 pow2 (TERN & NT=512, LF<=0.375/0.50)!
     static constexpr int HT_N_L = (NT == 512 || IS_TERN) ? 2048 : 1792;
@@ -497,13 +497,14 @@ struct LayV16 {
     // Overlay P (predict_T): pred_H[80] (320 B) at o_scratch
     static constexpr int o_pred_H   = o_scratch;
 
-    // Overlay B (direct-scatter select_beam: NO new_bG, NO sel_jb!):
-    //   hist[512] (2048 B) + sel_off[512] (2048 B) + edge[64] (512 B) + wsum[16] (64 B) = 4672 B!
-    static constexpr int o_hist     = o_scratch;
-    static constexpr int o_sel_off  = o_hist + NBIN_SEL * 4;
-    static constexpr int o_edge     = o_sel_off + NBIN_SEL * 4;
+    // Overlay B (select_beam: sel_off first so s_jb[KM] overlays dead hist/edge/wsum/dhist during Step 4 for 100%-coalesced bt emit!):
+    static constexpr int o_sel_off  = o_scratch;
+    static constexpr int o_hist     = o_sel_off + NBIN_SEL * 4;
+    static constexpr int o_edge     = o_hist + NBIN_SEL * 4;
     static constexpr int o_wsum     = o_edge + 64 * 8;
     static constexpr int end_b      = up(o_wsum + 64);
+    static constexpr int o_sjb      = o_hist;
+    static constexpr int end_sjb    = up(o_sjb + KM * 2);
 
     // Overlay D (dedup starting at o_bM, in-place Bit-30 dup flag + fused 256-bin select histogram disjoint from Overlay B!)
     static constexpr int o_ht_u     = o_bM;
@@ -518,7 +519,8 @@ struct LayV16 {
 
     static constexpr int end_max1   = (end_eval > end_ht) ? end_eval : end_ht;
     static constexpr int end_max2   = (end_b > end_c) ? end_b : end_c;
-    static constexpr int total      = up((end_max1 > end_max2) ? end_max1 : end_max2);
+    static constexpr int end_max3   = (end_max2 > end_sjb) ? end_max2 : end_sjb;
+    static constexpr int total      = up((end_max1 > end_max3) ? end_max1 : end_max3);
 
     static_assert(NT != 256 || total <= 24320, "LayV16 NT=256 must fit <= 24320 B (4 CTAs/SM on 100 KiB GB10 SM121)");
 
@@ -539,6 +541,7 @@ struct LayV16 {
     static __device__ __forceinline__ int* hist() { return reinterpret_cast<int*>(g_v16_smem + o_hist); }
     static __device__ __forceinline__ unsigned long long* edge_buf() { return reinterpret_cast<unsigned long long*>(g_v16_smem + o_edge); }
     static __device__ __forceinline__ int* wsum() { return reinterpret_cast<int*>(g_v16_smem + o_wsum); }
+    static __device__ __forceinline__ uint16_t* s_jb() { return reinterpret_cast<uint16_t*>(g_v16_smem + o_sjb); }
     static __device__ __forceinline__ unsigned long long* wbest() { return reinterpret_cast<unsigned long long*>(g_v16_smem + o_scratch); }
 
     static __device__ __forceinline__ uint32_t tag_g_next(uint32_t tag) {
@@ -1132,7 +1135,7 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
 // --- Exact 16-weight FP32 flush (2x-ILP whenever Q_FLUSH > 32, coprime-stride L2-resident buf_raw) ---
 
 template <int KM, bool IS_TERN, int NT>
-__device__ __noinline__ void flush_exact_v16(int q_off_words, int qn) {
+__device__ __noinline__ void flush_exact_v16(const uint32_t* qbase, int qn) {
     using L = LayV16<KM, IS_TERN, NT>;
     FixedV16* const F = L::F();
     const int lane = threadIdx.x & 31;
@@ -1142,7 +1145,6 @@ __device__ __noinline__ void flush_exact_v16(int q_off_words, int qn) {
     uint2* const buf_raw = F->buf_raw_ptr;
     const uint32_t* const bG = L::bG();
     const uint32_t* const bM = L::bM();
-    const uint32_t* const qbase = L::qlow_base() + q_off_words;
 
     const bool v0 = (lane < qn);
     uint32_t l_min = 0x7F800000u, l_max = 0u;
@@ -1354,7 +1356,7 @@ __device__ __noinline__ void eval_hits_v16() {
                 q_wr_b += (uint32_t)(cm << 2);
                 if (qn0 >= L::Q_FLUSH) {
                     V16_SYNCWARP();
-                    flush_exact_v16<KM, IS_TERN, NT>(wid * L::Q_PER_WARP_L, L::Q_FLUSH);
+                    flush_exact_v16<KM, IS_TERN, NT>(L::qlow_base() + wid * L::Q_PER_WARP_L, L::Q_FLUSH);
                     V16_SYNCWARP();
                     qn0 -= L::Q_FLUSH;
                     if (lane < qn0) {
@@ -1573,7 +1575,7 @@ __device__ __noinline__ void eval_hits_v16() {
 
     if (qn0 > 0) {
         V16_SYNCWARP();
-        flush_exact_v16<KM, IS_TERN, NT>(wid * L::Q_PER_WARP_L, qn0);
+        flush_exact_v16<KM, IS_TERN, NT>(L::qlow_base() + wid * L::Q_PER_WARP_L, qn0);
     }
     __syncthreads();
 
@@ -1936,7 +1938,8 @@ __device__ __noinline__ void dedup_smem_v16() {
     };
 
     auto load_batch = [&](int p_beg, int p_end, int batch_n,
-                          uint2& cl0, bool& v0, uint2& cl1, bool& v1, uint2& cl2, bool& v2) __attribute__((always_inline)) {
+                          uint2& cl0, bool& v0, uint2& cl1, bool& v1,
+                          uint2& cl2, bool& v2, uint2& cl3, bool& v3) __attribute__((always_inline)) {
         const int base_off = (int)p_pref[p_beg];
         v0 = (tid < batch_n);
         if (v0) cl0 = load_one(p_beg, p_end, base_off + tid);
@@ -1947,6 +1950,12 @@ __device__ __noinline__ void dedup_smem_v16() {
             if (v2) cl2 = load_one(p_beg, p_end, base_off + tid + 2 * NT);
         } else {
             v2 = false;
+        }
+        if constexpr (R_DEDUP >= 4) {
+            v3 = (tid + 3 * NT < batch_n);
+            if (v3) cl3 = load_one(p_beg, p_end, base_off + tid + 3 * NT);
+        } else {
+            v3 = false;
         }
     };
 
@@ -1967,18 +1976,24 @@ __device__ __noinline__ void dedup_smem_v16() {
         return;
     }
 
-    uint2 cl0{}, cl1{}, cl2{};
-    bool v0 = false, v1 = false, v2 = false;
-    load_batch(p_cur, p_end, batch_n, cl0, v0, cl1, v1, cl2, v2);
+    uint2 cl0{}, cl1{}, cl2{}, cl3{};
+    bool v0 = false, v1 = false, v2 = false, v3 = false;
+    load_batch(p_cur, p_end, batch_n, cl0, v0, cl1, v1, cl2, v2, cl3, v3);
     clear_ht();
     __syncthreads();
 
     uint32_t l_min = 0x7F800000u, l_max = 0u;
 
     auto insert_u = [&](uint32_t uc, uint32_t u) __attribute__((always_inline)) -> uint32_t {
-        uint32_t slot;
-        if constexpr (HT_N_L == 2048) slot = (u * 0x85EBCA6Bu) >> 21;
-        else                          slot = __umulhi(u * 0x85EBCA6Bu, (uint32_t)HT_N_L);
+        uint32_t slot, stride;
+        if constexpr (HT_N_L == 2048) {
+            slot = (u * 0x85EBCA6Bu) >> 21;
+            stride = (u >> 9) | 1u;
+        } else {
+            slot = __umulhi(u * 0x85EBCA6Bu, (uint32_t)HT_N_L);
+            const uint32_t r = (u >> 9) & 3u;
+            stride = (r == 3u) ? 9u : (2u * r + 1u); // {1, 3, 5, 9}: all coprime to 1792 = 256 * 7
+        }
         #pragma unroll 1
         while (true) {
             const uint32_t prev = v16_smem_atomic_cas_u32(&ht_u[slot], 0xFFFFFFFFu, u);
@@ -1991,75 +2006,69 @@ __device__ __noinline__ void dedup_smem_v16() {
                 v16_smem_red_min_u32(&ht_uc[slot], uc);
                 return slot;
             }
-            if constexpr (HT_N_L == 2048) slot = (slot + 1u) & 2047u;
-            else                          { if (++slot == (uint32_t)HT_N_L) slot = 0u; }
+            if constexpr (HT_N_L == 2048) {
+                slot = (slot + stride) & 2047u;
+            } else {
+                slot += stride;
+                if (slot >= (uint32_t)HT_N_L) slot -= (uint32_t)HT_N_L;
+            }
         }
     };
 
     #pragma unroll 1
     while (true) {
         const uint32_t u0 = v0 ? L::tag_g_next(cl0.y) : 0u;
-        const uint32_t s0 = v0 ? insert_u(cl0.x, u0) : 0u;
+        uint32_t s01 = v0 ? insert_u(cl0.x, u0) : 0u;
         const uint32_t u1 = v1 ? L::tag_g_next(cl1.y) : 0u;
-        const uint32_t s1 = v1 ? insert_u(cl1.x, u1) : 0u;
-        uint32_t u2 = 0u, s2 = 0u;
+        s01 |= ((v1 ? insert_u(cl1.x, u1) : 0u) << 16);
+        uint32_t u2 = 0u, s23 = 0u, u3 = 0u;
         if constexpr (R_DEDUP >= 3) {
             u2 = v2 ? L::tag_g_next(cl2.y) : 0u;
-            s2 = v2 ? insert_u(cl2.x, u2) : 0u;
+            s23 = v2 ? insert_u(cl2.x, u2) : 0u;
+        }
+        if constexpr (R_DEDUP >= 4) {
+            u3 = v3 ? L::tag_g_next(cl3.y) : 0u;
+            s23 |= ((v3 ? insert_u(cl3.x, u3) : 0u) << 16);
         }
         __syncthreads();
 
         // Pass 2: ht_u is READ-ONLY (in-place Bit-30 dup flag -> 0 atomics on unique items, racecheck-clean!)
-        bool d0 = false, emit0 = false, tie0 = false;
-        if (v0) {
-            d0 = ((ht_u[s0] & 0x40000000u) != 0u);
-            if (!d0) {
-                emit0 = true;
-            } else {
-                const uint32_t pc0 = v16_smem_atomic_cas_u32(&ht_uc[s0], cl0.x, cl0.x | 0x80000000u);
-                emit0 = (pc0 == cl0.x);
-                tie0 = (!emit0) && ((pc0 & 0x7FFFFFFFu) == cl0.x);
-            }
-        }
-        bool d1 = false, emit1 = false, tie1 = false;
-        if (v1) {
-            d1 = ((ht_u[s1] & 0x40000000u) != 0u);
-            if (!d1) {
-                emit1 = true;
-            } else {
-                const uint32_t pc1 = v16_smem_atomic_cas_u32(&ht_uc[s1], cl1.x, cl1.x | 0x80000000u);
-                emit1 = (pc1 == cl1.x);
-                tie1 = (!emit1) && ((pc1 & 0x7FFFFFFFu) == cl1.x);
-            }
-        }
-        bool d2 = false, emit2 = false, tie2 = false;
-        if constexpr (R_DEDUP >= 3) {
-            if (v2) {
-                d2 = ((ht_u[s2] & 0x40000000u) != 0u);
-                if (!d2) {
-                    emit2 = true;
+        auto check_slot = [&](uint2 cl, bool vk, uint32_t sk, bool& dk, bool& emk, bool& tiek) __attribute__((always_inline)) {
+            dk = false; emk = false; tiek = false;
+            if (vk) {
+                dk = ((ht_u[sk] & 0x40000000u) != 0u);
+                if (!dk) {
+                    emk = true;
                 } else {
-                    const uint32_t pc2 = v16_smem_atomic_cas_u32(&ht_uc[s2], cl2.x, cl2.x | 0x80000000u);
-                    emit2 = (pc2 == cl2.x);
-                    tie2 = (!emit2) && ((pc2 & 0x7FFFFFFFu) == cl2.x);
+                    const uint32_t pc = v16_smem_atomic_cas_u32(&ht_uc[sk], cl.x, cl.x | 0x80000000u);
+                    emk = (pc == cl.x);
+                    tiek = (!emk) && ((pc & 0x7FFFFFFFu) == cl.x);
                 }
             }
-        }
-        if (need_jb && __any_sync(V16_FULL, tie0 || tie1 || tie2)) {
+        };
+        bool d0, emit0, tie0, d1, emit1, tie1;
+        bool d2 = false, emit2 = false, tie2 = false, d3 = false, emit3 = false, tie3 = false;
+        check_slot(cl0, v0, s01 & 0xFFFFu, d0, emit0, tie0);
+        check_slot(cl1, v1, s01 >> 16, d1, emit1, tie1);
+        if constexpr (R_DEDUP >= 3) check_slot(cl2, v2, s23 & 0xFFFFu, d2, emit2, tie2);
+        if constexpr (R_DEDUP >= 4) check_slot(cl3, v3, s23 >> 16, d3, emit3, tie3);
+        if (need_jb && __any_sync(V16_FULL, tie0 || tie1 || tie2 || tie3)) {
             if (v16_elect_one()) v16_smem_red_or_u32(&F->has_tie, 1u);
         }
 
         const unsigned bm0 = __ballot_sync(V16_FULL, emit0);
         const unsigned bm1 = __ballot_sync(V16_FULL, emit1);
         const unsigned bm2 = (R_DEDUP >= 3) ? __ballot_sync(V16_FULL, emit2) : 0u;
+        const unsigned bm3 = (R_DEDUP >= 4) ? __ballot_sync(V16_FULL, emit3) : 0u;
         const int c0 = __popc(bm0), c1 = __popc(bm1);
-        const int tot_w = c0 + c1 + __popc(bm2);
-        int out_i0 = BUF_UNIQ, out_i1 = BUF_UNIQ, out_i2 = BUF_UNIQ;
+        const int c2 = (R_DEDUP >= 3) ? __popc(bm2) : 0;
+        const int tot_w = c0 + c1 + c2 + ((R_DEDUP >= 4) ? __popc(bm3) : 0);
+        int out_i0 = BUF_UNIQ, out_i1 = BUF_UNIQ, out_i2 = BUF_UNIQ, out_i3 = BUF_UNIQ;
         if (tot_w) {
             int base = 0;
             if (v16_elect_one()) base = v16_smem_atomic_add_s32(&F->cnt, tot_w);
             base = __shfl_sync(V16_FULL, base, 0);
-            auto emit_one = [&](int out_i, uint2 cl, uint32_t uv) __attribute__((always_inline)) -> bool {
+            auto emit_one = [&](int out_i, uint2 cl, uint32_t uv) __attribute__((always_inline)) {
                 const bool in_b = (out_i < BUF_UNIQ);
                 if (in_b) {
                     buf_uniq[out_i] = make_uint2(cl.x, uv);
@@ -2067,21 +2076,18 @@ __device__ __noinline__ void dedup_smem_v16() {
                     l_min = min(l_min, cl.x);
                     l_max = max(l_max, cl.x);
                 }
-                return in_b;
-            };
-            auto agg_dhist = [&](bool ok_em, uint32_t uc) __attribute__((always_inline)) {
-                if (dhist_en && ok_em && uc >= dhist_lo) {
-                    const uint32_t hb = (uc - dhist_lo) >> dhist_sh;
+                if (dhist_en && in_b && cl.x >= dhist_lo) {
+                    const uint32_t hb = (cl.x - dhist_lo) >> dhist_sh;
                     if (hb < 256u) v16_smem_red_add_s32(&dhist[hb], 1);
                 }
             };
-            if (emit0) out_i0 = base + __popc(bm0 & lt);
-            agg_dhist(emit0 && emit_one(out_i0, cl0, u0), cl0.x);
-            if (emit1) out_i1 = base + c0 + __popc(bm1 & lt);
-            agg_dhist(emit1 && emit_one(out_i1, cl1, u1), cl1.x);
+            if (emit0) { out_i0 = base + __popc(bm0 & lt); emit_one(out_i0, cl0, u0); }
+            if (emit1) { out_i1 = base + c0 + __popc(bm1 & lt); emit_one(out_i1, cl1, u1); }
             if constexpr (R_DEDUP >= 3) {
-                if (emit2) out_i2 = base + c0 + c1 + __popc(bm2 & lt);
-                agg_dhist(emit2 && emit_one(out_i2, cl2, u2), cl2.x);
+                if (emit2) { out_i2 = base + c0 + c1 + __popc(bm2 & lt); emit_one(out_i2, cl2, u2); }
+            }
+            if constexpr (R_DEDUP >= 4) {
+                if (emit3) { out_i3 = base + c0 + c1 + c2 + __popc(bm3 & lt); emit_one(out_i3, cl3, u3); }
             }
         }
         __syncthreads();
@@ -2089,26 +2095,25 @@ __device__ __noinline__ void dedup_smem_v16() {
         if (need_jb && F->has_tie) {
             unsigned long long* const tie_tmp = F->tie_tmp_ptr;
             for (int s = tid; s < HT_N_L; s += NT) tie_tmp[s] = ~0ull;
-            if (emit0 && d0) ht_u[s0] = (uint32_t)out_i0;
-            if (emit1 && d1) ht_u[s1] = (uint32_t)out_i1;
+            if (emit0 && d0) ht_u[s01 & 0xFFFFu] = (uint32_t)out_i0;
+            if (emit1 && d1) ht_u[s01 >> 16] = (uint32_t)out_i1;
             if constexpr (R_DEDUP >= 3) {
-                if (emit2 && d2) ht_u[s2] = (uint32_t)out_i2;
+                if (emit2 && d2) ht_u[s23 & 0xFFFFu] = (uint32_t)out_i2;
+            }
+            if constexpr (R_DEDUP >= 4) {
+                if (emit3 && d3) ht_u[s23 >> 16] = (uint32_t)out_i3;
             }
             __syncthreads();
-            if (d0 && cl0.x == (ht_uc[s0] & 0x7FFFFFFFu)) {
-                const uint32_t full_s = L::tag_full_s(cl0.y);
-                atomicMin(&tie_tmp[s0], ((unsigned long long)full_s << 16) | (unsigned long long)(cl0.y >> L::KS_C));
-            }
-            if (d1 && cl1.x == (ht_uc[s1] & 0x7FFFFFFFu)) {
-                const uint32_t full_s = L::tag_full_s(cl1.y);
-                atomicMin(&tie_tmp[s1], ((unsigned long long)full_s << 16) | (unsigned long long)(cl1.y >> L::KS_C));
-            }
-            if constexpr (R_DEDUP >= 3) {
-                if (d2 && cl2.x == (ht_uc[s2] & 0x7FFFFFFFu)) {
-                    const uint32_t full_s = L::tag_full_s(cl2.y);
-                    atomicMin(&tie_tmp[s2], ((unsigned long long)full_s << 16) | (unsigned long long)(cl2.y >> L::KS_C));
+            auto tie_upd = [&](uint2 cl, bool dk, uint32_t sk) __attribute__((always_inline)) {
+                if (dk && cl.x == (ht_uc[sk] & 0x7FFFFFFFu)) {
+                    const uint32_t full_s = L::tag_full_s(cl.y);
+                    atomicMin(&tie_tmp[sk], ((unsigned long long)full_s << 16) | (unsigned long long)(cl.y >> L::KS_C));
                 }
-            }
+            };
+            tie_upd(cl0, d0, s01 & 0xFFFFu);
+            tie_upd(cl1, d1, s01 >> 16);
+            if constexpr (R_DEDUP >= 3) tie_upd(cl2, d2, s23 & 0xFFFFu);
+            if constexpr (R_DEDUP >= 4) tie_upd(cl3, d3, s23 >> 16);
             __syncthreads();
             for (int s = tid; s < HT_N_L; s += NT) {
                 const unsigned long long tk = tie_tmp[s];
@@ -2125,7 +2130,7 @@ __device__ __noinline__ void dedup_smem_v16() {
         int nxt_end = 0, nxt_n = 0;
         const int nxt_cur = pick_batch(p_end, nxt_end, nxt_n);
         if (nxt_cur >= NP || nxt_n == 0) break;
-        load_batch(nxt_cur, nxt_end, nxt_n, cl0, v0, cl1, v1, cl2, v2);
+        load_batch(nxt_cur, nxt_end, nxt_n, cl0, v0, cl1, v1, cl2, v2, cl3, v3);
         clear_ht();
         p_cur = nxt_cur; p_end = nxt_end; batch_n = nxt_n;
         __syncthreads();
@@ -2597,11 +2602,11 @@ __device__ __noinline__ void select_beam_v16() {
         __syncthreads();
     }
 
-    // Direct-scatter into bGM + bt_or_anc_nxt (eliminates new_bG[KM] + sel_jb[KM] = 12 KiB SMEM + second pass!)
+    // Stage into SMEM (bG, bM, s_jb) during scatter (0 global writes!), then 100%-coalesced bt_or_anc_nxt emit!
     const uint16_t* const buf_jb = F->buf_uniq_jb_ptr;
     int* const sel_off = L::sel_off();
+    uint16_t* const s_jb = L::s_jb();
     uint32_t l_max = 0u;
-    uint32_t a_min = 0xFFFFFFFFu, a_max = 0u;
     const unsigned lt = v16_lanemask_lt();
 
     if (tid == 0) { F->anc_min = 0xFFFFFFFFu; F->anc_max = 0u; }
@@ -2611,23 +2616,7 @@ __device__ __noinline__ void select_beam_v16() {
         bG[k] = uv;
         bM[k] = uc;
         if (need_max_reduce) l_max = max(l_max, uc);
-        if (anc_mode == 0) {
-            const uint32_t bt_val = ((uint32_t)buf_jb[src_i] << L::KS_C) | (uv & L::MASK_SYM);
-#ifdef __HIP_PLATFORM_AMD__
-            bt_or_anc_nxt[k] = bt_val;
-#else
-            __stcs(&bt_or_anc_nxt[k], bt_val);
-#endif
-        } else if (anc_mode == 2) {
-            bt_or_anc_nxt[k] = uv;
-            a_min = min(a_min, uv);
-            a_max = max(a_max, uv);
-        } else if (anc_mode == 3) {
-            const uint32_t a = anc_cur[buf_jb[src_i]];
-            bt_or_anc_nxt[k] = a;
-            a_min = min(a_min, a);
-            a_max = max(a_max, a);
-        }
+        if (anc_mode == 0 || anc_mode == 3) s_jb[k] = buf_jb[src_i];
     };
 
     if (sel_sorted) {
@@ -2679,14 +2668,6 @@ __device__ __noinline__ void select_beam_v16() {
         const uint32_t r_max = __reduce_max_sync(V16_FULL, l_max);
         if (v16_elect_one()) v16_smem_red_max_u32(&F->umax_sel, r_max);
     }
-    if (anc_mode == 2 || anc_mode == 3) {
-        const uint32_t w_amin = __reduce_min_sync(V16_FULL, a_min);
-        const uint32_t w_amax = __reduce_max_sync(V16_FULL, a_max);
-        if (v16_elect_one() && w_amax >= w_amin) {
-            v16_smem_red_min_u32(&F->anc_min, w_amin);
-            v16_smem_red_max_u32(&F->anc_max, w_amax);
-        }
-    }
     __syncthreads();
 
     const int n_out = all ? cnt : K;
@@ -2694,6 +2675,33 @@ __device__ __noinline__ void select_beam_v16() {
         if (tid == 0) F->tile_ok = 0;
         __syncthreads();
         return;
+    }
+
+    // Final 100%-coalesced global emit pass (eliminates scattered 4B global writes!)
+    if (anc_mode == 0) {
+        for (int k = tid; k < n_out; k += NT) {
+            const uint32_t bt_val = ((uint32_t)s_jb[k] << L::KS_C) | (bG[k] & L::MASK_SYM);
+#ifdef __HIP_PLATFORM_AMD__
+            bt_or_anc_nxt[k] = bt_val;
+#else
+            __stcs(&bt_or_anc_nxt[k], bt_val);
+#endif
+        }
+    } else if (anc_mode == 2 || anc_mode == 3) {
+        uint32_t a_min = 0xFFFFFFFFu, a_max = 0u;
+        for (int k = tid; k < n_out; k += NT) {
+            const uint32_t a = (anc_mode == 2) ? bG[k] : anc_cur[s_jb[k]];
+            bt_or_anc_nxt[k] = a;
+            a_min = min(a_min, a);
+            a_max = max(a_max, a);
+        }
+        const uint32_t w_amin = __reduce_min_sync(V16_FULL, a_min);
+        const uint32_t w_amax = __reduce_max_sync(V16_FULL, a_max);
+        if (v16_elect_one() && w_amax >= w_amin) {
+            v16_smem_red_min_u32(&F->anc_min, w_amin);
+            v16_smem_red_max_u32(&F->anc_max, w_amax);
+        }
+        __syncthreads();
     }
 
     if (tid == 0) {

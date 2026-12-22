@@ -803,7 +803,7 @@ struct LayV4 {
   static constexpr int K_DEDUP = (NT == 512)
       ? ((HT_N_V >= 2048) ? 2 : 1)
       : ((HT_N_V >= 2048) ? 4 : ((HT_N_V >= 1536) ? 3 : 2));
-  static constexpr int M_MAX = K_DEDUP * NT;    // 768 for NT=256/HT_N=1600 (4 batches, LF <= 0.48!)
+  static constexpr int M_MAX = K_DEDUP * NT;    // 768 for NT=256/HT_N=1728 (zero extra spills, LF <= 0.444!)
   static constexpr int BUF_RAW = NP * P_STRIDE; // 8448
   static constexpr int BUF_UNIQ = BUF_UNIQ_V;   // 4480
   static constexpr int RMAX_SEL = (BUF_UNIQ + NT - 1) / NT;  // 18
@@ -869,6 +869,7 @@ struct LayV4 {
   static constexpr int o_edge     = FUSED_HIST ? (o_sel_off + NBIN_SEL * 4) : (o_scratch + NBIN_SEL * 4);
   static constexpr int o_wsum     = o_edge + 64 * 8;
   static constexpr int o_hist     = FUSED_HIST ? o_bM : o_scratch;
+  static constexpr int o_sjb      = up(o_sel_off + 2 * FUSED_HIST_N * 4);
   static constexpr int end_b      = FUSED_HIST ? up(o_wsum + 64) : up(o_sel_off + NBIN_SEL * 4);
   static constexpr int sz_b       = end_b - o_scratch;
   static_assert(!FUSED_HIST || (o_wsum + 64 <= o_fhist), "fhist must not overlap select_beam sel_off/edge/wsum");
@@ -877,6 +878,7 @@ struct LayV4 {
   static constexpr int sz_ovl_1   = (sz_ad > sz_b) ? sz_ad : sz_b;
   static constexpr int sz_ovl     = (sz_ovl_1 > sz_eval) ? sz_ovl_1 : sz_eval;
   static constexpr int total      = up(o_scratch + sz_ovl);
+  static_assert(!FUSED_HIST || (o_sjb + KM * 2 <= total), "s_jb must fit in LayV4::total");
   static_assert(total <= 40704, "LayV4 must fit <= 40,704 B");
   static_assert(!(QMODE == 1 && KS_C == 7 && NT == 256) || total <= 24320,
                 "fq1p75 NT=256 must fit <= 24,320 B (4 CTAs/SM on GB10 SM121)");
@@ -900,6 +902,7 @@ struct LayV4 {
   static __device__ __forceinline__ int* hist() { return reinterpret_cast<int*>(g_v4_smem + o_hist); }
   static __device__ __forceinline__ unsigned long long* edge_buf() { return reinterpret_cast<unsigned long long*>(g_v4_smem + o_edge); }
   static __device__ __forceinline__ int* wsum() { return reinterpret_cast<int*>(g_v4_smem + o_wsum); }
+  static __device__ __forceinline__ uint16_t* s_jb() { return reinterpret_cast<uint16_t*>(g_v4_smem + o_sjb); }
   static __device__ __forceinline__ unsigned long long* wbest() { return reinterpret_cast<unsigned long long*>(g_v4_smem + o_scratch); }
 };
 
@@ -3191,6 +3194,11 @@ __device__ __noinline__ void dedup_smem_v4() {
     } else {
       slot = (u * 0x85EBCA6Bu) >> HT_SHIFT;
     }
+    uint32_t stride = 1u;
+    if constexpr (L::FUSED_HIST) {
+      if constexpr (HT_POW2) stride = (u >> 9) | 1u;
+      else if constexpr (HT_N == 1728) stride = 1u + 6u * ((u >> 9) & 3u); // {1,7,13,19} coprime to 1728
+    }
     #pragma unroll 1
     while (true) {
       const uint32_t prev = sf_smem_atomic_cas_u32(&ht_u[slot], 0xFFFFFFFFu, u);
@@ -3203,10 +3211,13 @@ __device__ __noinline__ void dedup_smem_v4() {
         sf_smem_red_min_u32(&ht_uc[slot], uc);
         return slot;
       }
-      if constexpr (!HT_POW2) {
+      if constexpr (L::FUSED_HIST && HT_N == 1728) {
+        slot += stride;
+        if (slot >= 1728u) slot -= 1728u;
+      } else if constexpr (!HT_POW2) {
         if (++slot == (uint32_t)HT_N) slot = 0u;
       } else {
-        slot = (slot + 1u) & (uint32_t)(HT_N - 1);
+        slot = (slot + stride) & (uint32_t)(HT_N - 1);
       }
     }
   };
@@ -3930,7 +3941,8 @@ __device__ __noinline__ void select_beam_v4() {
       }
       __syncthreads();
 
-      // Step 4: Single direct-scatter pass from cu_reg (direct SMEM atomicAdd, zero emulated __match_any_sync!)
+      // Step 4: Pure-SMEM scatter into bG, bM, and s_jb (0 global writes during scatter!)
+      uint16_t* const s_jb = L::s_jb();
       int l_ecur = 0;
       #pragma unroll
       for (int r = 0; r < RMAX; r++) {
@@ -3947,7 +3959,11 @@ __device__ __noinline__ void select_beam_v4() {
             if (need_max_reduce) l_max = max(l_max, uc);
             const int skey = (int)(((uv & 1u) << L::FUSED_HIST_BITS) | bin);
             const int k = sf_smem_atomic_add_s32(&sel_off[skey], 1);
-            if (k < n_out) emit_direct(k, i, uv, uv, uc);
+            if (k < n_out) {
+              bG[k] = uv;
+              bM[k] = uc;
+              if (anc_mode == 0 || anc_mode == 3) s_jb[k] = buf_uniq_jb[i];
+            }
           }
         }
       }
@@ -3957,20 +3973,33 @@ __device__ __noinline__ void select_beam_v4() {
         const uint32_t r_max = __reduce_max_sync(FULL, l_max);
         if (sf_elect_one()) sf_smem_red_max_u32(&F->umax_sel, r_max);
       }
-      if (anc_mode == 2 || anc_mode == 3) {
-        const uint32_t wmin = __reduce_min_sync(FULL, l_amin);
-        const uint32_t wmax = __reduce_max_sync(FULL, l_amax);
-        if (sf_elect_one() && wmax >= wmin) {
-          sf_smem_red_min_u32(&F->anc_min, wmin);
-          sf_smem_red_max_u32(&F->anc_max, wmax);
-        }
-      }
       __syncthreads();
 
       if (F->ecur != n_out) {
         if (tid == 0) F->tile_ok = 0;
         __syncthreads();
         return;
+      }
+
+      // Step 5: 100%-coalesced global emit pass (eliminates 2048 scattered 4B global writes/step!)
+      if (anc_mode == 0) {
+        for (int k = tid; k < n_out; k += NT) {
+          sf_st_global_cs_u32(&bt_or_anc_nxt[k], ((uint32_t)s_jb[k] << KS_C) | (bG[k] & MASK_SYM));
+        }
+      } else if (anc_mode == 2 || anc_mode == 3) {
+        for (int k = tid; k < n_out; k += NT) {
+          const uint32_t a = (anc_mode == 2) ? bG[k] : anc_cur[s_jb[k]];
+          bt_or_anc_nxt[k] = a;
+          l_amin = min(l_amin, a);
+          l_amax = max(l_amax, a);
+        }
+        const uint32_t wmin = __reduce_min_sync(FULL, l_amin);
+        const uint32_t wmax = __reduce_max_sync(FULL, l_amax);
+        if (sf_elect_one() && wmax >= wmin) {
+          sf_smem_red_min_u32(&F->anc_min, wmin);
+          sf_smem_red_max_u32(&F->anc_max, wmax);
+        }
+        __syncthreads();
       }
       if (tid == 0) {
         F->Kcur = n_out;
