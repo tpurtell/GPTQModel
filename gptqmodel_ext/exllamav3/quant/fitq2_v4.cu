@@ -3203,7 +3203,12 @@ __device__ __noinline__ void dedup_smem_v4() {
         sf_smem_red_min_u32(&ht_uc[slot], uc);
         return slot;
       }
-      if constexpr (!HT_POW2) {
+      if constexpr (HT_N == 1728) {
+        // 1728 = 2^6 * 3^3. A stride of 6k+1 is coprime to
+        // the table size, and disperses collisions across banks.
+        slot += 1u + 6u * ((u >> 9) & 255u);
+        if (slot >= HT_N) slot -= HT_N;
+      } else if constexpr (!HT_POW2) {
         if (++slot == (uint32_t)HT_N) slot = 0u;
       } else {
         slot = (slot + 1u) & (uint32_t)(HT_N - 1);
