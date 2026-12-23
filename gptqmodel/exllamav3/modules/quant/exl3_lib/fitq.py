@@ -237,7 +237,10 @@ def _trellis_to_words(trellis: torch.Tensor) -> torch.Tensor:
     """int16 [..., 16K] or int32/uint32 [..., 8K] -> little-endian u32 words [..., 8K] as int64."""
     if trellis.dtype in (torch.int32, torch.uint32):
         return trellis.contiguous().to(torch.int64) & M32
-    return trellis.contiguous().view(torch.int32).to(torch.int64) & M32
+    t = trellis.contiguous()
+    if (t.storage_offset() & 1) != 0 or (t.data_ptr() & 3) != 0:
+        t = t.clone()
+    return t.view(torch.int32).to(torch.int64) & M32
 
 
 def _words_to_trellis(words: torch.Tensor) -> torch.Tensor:

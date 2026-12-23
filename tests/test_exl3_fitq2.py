@@ -862,10 +862,13 @@ def test_cuda_lowbit_overflowing_targets_refused_and_large_finite_exact(code):
 
 @cuda
 @pytest.mark.parametrize("code", [c for c in fitq2.PACKED_V2_CODES if fitq2.V2_CODES[c]["bits"] < 2])
-def test_cuda_lowbit_direct_ldlq_and_cuda_decode_bit_exact(code):
+def test_cuda_lowbit_direct_ldlq_and_cuda_decode_bit_exact(code, monkeypatch):
     """Fused direct-pack LDLQ (solo + lockstep multi-matrix, with and without L) and CUDA rotated decode
-    (fp32/fp16 srow, int16/int32 trellis) match the reference path bit-for-bit across all 6 low-bit codes."""
+    (fp32/fp16 srow, int16/int32/uint32 trellis, odd-offset int16 view, strided interior slice) match the
+    reference path and scalar oracle bit-for-bit across all 6 low-bit codes."""
+    from gptqmodel.exllamav3 import ext as ext_mod
     from gptqmodel.exllamav3.modules.quant.exl3_lib import fitq_stream as S
+
     icode = fitq2.internal_code(code)
     g = torch.Generator().manual_seed(10690 + _SEED_INDEX[code])
     w0 = (torch.randn(32, 64, generator=g, dtype=torch.float32) * 0.05).cuda()
@@ -881,15 +884,82 @@ def test_cuda_lowbit_direct_ldlq_and_cuda_decode_bit_exact(code):
             assert torch.equal(tr_g, tr_r)
             assert torch.equal(sr_g.view(torch.int32), sr_r.view(torch.int32))
 
-    # CUDA reconstruct_rotated on both int16 and int32 trellis and both fp32 and fp16 srow matches scalar oracle.
+    # Spy on the fused CUDA op to prove reconstruct_rotated dispatches it rather than falling back to Python.
+    fused_decode_calls = 0
+    real_fused_decode = ext_mod.exllamav3_ext.fitq2_lowbit_decode_rotated
+
+    def _spy_fused_decode(*args, **kwargs):
+        nonlocal fused_decode_calls
+        fused_decode_calls += 1
+        return real_fused_decode(*args, **kwargs)
+
+    monkeypatch.setattr(ext_mod.exllamav3_ext, "fitq2_lowbit_decode_rotated", _spy_fused_decode)
+
+    def _assert_cuda_decode_matches(tr_t: torch.Tensor, sr_t: torch.Tensor, want_rot: np.ndarray) -> None:
+        before = fused_decode_calls
+        got_rot = F.reconstruct_rotated(tr_t, sr_t, icode)
+        assert fused_decode_calls == before + 1, (
+            f"expected fused fitq2_lowbit_decode_rotated dispatch for {code} "
+            f"(trellis={tr_t.dtype} {tuple(tr_t.shape)} contig={tr_t.is_contiguous()} offset={tr_t.storage_offset()})"
+        )
+        assert got_rot.is_cuda and got_rot.dtype == torch.float32
+        assert np.array_equal(got_rot.cpu().numpy().view(np.uint32), want_rot.view(np.uint32))
+
+    # 1. CUDA reconstruct_rotated on int16, int32, actual uint32, and odd-offset misaligned int16 views
+    #    with both fp32 and fp16 srow matches the scalar oracle bit-for-bit.
     _, tr_i16, sr_f32 = S.ldlq_many([w0], [L0], icode, 32)[0]
-    tr_u32 = tr_i16.view(torch.int32)
-    streams_np = tr_u32.cpu().numpy().view(np.uint32)
+    tr_i32 = tr_i16.view(torch.int32)
+    tr_u32 = tr_i16.view(torch.uint32)
+    assert tr_i32.dtype == torch.int32 and tr_u32.dtype == torch.uint32
+
+    odd_buf = torch.full((tr_i16.numel() + 1,), 0x5A5A, dtype=torch.int16, device=tr_i16.device)
+    odd_buf[1:].copy_(tr_i16.reshape(-1))
+    tr_i16_odd = odd_buf[1:].view(tr_i16.shape)
+    assert tr_i16_odd.is_contiguous()
+    assert tr_i16_odd.storage_offset() == 1
+    assert (tr_i16_odd.data_ptr() & 3) == 2
+
+    streams_np = tr_i32.cpu().numpy().view(np.uint32)
     for sr_t in (sr_f32, sr_f32.to(torch.float16)):
         want_rot = _oracle_reconstruct_rotated(streams_np, sr_t.to(torch.float32).cpu().numpy(), code).T
-        for tr_t in (tr_i16, tr_u32):
-            got_rot = F.reconstruct_rotated(tr_t, sr_t, icode).cpu().numpy()
-            assert np.array_equal(got_rot.view(np.uint32), want_rot.view(np.uint32))
+        for tr_t in (tr_i16, tr_i32, tr_u32, tr_i16_odd):
+            _assert_cuda_decode_matches(tr_t, sr_t, want_rot)
+
+    # Also verify Python fallback (_trellis_to_words) handles odd-offset int16 views on both CUDA and CPU.
+    assert torch.equal(F.decode_tiles(tr_i16_odd, icode), F.decode_tiles(tr_i16, icode))
+    odd_cpu_buf = torch.full((tr_i16.numel() + 1,), 0x5A5A, dtype=torch.int16)
+    odd_cpu_buf[1:].copy_(tr_i16.cpu().reshape(-1))
+    tr_i16_odd_cpu = odd_cpu_buf[1:].view(tr_i16.shape)
+    assert tr_i16_odd_cpu.is_contiguous() and tr_i16_odd_cpu.storage_offset() == 1
+    want_rot_f32 = _oracle_reconstruct_rotated(streams_np, sr_f32.cpu().numpy(), code).T
+    got_odd_cpu = F.reconstruct_rotated(tr_i16_odd_cpu, sr_f32.cpu(), icode).numpy()
+    assert np.array_equal(got_odd_cpu.view(np.uint32), want_rot_f32.view(np.uint32))
+
+    # 2. Strided / non-contiguous interior inference slices (both [tk0:tk1, tn0:tn1] and inference-style [:, tn0:tn1])
+    #    across int16, int32, uint32, and odd-offset int16 backing buffers, plus strided srow.
+    w_big = (torch.randn(64, 96, generator=g, dtype=torch.float32) * 0.05).cuda()
+    _, tr_big_i16, sr_big_f32 = S.ldlq_many([w_big], [None], icode, 32)[0]
+    tr_big_i32 = tr_big_i16.view(torch.int32)
+    tr_big_u32 = tr_big_i16.view(torch.uint32)
+    odd_big_buf = torch.full((tr_big_i16.numel() + 1,), 0x5A5A, dtype=torch.int16, device=tr_big_i16.device)
+    odd_big_buf[1:].copy_(tr_big_i16.reshape(-1))
+    tr_big_odd = odd_big_buf[1:].view(tr_big_i16.shape)
+    streams_big_np = tr_big_i32.cpu().numpy().view(np.uint32)
+
+    for tk_sl, tn_sl in ((slice(1, 3), slice(1, 4)), (slice(None), slice(2, 5))):
+        n0, n1 = tn_sl.start * 16, tn_sl.stop * 16
+        sr_sl_f32 = sr_big_f32[n0:n1]
+        sr_sl_f16 = sr_sl_f32.to(torch.float16)
+        sr_sl_strided = torch.stack([sr_sl_f32, torch.full_like(sr_sl_f32, float("nan"))], dim=-1)[:, 0]
+        assert not sr_sl_strided.is_contiguous()
+        for sr_t in (sr_sl_f32, sr_sl_f16, sr_sl_strided):
+            want_sl = _oracle_reconstruct_rotated(
+                streams_big_np[tk_sl, tn_sl, :], sr_t.to(torch.float32).cpu().numpy(), code
+            ).T
+            for tr_big in (tr_big_i16, tr_big_i32, tr_big_u32, tr_big_odd):
+                tr_sl = tr_big[tk_sl, tn_sl, :]
+                assert not tr_sl.is_contiguous()
+                _assert_cuda_decode_matches(tr_sl, sr_t, want_sl)
 
     # Non-finite and overflowing LDLQ updates raise cleanly through fused status_acc.
     L_nan = L0.clone()

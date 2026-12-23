@@ -426,7 +426,18 @@ at::Tensor fitq2_lowbit_decode_rotated(
 
   const c10::cuda::CUDAGuard guard(trellis.device());
   auto tr_c = trellis.is_contiguous() ? trellis : trellis.contiguous();
+  if ((reinterpret_cast<uintptr_t>(tr_c.data_ptr()) & 3u) != 0) {
+    tr_c = tr_c.clone();
+  }
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(tr_c.data_ptr()) & 3u) == 0,
+              "fitq2_lowbit_decode_rotated: trellis data_ptr must be 4-byte aligned");
   auto sr_c = srow.is_contiguous() ? srow : srow.contiguous();
+  const uintptr_t sr_align_mask = (sr_c.scalar_type() == at::kFloat) ? 3u : 1u;
+  if ((reinterpret_cast<uintptr_t>(sr_c.data_ptr()) & sr_align_mask) != 0) {
+    sr_c = sr_c.clone();
+  }
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(sr_c.data_ptr()) & sr_align_mask) == 0,
+              "fitq2_lowbit_decode_rotated: srow data_ptr is misaligned");
   auto out = torch::empty({tk * 16, tn * 16}, torch::TensorOptions().dtype(torch::kFloat32).device(trellis.device()));
 
   const int total_tiles = (int)(tk * tn);
