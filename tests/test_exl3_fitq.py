@@ -555,7 +555,7 @@ def test_fitq_is_a_registry_codebook():
     fitq = cb.get_codebook("fitq")
     assert cb.codebook_for_quant_args({"K": 4, "codebook": "fitq", "rotation": (128, 128)}) is fitq
     assert (fitq.marker_suffix, fitq.extra_suffixes) == ("fitq", ("fitq_srow",))
-    assert [bits for bits in range(10) if fitq.supports(bits)] == [2, 3, 4, 5, 6, 8] and not fitq.supports(True)
+    assert [bits for bits in range(10) if fitq.supports(bits)] == [1, 2, 3, 4, 5, 6, 8] and not fitq.supports(True)
     assert [fitq.code(bits) for bits in (2, 3, 4, 5, 6, 8)] == ["fitq_fq2", "fitq_fq3", "fitq_t4", "fitq_q3k5", "fitq_q4k6",
                                                                  "fitq_plain8"]
     assert [fitq.code(bits) for bits in (2.5, 3.5, 4.5, 5.5)] == ["fitq_q3k2p5", "fitq_q2k3p5", "fitq_q3k4p5", "fitq_q3k5p5"]
