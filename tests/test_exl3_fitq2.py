@@ -618,6 +618,40 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 @cuda
+@pytest.mark.parametrize("code", [c for c in fitq2.PACKED_V2_CODES if fitq2.V2_CODES[c]["bits"] >= 2])
+def test_cuda_fitq_decode_rotated_alignment(code):
+    """Compare the fused 2–6 bit decoder on equivalent packed views with the scalar oracle."""
+    from unittest.mock import patch
+
+    from gptqmodel.exllamav3.ext import exllamav3_ext
+
+    rng = np.random.default_rng(1197 + _SEED_INDEX[code])
+    words = rng.integers(0, 1 << 32, size=(2, 5, _ORACLE_SPECS[code]["W"]), dtype=np.uint32)
+    scales = rng.uniform(1e-3, 0.25, size=80).astype(np.float32)
+    i32 = torch.from_numpy(words.view(np.int32)).cuda()
+    i16 = i32.view(torch.int16)
+    buf = i16.new_empty(i16.numel() + 1)
+    odd = buf[1:].view_as(i16)
+    odd.copy_(i16)
+    assert odd.is_contiguous() and odd.storage_offset() == 1 and odd.data_ptr() % 4 == 2
+
+    icode = fitq2.internal_code(code)
+    with patch.object(exllamav3_ext, "fitq_decode_rotated", wraps=exllamav3_ext.fitq_decode_rotated) as decode:
+        for cols in (slice(0, 5), slice(1, 4)):
+            for dtype in (torch.float32, torch.float16):
+                sr = torch.from_numpy(scales[16 * cols.start:16 * cols.stop]).to(device=i16.device, dtype=dtype)
+                want = _oracle_reconstruct_rotated(words[:, cols], sr.float().cpu().numpy(), code).T
+                for packed in (i16, i32, i32.view(torch.uint32), odd):
+                    view = packed[:, cols]
+                    assert view.is_contiguous() == (cols.start == 0)
+                    decode.reset_mock()
+                    got = F.reconstruct_rotated(view, sr, icode)
+                    decode.assert_called_once()
+                    assert got.is_cuda and got.dtype == torch.float32
+                    assert np.array_equal(got.cpu().numpy().view(np.uint32), want.view(np.uint32))
+
+
+@cuda
 @pytest.mark.parametrize("code", fitq2.ALL_V2_CODES)
 def test_cuda_all_10_codes_solo_batched_decode_and_oracle(code, tmp_path):
     """On GPU: encode solo & batched across all 16 codes, verify CUDA decode == scalar oracle, and container round-trip."""

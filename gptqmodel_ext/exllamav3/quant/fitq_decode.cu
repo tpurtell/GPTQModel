@@ -145,6 +145,12 @@ at::Tensor fitq_decode_rotated(
 
   const at::cuda::OptionalCUDAGuard guard(trellis.device());
   auto tr_c = trellis.is_contiguous() ? trellis : trellis.contiguous();
+  // A contiguous int16 view can start halfway through a uint32_t word.
+  if ((reinterpret_cast<uintptr_t>(tr_c.data_ptr()) & 3u) != 0) {
+    tr_c = tr_c.clone();
+  }
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(tr_c.data_ptr()) & 3u) == 0,
+              "fitq_decode_rotated: trellis data_ptr must be 4-byte aligned");
   auto sr_c = srow.is_contiguous() ? srow : srow.contiguous();
   auto out = torch::empty({tk * 16, tn * 16}, torch::TensorOptions().dtype(torch::kFloat32).device(trellis.device()));
 
